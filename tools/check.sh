@@ -1,6 +1,6 @@
 #!/bin/bash
 # Checks formatting, runs the linter and runs the tests.
-# Add --ignored to run only the test that downloads Bridgeplay.
+# Add --ignored to run only the tests that download real files.
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 
