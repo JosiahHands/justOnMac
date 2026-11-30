@@ -3,11 +3,18 @@ name = "just-on-mac"
 version = "0.1.0"
 edition = "2024"
 publish = false
+license = "MIT"
 description = "Sets up the Steam version of Just Cause 3 to run on this Mac"
 
+# Stored in libs/rust/, so building doesn't need internet.
+[dependencies]
+ct-codecs = "=1.1.8"
+ed25519-compact = { version = "=2.6.1", default-features = false }
+
+# Our own code is in code/. The libs/ folder is only for third-party software.
 [lib]
 name = "just_on_mac"
-path = "libs/lib.rs"
+path = "code/lib.rs"
 
 [[bin]]
 name = "just-on-mac"
@@ -15,8 +22,8 @@ path = "code/main.rs"
 
 # Tests live outside the package, in the top-level tests/ folder.
 [[test]]
-name = "setup"
-path = "../tests/setup.rs"
+name = "tests"
+path = "../tests/tests.rs"
 
 [profile.release]
 strip = true
