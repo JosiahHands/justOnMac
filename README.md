@@ -3,12 +3,13 @@
 Sets up the Steam version of Just Cause 3 to run on an Apple Silicon Mac,
 launched from Steam's Play button or the app shortcut.
 
-**Status:** boilerplate only. The setup steps aren't built yet, so the program
-doesn't change anything on your Mac.
+**Status:** step 1 works. Steps 2 and 3 aren't built yet, so the program only
+reads Steam's files and doesn't change anything on your Mac.
 
 ## Plan
 
-1. Find the game and check that its download is finished.
+1. Find the game in any Steam library, check that its download is finished and
+   show its version (Steam's build number).
 2. Set up [Bridgeplay](https://github.com/raymondchins/Bridgeplay), which lets
    Mac Steam run Windows games. Bridgeplay modifies and re-signs Steam.app.
 3. Apply the Just Cause 3 settings.
@@ -17,8 +18,8 @@ doesn't change anything on your Mac.
 
 | Folder | Contents |
 |---|---|
-| `program/code/` | Program entry point |
-| `program/libs/` | Setup steps |
+| `program/code/` | The program's code |
+| `program/libs/` | Third-party libraries (none so far) |
 | `run/` | The built program (not stored in git) |
 | `tests/` | Tests |
 | `tools/` | Development tools; Rust is installed in `tools/rust/` (not stored in git) |

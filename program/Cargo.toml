@@ -5,9 +5,10 @@ edition = "2024"
 publish = false
 description = "Sets up the Steam version of Just Cause 3 to run on this Mac"
 
+# Our own code is in code/. The libs/ folder is only for third-party libraries.
 [lib]
 name = "just_on_mac"
-path = "libs/lib.rs"
+path = "code/lib.rs"
 
 [[bin]]
 name = "just-on-mac"
@@ -15,8 +16,8 @@ path = "code/main.rs"
 
 # Tests live outside the package, in the top-level tests/ folder.
 [[test]]
-name = "setup"
-path = "../tests/setup.rs"
+name = "tests"
+path = "../tests/main.rs"
 
 [profile.release]
 strip = true

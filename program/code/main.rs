@@ -1,8 +1,10 @@
 use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
+use just_on_mac::{Result, game};
+
 fn main() -> ExitCode {
-    let code = match just_on_mac::run(&mut io::stdout()) {
+    let code = match set_up() {
         Ok(()) => {
             println!("\nDone. Launch Just Cause 3 from Steam or Applications.");
             ExitCode::SUCCESS
@@ -15,6 +17,10 @@ fn main() -> ExitCode {
 
     wait_for_enter();
     code
+}
+
+fn set_up() -> Result<()> {
+    just_on_mac::run(&mut io::stdout(), &game::default_steam_dir()?)
 }
 
 /// Keeps the Terminal window readable when the program is opened from Finder.
