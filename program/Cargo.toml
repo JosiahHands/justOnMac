@@ -3,6 +3,7 @@ name = "just-on-mac"
 version = "0.1.0"
 edition = "2024"
 publish = false
+license = "MIT"
 description = "Sets up the Steam version of Just Cause 3 to run on this Mac"
 
 # Stored in libs/rust/, so building doesn't need internet.

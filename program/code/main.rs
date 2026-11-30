@@ -1,9 +1,21 @@
+use std::env;
 use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
 use just_on_mac::{Paths, ask_for_approval, play};
 
+/// The licenses for all the code in this program. They're built in because
+/// they have to come with every copy. Created by tools/licenses.sh.
+const LICENSES: &[u8] = include_bytes!("../licenses.html");
+
 fn main() -> ExitCode {
+    if env::args().nth(1).as_deref() == Some("--licenses") {
+        return match io::stdout().write_all(LICENSES) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
+
     println!("justOnMac: Just Cause 3\n");
 
     let approve = || ask_for_approval(io::stdin().is_terminal(), &mut io::stdin().lock());

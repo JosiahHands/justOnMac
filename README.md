@@ -24,23 +24,20 @@ Read [Before you run it](#before-you-run-it) first.
 
 ### Download
 
-This repository is private, so you need a GitHub account that can access it.
-
-**With Terminal (easiest):** install the [GitHub CLI](https://cli.github.com)
-and run `gh auth login` once. Then run this command. It downloads the latest
-version to a `justOnMac` folder in your home folder, makes it ready to open, and
-shows it in Finder:
+**With Terminal (easiest):** this command downloads the latest version to a
+`justOnMac` folder in your home folder, makes it ready to open, and shows it in
+Finder:
 
 ```bash
-mkdir -p ~/justOnMac && gh release download --repo JosiahHands/justOnMac --pattern justOnMac --dir ~/justOnMac --clobber && chmod +x ~/justOnMac/justOnMac && open ~/justOnMac
+mkdir -p ~/justOnMac && curl -fL https://github.com/JosiahHands/justOnMac/releases/latest/download/justOnMac -o ~/justOnMac/justOnMac.new && chmod +x ~/justOnMac/justOnMac.new && mv -f ~/justOnMac/justOnMac.new ~/justOnMac/justOnMac && open ~/justOnMac
 ```
 
 Run it again to update justOnMac. It keeps your other files.
 
 **With your browser:**
-**[Download the latest justOnMac](https://github.com/JosiahHands/justOnMac/releases/latest/download/justOnMac)**
-while signed in to GitHub. Browsers don't make downloaded programs ready to
-open, so when it's in your Downloads folder, run this:
+**[Download the latest justOnMac](https://github.com/JosiahHands/justOnMac/releases/latest/download/justOnMac)**.
+Browsers don't make downloaded programs ready to open, so when it's in your
+Downloads folder, run this:
 
 ```bash
 mkdir -p ~/justOnMac && mv ~/Downloads/justOnMac ~/justOnMac/ && chmod +x ~/justOnMac/justOnMac && open ~/justOnMac
@@ -162,9 +159,10 @@ building doesn't need internet.
 
 ```sh
 tools/setup.sh             # install Rust (first time only)
-tools/check.sh             # check formatting, lint and test
+tools/check.sh             # check licenses and formatting, lint and test
 tools/check.sh --ignored   # same, but run only the real download tests
 tools/build.sh             # build run/justOnMac
+tools/licenses.sh          # update the built-in licenses (see below)
 ```
 
 The tests never open Bridgeplay or change the real Steam.
@@ -188,3 +186,41 @@ then publishes the `justOnMac` binary as a release:
 If a check fails, nothing is published. Pull requests that change the workflow
 run the same checks and build, but never publish. The release tag is the
 version, so you don't need to change the one in `Cargo.toml`.
+
+## Licenses
+
+justOnMac is available under the [MIT License](LICENSE).
+
+The program also contains code from these projects:
+
+| Project | License |
+|---|---|
+| [ed25519-compact](https://github.com/jedisct1/rust-ed25519-compact) and [ct-codecs](https://github.com/jedisct1/rust-ct-codecs) by Frank Denis | MIT |
+| [Rust's standard library](https://github.com/rust-lang/rust) | MIT or Apache 2.0, with some parts under other licenses |
+
+All their notices are in [`program/licenses.html`](program/licenses.html) and
+built into the program. To save a copy from a downloaded version:
+
+```sh
+~/justOnMac/justOnMac --licenses > licenses.html
+```
+
+After changing `LICENSE`, Rust or a library, run `tools/licenses.sh`. The checks
+fail if this file is out of date.
+
+This repository and its releases don't include the software below. justOnMac or
+Bridgeplay downloads it to your Mac, or you already have it. The MIT License
+doesn't cover it:
+
+- **[Bridgeplay](https://github.com/raymondchins/Bridgeplay):** GPL-3.0, with
+  [parts under other licenses](https://github.com/raymondchins/Bridgeplay/blob/v0.7.71/NOTICE).
+- **Wine:** LGPL-2.1 or later. Bridgeplay's version also includes parts under
+  other licenses.
+- **Apple's Game Porting Toolkit and Rosetta:** Apple's licenses. See
+  [Before you run it](#before-you-run-it).
+- **Steam and Just Cause 3:** their owners' terms. You need your own copy of the
+  game.
+
+This is an unofficial project. It isn't affiliated with or endorsed by Apple,
+Valve, Bridgeplay, CodeWeavers, or the makers or publisher of Just Cause 3.
+Their names and trademarks belong to them.
