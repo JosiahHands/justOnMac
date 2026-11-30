@@ -1,0 +1,56 @@
+# Checks and builds justOnMac, then publishes it as a release.
+#
+# - Merging program changes into main publishes the next version: v0.1.0 first,
+#   then v0.1.1, and so on.
+# - Pushing a vX.X.X tag publishes that version.
+# - Pull requests that change this file run everything except publishing.
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".cargo/**"
+      - ".github/workflows/release.yml"
+      - "program/**"
+      - "rust-toolchain.toml"
+      - "tools/**"
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  pull_request:
+    paths: [".github/workflows/release.yml"]
+
+# Publish one release at a time for each branch or tag, so two merges can't
+# choose the same version.
+concurrency:
+  group: release-${{ github.ref }}
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: macos-26 # Apple Silicon
+    timeout-minutes: 20
+    permissions:
+      contents: write # To publish the release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # Includes every tag, to find the latest version
+          persist-credentials: false
+
+      - name: Install Rust
+        run: tools/setup.sh
+
+      - name: Check and test
+        run: tools/check.sh
+
+      - name: Build
+        run: tools/build.sh
+
+      - name: Publish
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: tools/publish.sh

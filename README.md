@@ -4,21 +4,54 @@ Sets up the Steam version of Just Cause 3 on an Apple Silicon Mac with macOS 26
 or later, then starts it. After that, you can start the game with justOnMac,
 Steam's Play button or its shortcut in `~/Applications`.
 
-**Status:** the program is finished, but the full setup and the game itself
-haven't been tested yet.
+**Status:** v0.1.0. The program is finished, but the full setup and the game
+itself haven't been tested yet.
 
-## Use it
+## How to use it
 
 1. Let Steam finish downloading the game and anything else, and quit any games.
-2. Double-click `run/justOnMac` in Finder.
+2. [Download justOnMac](#download), then double-click it in Finder.
 3. Read what it will change, then type `y` and press Return.
 4. If macOS needs your permission, the right settings page opens. Turn on
    Bridgeplay under **App Management**, and setup continues by itself.
 
-It does everything else, then starts the game. Next time, double-clicking it
-just starts the game. If something needs repairing, such as after a Steam
-update, it asks before changing anything. macOS or Steam may also ask you for
-permissions or to sign in.
+It does everything else, then starts the game. From then on, press **Play** in
+Steam. If a Steam update removes Bridgeplay, quit Steam and double-click
+justOnMac to put it back. It asks before changing anything. macOS or Steam may
+also ask you for permissions or to sign in.
+
+Read [Before you run it](#before-you-run-it) first.
+
+### Download
+
+This repository is private, so you need a GitHub account that can access it.
+
+**With Terminal (easiest):** install the [GitHub CLI](https://cli.github.com)
+and run `gh auth login` once. Then run this command. It downloads the latest
+version to a `justOnMac` folder in your home folder, makes it ready to open, and
+shows it in Finder:
+
+```bash
+mkdir -p ~/justOnMac && gh release download --repo JosiahHands/justOnMac --pattern justOnMac --dir ~/justOnMac --clobber && chmod +x ~/justOnMac/justOnMac && open ~/justOnMac
+```
+
+Run it again to update justOnMac. It keeps your other files.
+
+**With your browser:**
+**[Download the latest justOnMac](https://github.com/JosiahHands/justOnMac/releases/latest/download/justOnMac)**
+while signed in to GitHub. Browsers don't make downloaded programs ready to
+open, so when it's in your Downloads folder, run this:
+
+```bash
+mkdir -p ~/justOnMac && mv ~/Downloads/justOnMac ~/justOnMac/ && chmod +x ~/justOnMac/justOnMac && open ~/justOnMac
+```
+
+The program isn't notarized by Apple, so macOS may block the browser version
+the first time. If you trust it, go to **System Settings > Privacy & Security**
+and click **Open Anyway**.
+
+Keep the `justOnMac` folder, because the game uses files in it. If you move it,
+quit Steam and run justOnMac again.
 
 ## What it does
 
@@ -64,8 +97,11 @@ these fixes with CrossOver; they haven't been tested with Bridgeplay.
 ## Where files are stored
 
 Everything justOnMac downloads or saves stays in `program/`, including Apple's
-graphics. Bridgeplay needs the graphics in its own folder, so that folder has a
-link to them. If you move the project, run justOnMac again to fix the link.
+graphics. A downloaded copy creates this folder next to itself. In the project,
+it's the `program/` folder next to `run/`. The paths below are the same for both.
+
+Bridgeplay needs the graphics in its own folder, so that folder has a link to
+them. If you move justOnMac or the project, run justOnMac again to fix the link.
 
 Some files can't be kept there:
 
@@ -83,7 +119,7 @@ Before removing the Windows setting, the program saves these in
 - **`steam_dev.cfg`:** the original file.
 - **`game-<build>`:** an instant copy of the game and Steam's record of it. It
   uses almost no space at first, but can grow to the size of the game as the
-  game is updated. You can delete it once the game works. The project must be on
+  game is updated. You can delete it once the game works. justOnMac must be on
   the same drive as the game.
 
 If Steam removes the game, you may be able to restore it without downloading it
@@ -132,3 +168,23 @@ tools/build.sh             # build run/justOnMac
 ```
 
 The tests never open Bridgeplay or change the real Steam.
+
+### Releases
+
+[GitHub Actions](.github/workflows/release.yml) checks and builds the program,
+then publishes the `justOnMac` binary as a release:
+
+- **Automatically:** merging program changes into `main` publishes the next
+  version. The first is `v0.1.0`, then `v0.1.1`, and so on. Changes to only the
+  README or tests don't publish a release.
+- **With a version you choose:** push a tag in the form `vX.X.X`. Later automatic
+  releases continue from the highest version.
+
+  ```sh
+  git switch main && git pull
+  git tag v0.2.0 && git push origin v0.2.0
+  ```
+
+If a check fails, nothing is published. Pull requests that change the workflow
+run the same checks and build, but never publish. The release tag is the
+version, so you don't need to change the one in `Cargo.toml`.

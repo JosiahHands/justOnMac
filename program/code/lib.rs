@@ -62,17 +62,11 @@ impl Paths {
     pub fn for_this_mac() -> Result<Self> {
         let home = env::home_dir().ok_or("Your home folder could not be found.")?;
         let support = home.join("Library/Application Support");
-        // This program is in run/, next to program/. Looking for it from here
-        // means the whole project can be moved.
         let program_dir = env::current_exe()
             .and_then(fs::canonicalize)
             .ok()
-            .and_then(|exe| Some(exe.parent()?.parent()?.join("program")))
-            .filter(|program| program.is_dir())
-            .ok_or(
-                "The program folder was not found. Keep justOnMac in the run folder, \
-                 next to the program folder.",
-            )?;
+            .and_then(|exe| program_dir_for(&exe))
+            .ok_or("The folder that justOnMac is in could not be found.")?;
         Ok(Self {
             steam_dir: support.join("Steam"),
             steam_app: "/Applications/Steam.app".into(),
@@ -93,6 +87,20 @@ impl Paths {
     pub fn backups(&self) -> PathBuf {
         self.program_dir.join("backups")
     }
+}
+
+/// Chooses where this program saves files. In the project, that's the program
+/// folder next to run/. A downloaded copy uses a program folder next to itself.
+/// Both are based on where this program is, so they can be moved.
+pub fn program_dir_for(exe: &Path) -> Option<PathBuf> {
+    let folder = exe.parent()?;
+    if folder.ends_with("run") {
+        let project = folder.with_file_name("program");
+        if project.is_dir() {
+            return Some(project);
+        }
+    }
+    Some(folder.join("program"))
 }
 
 /// Sets up anything that's missing, then starts the game. Calls `approve`
@@ -244,7 +252,10 @@ pub fn start_game(paths: &Paths) -> Result<()> {
 /// lock is released when the returned file is dropped.
 pub fn lock(paths: &Paths) -> Result<File> {
     let path = paths.program_dir.join(".lock");
-    let file = File::create(&path).map_err(|error| failed("create", &path, error))?;
+    // A downloaded copy doesn't have a program folder until its first run.
+    let file = fs::create_dir_all(&paths.program_dir)
+        .and_then(|()| File::create(&path))
+        .map_err(|error| failed("create", &path, error))?;
     file.try_lock()
         .map_err(|_| "Setup is already running in another window.")?;
     Ok(file)
@@ -388,7 +399,7 @@ pub fn back_up_game(game: &Game, paths: &Paths) -> Result<()> {
     result.map_err(|error| {
         let mut message = failed("back up", &game.install_dir, &error);
         if error.kind() == io::ErrorKind::CrossesDevices {
-            message += ". Move this project to the same drive as the game, then run this again.";
+            message += ". Move the folder that justOnMac is in to the same drive as the game, then run this again.";
         }
         message
     })

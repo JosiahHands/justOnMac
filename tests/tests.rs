@@ -1,13 +1,10 @@
 //! These tests use temporary folders, never the real Steam or program folder.
 //! They replace `open` and `pgrep` with scripts, so they can't open, close or
-//! change any real apps.
-//!
-//! The only test that runs the real program removes its program folder first,
-//! so it stops before it can use the real tools.
+//! change any real apps. They never run the real program.
 
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::{self, Command, Stdio};
+use std::process;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::{env, fs};
 
@@ -853,20 +850,30 @@ fn refuses_to_open_a_fake_bridgeplay_or_change_steam() {
 }
 
 #[test]
-fn program_must_be_next_to_the_program_folder() {
+fn saves_files_in_the_project_or_next_to_a_downloaded_copy() {
     let mac = FakeMac::new();
+    let folder_for = |exe: &str| program_dir_for(&mac.home.join(exe)).unwrap();
+
+    // In the project, and then in a downloaded copy.
+    assert_eq!(folder_for("run/justOnMac"), mac.paths.program_dir);
+    let downloaded = mac.home.join("justOnMac/program");
+    assert_eq!(folder_for("justOnMac/justOnMac"), downloaded);
+
+    // A folder called "run" isn't always part of the project, and a program
+    // folder next door doesn't always belong to this program.
+    let other = mac.home.join("other/run/program");
+    assert_eq!(folder_for("other/run/justOnMac"), other);
+    let next_door = mac.home.join("Downloads/program");
+    assert_eq!(folder_for("Downloads/justOnMac"), next_door);
+}
+
+#[test]
+fn a_downloaded_copy_creates_its_program_folder() {
+    let mac = FakeMac::new();
+    install_game(mac.steam());
+    mac.set_up_bridgeplay();
     fs::remove_dir(&mac.paths.program_dir).unwrap();
-    let program = mac.home.join("run/justOnMac");
-    fs::create_dir_all(program.parent().unwrap()).unwrap();
-    fs::copy(env!("CARGO_BIN_EXE_just-on-mac"), &program).unwrap();
 
-    let output = Command::new(program)
-        .env("HOME", &mac.home)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("program folder was not found"), "{stderr}");
+    play(&mac.paths, approval_is_not_needed).unwrap();
+    assert!(mac.paths.program_dir.is_dir());
 }
