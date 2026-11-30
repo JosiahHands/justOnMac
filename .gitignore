@@ -4,6 +4,9 @@
 # Files the program downloads or saves
 /program/libs/Bridgeplay.app/
 /program/libs/download/
+/program/libs/gptk/
+/program/logs/
+/program/.lock
 /program/backups/
 
 # Build output

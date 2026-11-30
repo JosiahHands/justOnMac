@@ -1,0 +1,6 @@
+# Build with the Rust libraries stored in program/libs/rust/.
+[source.crates-io]
+replace-with = "stored-libraries"
+
+[source.stored-libraries]
+directory = "program/libs/rust"

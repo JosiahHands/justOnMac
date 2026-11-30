@@ -5,7 +5,12 @@ edition = "2024"
 publish = false
 description = "Sets up the Steam version of Just Cause 3 to run on this Mac"
 
-# Our own code is in code/. The libs/ folder is only for third-party libraries.
+# Stored in libs/rust/, so building doesn't need internet.
+[dependencies]
+ct-codecs = "=1.1.8"
+ed25519-compact = { version = "=2.6.1", default-features = false }
+
+# Our own code is in code/. The libs/ folder is only for third-party software.
 [lib]
 name = "just_on_mac"
 path = "code/lib.rs"
