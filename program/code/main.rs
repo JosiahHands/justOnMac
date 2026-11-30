@@ -1,12 +1,15 @@
 use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
-use just_on_mac::{Result, game};
+use just_on_mac::{Paths, set_up};
 
 fn main() -> ExitCode {
-    let code = match set_up() {
+    println!("justOnMac: Just Cause 3 setup\n");
+
+    let code = match Paths::for_this_mac().and_then(|paths| set_up(&paths)) {
         Ok(()) => {
-            println!("\nDone. Launch Just Cause 3 from Steam or Applications.");
+            println!("\nDone. Quit Steam if it's open, then open it again and press Play.");
+            println!("If the lighting looks wrong, turn off global illumination in the game.");
             ExitCode::SUCCESS
         }
         Err(error) => {
@@ -15,20 +18,11 @@ fn main() -> ExitCode {
         }
     };
 
-    wait_for_enter();
-    code
-}
-
-fn set_up() -> Result<()> {
-    just_on_mac::run(&mut io::stdout(), &game::default_steam_dir()?)
-}
-
-/// Keeps the Terminal window readable when the program is opened from Finder.
-fn wait_for_enter() {
-    if !io::stdin().is_terminal() {
-        return;
+    // Keeps the Terminal window readable when the program is opened from Finder.
+    if io::stdin().is_terminal() {
+        print!("\nPress Enter to close.");
+        let _ = io::stdout().flush();
+        let _ = io::stdin().read_line(&mut String::new());
     }
-    print!("\nPress Enter to close.");
-    let _ = io::stdout().flush();
-    let _ = io::stdin().read_line(&mut String::new());
+    code
 }

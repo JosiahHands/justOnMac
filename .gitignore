@@ -1,6 +1,11 @@
 # Rust toolchain installed by tools/setup.sh
 /tools/rust/
 
+# Files the program downloads or saves
+/program/libs/Bridgeplay.app/
+/program/libs/download/
+/program/backups/
+
 # Build output
 /program/target/
 /run/*

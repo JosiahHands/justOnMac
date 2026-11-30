@@ -17,7 +17,7 @@ path = "code/main.rs"
 # Tests live outside the package, in the top-level tests/ folder.
 [[test]]
 name = "tests"
-path = "../tests/main.rs"
+path = "../tests/tests.rs"
 
 [profile.release]
 strip = true
