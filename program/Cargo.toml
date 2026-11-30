@@ -1,0 +1,22 @@
+[package]
+name = "just-on-mac"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Sets up the Steam version of Just Cause 3 to run on this Mac"
+
+[lib]
+name = "just_on_mac"
+path = "libs/lib.rs"
+
+[[bin]]
+name = "just-on-mac"
+path = "code/main.rs"
+
+# Tests live outside the package, in the top-level tests/ folder.
+[[test]]
+name = "setup"
+path = "../tests/setup.rs"
+
+[profile.release]
+strip = true
