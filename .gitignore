@@ -1,0 +1,9 @@
+# Rust toolchain installed by tools/setup.sh
+/tools/rust/
+
+# Build output
+/program/target/
+/run/*
+!/run/.gitkeep
+
+.DS_Store
