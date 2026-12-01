@@ -216,9 +216,11 @@ pub fn install(paths: &Paths, approve: impl FnOnce(&str) -> Result<()>) -> Resul
         paths.show(&format!("      {}", game.install_dir.display()));
     }
     if !paths.steam_app.is_dir() {
-        return Err("Steam is not in the Applications folder. Move it there, \
-                    then run this again."
-            .into());
+        return Err(
+            "Steam is not in the Applications folder. Install it or move it \
+                    there, then run this again."
+                .into(),
+        );
     }
 
     // The first setup needs a finished game. After that, Steam handles game

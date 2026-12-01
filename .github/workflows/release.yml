@@ -65,7 +65,7 @@ jobs:
         include:
           - mac: macos-26 # Apple Silicon
             processor: arm64
-            expected: Steam's folder was not found
+            expected: Steam is not in the Applications folder
           - mac: macos-15 # Apple Silicon
             processor: arm64
             expected: needs macOS 26 or
