@@ -2,3 +2,5 @@
 channel = "1.100.1"
 profile = "minimal"
 components = ["rustfmt", "clippy"]
+# Apple Silicon and Intel
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]

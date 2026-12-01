@@ -4,7 +4,7 @@ use std::env;
 use std::io::{self, IsTerminal, Write};
 use std::process::{self, ExitCode};
 
-use just_on_mac::{Paths, Result, ask_for_approval, install, start_game};
+use just_on_mac::{Paths, Result, ask_for_approval, check_mac, install, start_game};
 
 /// The licenses for all the code in this program. They're built in because
 /// they have to come with every copy. Created by tools/licenses.sh.
@@ -60,13 +60,17 @@ fn use_window() {
 
 fn install_in_window() -> Result<()> {
     let mut paths = Paths::for_this_mac()?;
+    if let Err(reason) = check_mac(&paths) {
+        // Trying again won't help, so this only has a Close button.
+        window::tell("This Mac isn't supported", &one_line_each(&reason), "Close");
+        return Ok(());
+    }
     paths.window = Some(|message| window::show("Setting up Just Cause 3", message));
     install(&paths, |changes| {
         let text = format!(
             "Before you continue, setup will:\n\n{}\n\nThe README explains how to undo \
              this: https://github.com/JosiahHands/justOnMac#undo-it",
-            // The window wraps long lines, so put each item on one line.
-            changes.replace("\n  ", " ").replace("\n- ", "\n\n- ")
+            one_line_each(changes)
         );
         if !window::ask("Set up Just Cause 3?", &text, "Cancel", "Agree and Set Up") {
             process::exit(0);
@@ -79,4 +83,14 @@ fn install_in_window() -> Result<()> {
         start_game(&paths)?;
     }
     Ok(())
+}
+
+/// Removes Terminal's line breaks, because the window wraps long lines itself.
+/// Keeps each paragraph and list item separate, with space between them.
+fn one_line_each(text: &str) -> String {
+    text.replace("\n- ", "\n\n- ")
+        .split("\n\n")
+        .map(|part| part.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }

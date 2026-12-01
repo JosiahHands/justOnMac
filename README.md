@@ -1,12 +1,66 @@
 # justOnMac
 
-Sets up the Steam version of Just Cause 3 on an Apple Silicon Mac with macOS 26
-or later. After that, start the game with Steam's Play button or its shortcut in
-`~/Applications`.
+Sets up the Steam version of Just Cause 3 to run on an Apple Silicon Mac with
+macOS 26 or later. After that, start the game with Steam's Play button or its
+shortcut in `~/Applications`. On other Macs, it explains why it can't set up the
+game and lists other options. See [Which Macs work](#which-macs-work).
 
 **Status:** v0.1.0's full setup has worked on one Mac, and Steam starts the game
-there. v0.2.0 does the same setup, but its new window hasn't been used for a
-full setup yet.
+there. v0.3.0 does the same setup, but the window added in v0.2.0 hasn't been
+used for a full setup yet.
+
+## Which Macs work
+
+justOnMac itself opens on any Mac with macOS 12 or later. The game depends on
+Bridgeplay, which supports fewer Macs:
+
+| Your Mac | Can justOnMac set up the game? |
+|---|---|
+| Apple Silicon, macOS 26 or later | **Yes** |
+| Apple Silicon, macOS 12 to 15 | **After a free update to macOS 26 or later.** [Apple's list][tahoe] goes back to the first Apple Silicon Macs. |
+| Intel, any macOS | **No.** Updating macOS won't help. See [Other options](#other-options). |
+
+To check, choose **Apple menu > About This Mac**. "Chip" means Apple Silicon,
+and "Processor" means Intel. You can also just run justOnMac. If your Mac isn't
+supported, it says why and stops before changing Steam, the game or your
+settings.
+
+[tahoe]: https://support.apple.com/122867
+
+### Other options
+
+justOnMac can't set these up, and we haven't tested them. We found no reports of
+this game running directly in macOS on an Intel Mac, or on macOS 15 or earlier.
+
+- **[Boot Camp](https://support.apple.com/102622) (Intel only):** Apple's way to
+  install Windows 10 on many Intel Macs from 2012 to 2020. The game then runs
+  directly in Windows, if your Mac meets its
+  [Windows requirements](https://store.steampowered.com/app/225540/Just_Cause_3/).
+  Back up your Mac first, because this changes how its storage is divided.
+  Microsoft ended regular Windows 10 support in October 2025.
+- **[GeForce NOW](https://www.nvidia.com/geforce-now/):** plays your Steam copy
+  on NVIDIA's servers and streams it to your Mac. The game was in its US catalog
+  on November 30, 2026, but that can change and varies by region. NVIDIA says
+  its [Mac app](https://www.nvidia.com/en-us/geforce-now/system-reqs/) needs
+  macOS 10.15 or later. You also need an NVIDIA account and good internet. The
+  free plan limits how long you can play at a time.
+- **[CrossOver](https://www.codeweavers.com/crossover):** a paid app with a free
+  trial that supports Intel and Apple Silicon. Its
+  [reports for this game](https://www.applegamingwiki.com/wiki/Just_Cause_3) are
+  from Apple Silicon Macs. The successful ones that give a version used macOS 26.
+  Use the trial first.
+- **[Whisky's community version](https://github.com/frankea/Whisky) (Apple
+  Silicon, macOS 15 or later):** a free app that runs Windows programs. You'd
+  need to install the Windows version of Steam in it.
+
+**Why not Intel?** [Bridgeplay's team decided not to support it for now][intel].
+They said it would need a second version of Wine, data for the Intel version of
+Steam, and Intel Macs to test on. [DXMT][dxmt], another way to run DirectX 11
+games, doesn't support Intel either. If Bridgeplay adds Intel support, justOnMac
+can too.
+
+[intel]: https://github.com/raymondchins/Bridgeplay/issues/1852
+[dxmt]: https://github.com/3Shain/dxmt/issues/81
 
 ## How to use it
 
@@ -19,7 +73,8 @@ Read [Before you run it](#before-you-run-it), then choose one option.
    If your browser doesn't unzip it, double-click it in your Downloads folder.
 2. Double-click **justOnMac**. The first time, macOS will block it, because it
    isn't notarized by Apple. If you trust it, go to **System Settings > Privacy
-   & Security**, click **Open Anyway** and confirm.
+   & Security**, click **Open Anyway** and confirm. On macOS 12, it's in
+   **System Preferences > Security & Privacy > General**.
 3. Read what it will change, then click **Agree and Set Up**.
 
 Everything happens in one window. When it's done, click **Play Now** or
@@ -54,8 +109,9 @@ it. You can delete the download.
 
 ## What it does
 
-1. Finds the game in any Steam library. Before the first setup, it also checks
-   that the game has finished downloading.
+1. Checks that your Mac is supported, then finds the game in any Steam library.
+   Before the first setup, it also checks that the game has finished
+   downloading.
 2. Downloads what's missing and checks it before using it:
    - [Bridgeplay](https://github.com/raymondchins/Bridgeplay) v0.7.71: checks
      its checksum, developer signature and Apple notarization.
@@ -180,11 +236,13 @@ building doesn't need internet.
 tools/setup.sh             # install Rust (first time only)
 tools/check.sh             # check licenses and formatting, lint and test
 tools/check.sh --ignored   # same, but run only the real download tests
-tools/build.sh             # build the program, app and zip file in run/
+tools/build.sh             # build the program, app and zip file in run/,
+                           # for both Apple Silicon and Intel
 tools/licenses.sh          # update the built-in licenses (see below)
 ```
 
-The app and the Terminal version are the same program. In Finder, double-click
+The app and the Terminal version are the same program. It contains code for both
+Apple Silicon and Intel, and macOS chooses the right one. In Finder, double-click
 `run/justOnMac.app` to use the window, or `run/justOnMac` to use Terminal.
 
 The tests never open Bridgeplay or change the real Steam. They don't cover the
@@ -192,8 +250,10 @@ window, which is in `program/code/window.rs`.
 
 ### Releases
 
-[GitHub Actions](.github/workflows/release.yml) checks and builds the program,
-then publishes a release with `justOnMac.zip` (the app), `justOnMac` (the
+[GitHub Actions](.github/workflows/release.yml) checks and builds the program. It
+runs the finished program and app on Apple Silicon and Intel Macs, with macOS 15
+and 26. Those Macs don't have Steam, so this doesn't test setup. If everything
+passes, it publishes a release with `justOnMac.zip` (the app), `justOnMac` (the
 Terminal version) and `install.sh`:
 
 - **Automatically:** merging program changes into `main` publishes the next
@@ -205,13 +265,13 @@ Terminal version) and `install.sh`:
 
   ```sh
   git switch main && git pull
-  git tag v0.3.0 && git push origin v0.3.0
+  git tag v0.4.0 && git push origin v0.4.0
   ```
 
 Later automatic releases continue from the highest version.
 
 If a check fails, nothing is published. Pull requests that change the workflow
-run the same checks and build, but never publish.
+run the same checks, build and Mac tests, but never publish.
 
 ## Licenses
 

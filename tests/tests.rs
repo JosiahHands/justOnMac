@@ -55,6 +55,8 @@ impl FakeMac {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let home = env::temp_dir().join(format!("just-on-mac-test-{}-{id}", process::id()));
         let paths = Paths {
+            apple_silicon: true,
+            macos: "26.0".into(),
             steam_dir: home.join("Library/Application Support/Steam"),
             steam_app: home.join("Steam.app"),
             shortcut: home.join("Applications/Just Cause 3.app"),
@@ -232,6 +234,54 @@ fn install_game(library: &Path) {
 fn assert_error<T: std::fmt::Debug>(result: Result<T>, expected: &str) {
     let error = result.unwrap_err();
     assert!(error.contains(expected), "{error}");
+}
+
+// ---- Checking the Mac ----
+
+#[test]
+fn supports_only_macs_that_bridgeplay_supports() {
+    let mut mac = FakeMac::new();
+    for (apple_silicon, macos, expected) in [
+        (true, "26", None),
+        (true, "26.6.2", None),
+        (true, "27.1", None),
+        (true, "100.0", None),
+        (true, "25.9", Some("This Mac has macOS 25.9.")),
+        (true, "15.7.1", Some("This Mac has macOS 15.7.1.")),
+        (true, "12.0", Some("This Mac has macOS 12.0.")),
+        (false, "15.7.1", Some("This Mac has an Intel processor.")),
+        (false, "26.6.2", Some("This Mac has an Intel processor.")),
+        (true, "", Some("Could not understand the macOS version")),
+        (true, "new", Some("Could not understand the macOS version")),
+    ] {
+        mac.paths.apple_silicon = apple_silicon;
+        mac.paths.macos = macos.into();
+        match expected {
+            None => check_mac(&mac.paths).unwrap(),
+            Some(expected) => assert_error(check_mac(&mac.paths), expected),
+        }
+    }
+}
+
+#[test]
+fn changes_nothing_on_an_unsupported_mac() {
+    for (apple_silicon, macos) in [(false, "26.6.2"), (true, "15.7.1")] {
+        let mut mac = FakeMac::new();
+        install_game(mac.steam());
+        fs::create_dir_all(&mac.paths.steam_app).unwrap();
+        write(&mac.dev_cfg(), FORCE_WINDOWS);
+        mac.turn_on("steam-is-open");
+        fs::remove_dir(&mac.paths.program_dir).unwrap();
+        mac.paths.apple_silicon = apple_silicon;
+        mac.paths.macos = macos.into();
+
+        let result = install(&mac.paths, approval_is_not_needed);
+        assert_error(result, "Nothing was changed.");
+        assert_eq!(mac.opened(), "");
+        assert!(mac.dev_cfg().exists());
+        // It doesn't even create its own folder.
+        assert!(!mac.paths.program_dir.exists());
+    }
 }
 
 // ---- Finding the game ----
@@ -1007,4 +1057,15 @@ fn installer_keeps_the_old_copy_if_the_download_fails() {
             .unwrap()
             .contains("old version")
     );
+}
+
+#[test]
+fn installer_changes_nothing_if_macos_is_too_old() {
+    let mac = FakeMac::new();
+    for (version, works) in [("10.15.7", false), ("11.7", false), ("12.0", true)] {
+        write_script(&mac.home.join("bin/sw_vers"), &format!("echo {version}"));
+        let output = run_installer(&mac, FAKE_CURL);
+        assert_eq!(output.status.code(), Some(if works { 3 } else { 1 }));
+        assert_eq!(mac.home.join("justOnMac").exists(), works, "{version}");
+    }
 }

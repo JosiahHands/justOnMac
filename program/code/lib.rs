@@ -43,6 +43,10 @@ const D3DMETAL: &str = "external/D3DMetal.framework";
 
 /// Everything setup uses outside its own code, so tests can replace it.
 pub struct Paths {
+    /// Whether this Mac has Apple Silicon, instead of an Intel processor.
+    pub apple_silicon: bool,
+    /// This Mac's macOS version, such as "26.6.2".
+    pub macos: String,
     /// Steam's data folder.
     pub steam_dir: PathBuf,
     pub steam_app: PathBuf,
@@ -79,7 +83,15 @@ impl Paths {
             .ok()
             .and_then(|exe| program_dir_for(&exe, &home))
             .ok_or("The folder that justOnMac is in could not be found.")?;
+        // This program can't just check which version of itself is running,
+        // because Apple Silicon Macs can run the Intel version. Intel Macs
+        // don't have this setting, so checking it fails.
+        let apple_silicon = run(Command::new("/usr/sbin/sysctl").args(["-n", "hw.optional.arm64"]))
+            .is_ok_and(|value| value.trim() == "1");
+        let macos = run(Command::new("/usr/bin/sw_vers").arg("-productVersion"))?;
         Ok(Self {
+            apple_silicon,
+            macos: macos.trim().to_owned(),
             steam_dir: support.join("Steam"),
             steam_app: "/Applications/Steam.app".into(),
             shortcut: home.join("Applications/Just Cause 3.app"),
@@ -139,9 +151,60 @@ pub fn program_dir_for(exe: &Path, home: &Path) -> Option<PathBuf> {
     Some(home.join("justOnMac/program"))
 }
 
+/// Checks that Bridgeplay supports this Mac. If it doesn't, explains why and
+/// lists other options. Only this check depends on the Mac, because justOnMac
+/// itself also works on Intel Macs and older versions of macOS.
+pub fn check_mac(paths: &Paths) -> Result<()> {
+    if !paths.apple_silicon {
+        return Err("\
+This Mac has an Intel processor. Bridgeplay, which runs the game, needs Apple
+Silicon, so updating macOS won't help. Nothing was changed.
+
+Other options, which justOnMac can't set up:
+- Boot Camp: installs Windows 10 on many Intel Macs, so the game can run
+  directly in Windows. https://support.apple.com/102622
+- GeForce NOW: plays your Steam copy on NVIDIA's servers.
+  https://www.nvidia.com/geforce-now/
+- CrossOver: a paid app with a free trial. We found no reports of this game
+  working with it on Intel. https://www.codeweavers.com/crossover
+
+More about these: https://github.com/JosiahHands/justOnMac#other-options"
+            .into());
+    }
+    let version = paths.macos.split('.').next();
+    let version: u32 = version
+        .and_then(|version| version.parse().ok())
+        .ok_or_else(|| format!("Could not understand the macOS version {:?}.", paths.macos))?;
+    if version < 26 {
+        return Err(format!(
+            "\
+This Mac has macOS {}. Bridgeplay, which runs the game, needs macOS 26 or
+later. Nothing was changed.
+
+Apple's list of Macs that can use macOS 26 goes back to the first Apple Silicon
+Macs. Update macOS for free in Software Update, then run this again.
+https://support.apple.com/122867
+
+If you can't update, here are other options, which justOnMac can't set up:
+- CrossOver: a paid app with a free trial. Players say this game works with it
+  on macOS 26. We found no reports for older versions.
+  https://www.codeweavers.com/crossover
+- GeForce NOW: plays your Steam copy on NVIDIA's servers.
+  https://www.nvidia.com/geforce-now/
+
+More about these: https://github.com/JosiahHands/justOnMac#other-options",
+            paths.macos
+        ));
+    }
+    Ok(())
+}
+
 /// Sets up anything that's missing. Before downloading or changing anything,
 /// gives `approve` a list of the changes.
 pub fn install(paths: &Paths, approve: impl FnOnce(&str) -> Result<()>) -> Result<()> {
+    // Do this first, so nothing is created on a Mac that isn't supported.
+    check_mac(paths)?;
+
     // Keep this until setup finishes, so another copy of this program can't
     // act on old checks or open Steam while it's being changed.
     let _lock = lock(paths)?;

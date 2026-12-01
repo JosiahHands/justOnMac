@@ -83,6 +83,9 @@ static WINDOW: OnceLock<Window> = OnceLock::new();
 /// When the current question was asked, and where to send its answer.
 static QUESTION: Mutex<Option<(Instant, Sender<bool>)>> = Mutex::new(None);
 
+/// The names of the no button and, if there is one, the yes button.
+type Buttons<'a> = (&'a str, Option<&'a str>);
+
 /// Opens the window and runs `work` in the background, then closes the app.
 /// Call this on the main thread.
 pub fn run(work: fn()) -> ! {
@@ -117,10 +120,19 @@ pub fn show(heading: &str, message: Message) {
 /// Asks a question and waits for the answer. Closing the window means no.
 /// Return doesn't press either button, so yes always needs a click.
 pub fn ask(heading: &str, text: &str, no: &str, yes: &str) -> bool {
+    wait_for_answer(heading, text, (no, Some(yes)))
+}
+
+/// Shows a message with one button, and waits for the user to close it.
+pub fn tell(heading: &str, text: &str, close: &str) {
+    wait_for_answer(heading, text, (close, None));
+}
+
+fn wait_for_answer(heading: &str, text: &str, buttons: Buttons) -> bool {
     let (sender, answer) = channel();
     on_main_thread(|window| {
         // SAFETY: this is the main thread.
-        unsafe { fill(window, heading, text, Some((no, yes))) }
+        unsafe { fill(window, heading, text, Some(buttons)) }
         *QUESTION.lock().unwrap() = Some((Instant::now(), sender));
     });
     answer.recv().unwrap_or(false)
@@ -274,14 +286,15 @@ unsafe fn create_window() -> Window {
 /// Replaces everything in the window, then makes the window fit. With
 /// `buttons`, it asks a question. Otherwise, it shows progress, and can't be
 /// closed partway through setup.
-unsafe fn fill(window: &Window, heading: &str, text: &str, buttons: Option<(&str, &str)>) {
+unsafe fn fill(window: &Window, heading: &str, text: &str, buttons: Option<Buttons>) {
     unsafe {
         send!(window.heading, "setStringValue:", string(heading) => Id; ());
         send!(window.text, "setAttributedStringValue:", text_with_links(text) => Id; ());
         send!(window.progress, "setStringValue:", string("") => Id; ());
         if let Some((no, yes)) = buttons {
             send!(window.no, "setTitle:", string(no) => Id; ());
-            send!(window.yes, "setTitle:", string(yes) => Id; ());
+            send!(window.yes, "setTitle:", string(yes.unwrap_or_default()) => Id; ());
+            send!(window.yes, "setHidden:", yes.is_none() => bool; ());
             send!(window.bar, "stopAnimation:", ptr::null_mut() => Id; ());
         } else {
             send!(window.bar, "startAnimation:", ptr::null_mut() => Id; ());
