@@ -1,7 +1,8 @@
 # Checks and builds justOnMac, then publishes it as a release.
 #
-# - Merging program changes into main publishes the next version: v0.1.0 first,
-#   then v0.1.1, and so on.
+# - Merging program changes into main publishes the version in
+#   program/Cargo.toml if it's higher than the last release. Otherwise, it adds
+#   one to the last number, such as v0.2.0 to v0.2.1.
 # - Pushing a vX.X.X tag publishes that version.
 # - Pull requests that change this file run everything except publishing.
 name: Release

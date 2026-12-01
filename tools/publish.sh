@@ -1,5 +1,5 @@
 #!/bin/bash
-# Publishes run/justOnMac as a GitHub release. Only GitHub Actions runs this.
+# Publishes the program, the app and the installer as a GitHub release. Only GitHub Actions runs this.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -20,14 +20,18 @@ elif [ -n "$(git tag --points-at HEAD | versions)" ]; then
     exit 0
 else
     latest="$(git tag --sort=version:refname | versions | tail -n 1)"
-    if [ -z "$latest" ]; then
-        tag="v0.1.0"
-    else
-        # Add one to the last number.
-        tag="${latest%.*}.$((${latest##*.} + 1))"
+    tag="$(sed -n 's/^version = "\(.*\)"$/v\1/p' program/Cargo.toml)"
+    if [ -n "$latest" ]; then
+        # Add one to the last number, unless Cargo.toml has a higher version.
+        next="${latest%.*}.$((${latest##*.} + 1))"
+        tag="$(printf '%s\n' "$tag" "$next" | sort -V | tail -n 1)"
+    fi
+    if [ "$(versions <<< "$tag")" != "$tag" ] || [ -z "$tag" ]; then
+        echo "The version in program/Cargo.toml isn't in the form X.X.X." >&2
+        exit 1
     fi
 fi
 
 echo "Publishing $tag"
-gh release create "$tag" run/justOnMac \
+gh release create "$tag" run/justOnMac.zip run/justOnMac program/install.sh \
     --target "$GITHUB_SHA" --title "justOnMac $tag" --generate-notes
