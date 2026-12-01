@@ -153,6 +153,25 @@ class LoadTimes(unittest.TestCase):
                     getattr(launch, f"read_{log}")(line, when)
         return launch
 
+    def test_follows_a_launch_without_bridgeplays_steps(self):
+        launch = load_times.Launch(100.0)
+        with redirect_stdout(StringIO()):
+            # These are from the last launch, or aren't steps.
+            launch.read_launcher("99000 start")
+            launch.read_launcher("100500 ended")
+            launch.read_launcher("101000 skipped install check")
+            self.assertEqual(launch.times, {"play": 100.0})
+            launch.read_launcher("101200 start")
+            launch.read_files("", "hook_next_drawable: layer=L drawable=yes t=104200")
+            launch.read_launcher("120000 stopping")
+            launch.read_launcher("120100 ended")
+        steps = launch.steps()
+        self.assertAlmostEqual(steps["steam"], 1.2)
+        self.assertEqual(steps["bridgeplay"], 0)
+        self.assertAlmostEqual(steps["start"], 4.2)
+        self.assertEqual(launch.times["exited"], 120.1)
+        self.assertNotIn("stop", launch.times)
+
     def test_follows_a_whole_launch(self):
         launch = self.follow(
             # Steam's check runs first, and its steps don't count.

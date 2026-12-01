@@ -188,6 +188,20 @@ class Launch:
         elif self.main_run and line.startswith("=== game exited"):
             self.note("exited", now)
 
+    def read_launcher(self, line):
+        """Our launcher saves exact times. Unless it starts the game directly,
+        it only logs that it skipped the install check."""
+        found = re.fullmatch(r"(\d+) (start|ended)", line)
+        if not found or "play" not in self.times:
+            return
+        if found.group(2) == "ended":
+            if "game" in self.times:
+                self.read_exact("exited", found.group(1))
+            return
+        # There are no Bridgeplay steps before the game.
+        self.read_exact("bridgeplay", found.group(1))
+        self.read_exact("game", found.group(1))
+
     def read_state(self, line, now):
         state = re.search(STATE, line)
         if not state or "play" not in self.times:
@@ -258,6 +272,7 @@ def measure(start, stop_after):
         raise SystemExit("Open Steam and sign in first, so that isn't measured too.")
     data, logs = game.game_data(), game.STEAM / "logs"
     run_log = Tail(data / "bridgeplay-run.log")
+    launcher_log = Tail(data / "justonmac-launch.log")
     compat_log = Tail(logs / "compat_log.txt")
     content_log = Tail(logs / "content_log.txt")
     process_log = Tail(logs / "gameprocess_log.txt")
@@ -283,6 +298,8 @@ def measure(start, stop_after):
             launch.read_process(line)
         for line in run_log.new_lines():
             launch.read_run(line, now)
+        for line in launcher_log.new_lines():
+            launch.read_launcher(line)
         if "frame" not in launch.times or "window" not in launch.times:
             launch.read_files(
                 game.read(data / "bridgeplay-first-window"),

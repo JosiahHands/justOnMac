@@ -117,6 +117,7 @@ def conditions():
         "cpu_limit": int(limit.group(1)) if limit else 100,
         "engine": engine.group(1) if engine else "unknown",
         "backend": backend.group(1) if backend else "unknown",
+        "launcher": read(STEAM / "compatibilitytools.d/justonmac-proton/version") or "none",
         "game_settings": settings,
         "bridgeplay_settings": bridgeplay,
     }

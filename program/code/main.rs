@@ -5,7 +5,8 @@ use std::io::{self, IsTerminal, Write};
 use std::process::{self, ExitCode};
 
 use just_on_mac::{
-    Paths, Result, ask_for_approval, check_mac, install, power_settings, ready_message, start_game,
+    Paths, Result, ask_for_approval, check_mac, install, launcher, power_settings, ready_message,
+    start_game,
 };
 
 /// The licenses for all the code in this program. They're built in because
@@ -13,6 +14,19 @@ use just_on_mac::{
 const LICENSES: &[u8] = include_bytes!("../licenses.html");
 
 fn main() -> ExitCode {
+    // Steam starts the game with a copy of this program.
+    if let Some(tool) = env::current_exe()
+        .ok()
+        .and_then(|exe| launcher::tool_folder(&exe))
+    {
+        return match launcher::main(&tool) {
+            Ok(code) => process::exit(code),
+            Err(error) => {
+                eprintln!("justOnMac: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if env::args().nth(1).as_deref() == Some("--licenses") {
         return match io::stdout().write_all(LICENSES) {
             Ok(()) => ExitCode::SUCCESS,

@@ -3,13 +3,15 @@
 //! Bridgeplay does the actual work of running the game. It adds Wine to Mac
 //! Steam, so the game starts from Steam's Play button.
 
+pub mod launcher;
+
 use std::ffi::{CString, c_char, c_int};
 use std::fmt::Display;
 use std::fs::File;
 use std::io::{self, BufRead, Read, Write};
 use std::iter::Peekable;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::str::Chars;
@@ -240,6 +242,7 @@ pub fn install(paths: &Paths, approve: impl FnOnce(&str) -> Result<()>) -> Resul
     // Steam uses a game's own tool instead of the default, so setting up the
     // default wouldn't help.
     if let Some(tool) = chosen_tool(paths, GAME_ID)
+        && tool != LAUNCHER_TOOL
         && Some(&tool) != default_tool.as_ref()
         && !tool_is_ready(paths, &tool)
     {
@@ -251,7 +254,7 @@ pub fn install(paths: &Paths, approve: impl FnOnce(&str) -> Result<()>) -> Resul
     }
 
     let needs_bridgeplay = !bridgeplay_is_set_up(paths);
-    if needs_bridgeplay || has_windows_setting {
+    if needs_bridgeplay || has_windows_setting || !launcher_is_set_up(paths) {
         approve(&changes(paths))?;
         set_up(paths, needs_bridgeplay, has_windows_setting)?;
     } else {
@@ -296,6 +299,10 @@ fn set_up(paths: &Paths, needs_bridgeplay: bool, has_windows_setting: bool) -> R
         stop_forcing_windows(paths)?;
         paths.show("      Removed the setting that makes Steam act like it's on Windows");
     }
+    if !launcher_is_set_up(paths) {
+        set_up_launcher(paths)?;
+        paths.show("      Added the faster launcher");
+    }
     if shortcut_opens_game(&paths.shortcut) {
         paths.show("      The shortcut in Applications starts the game too");
     }
@@ -319,7 +326,9 @@ fn changes(paths: &Paths) -> String {
   Apple's license will be saved here. Only continue if you accept it:
   {license}
 - If Steam is set to act like it's on Windows, back up the game and that
-  setting, then remove the setting.",
+  setting, then remove the setting.
+- Add a faster launcher to Steam, and set Steam to use it for this game. If
+  you've chosen a tool for this game yourself, that isn't changed.",
         license = license.display()
     );
     if !paths.rosetta.exists() {
@@ -592,6 +601,7 @@ pub fn bridgeplay_is_set_up(paths: &Paths) -> bool {
         && loaded.is_ok_and(|loaded| Path::new(loaded.trim_end()) == dylib)
         && signature.is_ok()
         && chosen_tool(paths, GAME_ID)
+            .filter(|tool| tool != LAUNCHER_TOOL)
             .or_else(|| chosen_tool(paths, "0"))
             .is_some_and(|tool| tool_is_ready(paths, &tool))
 }
@@ -599,6 +609,11 @@ pub fn bridgeplay_is_set_up(paths: &Paths) -> bool {
 /// The tool Steam uses to run a game, if one is set. "0" is the default for
 /// games without their own.
 fn chosen_tool(paths: &Paths, game_id: &str) -> Option<String> {
+    tool_setting(paths, game_id).filter(|name| !name.is_empty())
+}
+
+/// Like `chosen_tool`, but includes a setting that Steam has left empty.
+fn tool_setting(paths: &Paths, game_id: &str) -> Option<String> {
     let config = read_vdf(&paths.steam_dir.join("config/config.vdf")).ok()??;
     let keys = [
         "InstallConfigStore",
@@ -611,7 +626,6 @@ fn chosen_tool(paths: &Paths, game_id: &str) -> Option<String> {
     keys.iter()
         .try_fold(&config, |block, key| block.get(key))?
         .text("name")
-        .filter(|name| !name.is_empty())
         .map(str::to_owned)
 }
 
@@ -631,6 +645,163 @@ fn tool_is_ready(paths: &Paths, tool: &str) -> bool {
         && wine.join("external/D3DMetal.framework").is_dir()
         && wine.join("external/libd3dshared.dylib").is_file()
         && wine.join("wine/x86_64-windows/d3d11.dll").is_file()
+}
+
+// ---- The faster launcher ----
+
+/// Steam only finds a game's Windows saves, which Steam Cloud needs, if the
+/// tool's name contains "proton". Don't start it with "bridgeplay", because
+/// Bridgeplay manages those.
+pub const LAUNCHER_TOOL: &str = "justonmac-proton";
+
+const LAUNCHER_MANIFEST: &str = r#""manifest"
+{
+  "version" "2"
+  "commandline" "/run %verb%"
+}
+"#;
+
+/// The default Bridgeplay tool, which the launcher stands in for.
+pub fn bridgeplay_tool(paths: &Paths) -> Option<String> {
+    chosen_tool(paths, "0").filter(|tool| tool_is_ready(paths, tool))
+}
+
+/// The launcher is a copy of this program, so it needs replacing after an
+/// update. This compares their versions because the app and the Terminal
+/// version are signed differently. If the user chose another tool for this
+/// game, the launcher isn't needed.
+pub fn launcher_is_set_up(paths: &Paths) -> bool {
+    match tool_setting(paths, GAME_ID) {
+        Some(tool) if tool == LAUNCHER_TOOL => {}
+        Some(_) => return true,
+        None => return false,
+    }
+    let folder = paths
+        .steam_dir
+        .join("compatibilitytools.d")
+        .join(LAUNCHER_TOOL);
+    let same = |name: &str, text: &str| {
+        fs::read_to_string(folder.join(name)).is_ok_and(|saved| saved == text)
+    };
+    same("toolmanifest.vdf", LAUNCHER_MANIFEST)
+        && same("compatibilitytool.vdf", &launcher_description())
+        && same("version", env!("CARGO_PKG_VERSION"))
+        && folder.join("run").is_file()
+}
+
+fn launcher_description() -> String {
+    format!(
+        r#""compatibilitytools"
+{{
+  "compat_tools"
+  {{
+    "{LAUNCHER_TOOL}"
+    {{
+      "install_path" "."
+      "display_name" "justOnMac (Bridgeplay, faster start)"
+      "from_oslist" "windows"
+      "to_oslist" "macos"
+    }}
+  }}
+}}
+"#
+    )
+}
+
+/// Adds the launcher to Steam, then sets Steam to use it for this game. Steam
+/// must be closed, because it replaces its settings when it closes.
+pub fn set_up_launcher(paths: &Paths) -> Result<()> {
+    if steam_is_running(paths)? {
+        return Err("Steam was opened during setup. Quit it, then run this again.".into());
+    }
+    let tools = paths.steam_dir.join("compatibilitytools.d");
+    let folder = tools.join(LAUNCHER_TOOL);
+    // Write a new file instead of copying this one, so it doesn't keep the
+    // download's details. Use another name first, in case this is interrupted.
+    let install = || {
+        let program = fs::read(env::current_exe()?)?;
+        fs::create_dir_all(&folder)?;
+        let partial = folder.join("run.partial");
+        fs::write(&partial, program)?;
+        fs::set_permissions(&partial, fs::Permissions::from_mode(0o755))?;
+        fs::rename(&partial, folder.join("run"))?;
+        write_file(&folder.join("version"), env!("CARGO_PKG_VERSION"))?;
+        write_file(&folder.join("toolmanifest.vdf"), LAUNCHER_MANIFEST)?;
+        write_file(
+            &folder.join("compatibilitytool.vdf"),
+            &launcher_description(),
+        )
+    };
+    install().map_err(|error: io::Error| failed("add the launcher to", &folder, error))?;
+    if tool_setting(paths, GAME_ID).is_some() {
+        return Ok(());
+    }
+
+    // This file can include sign-in details, so never copy it anywhere else.
+    let path = paths.steam_dir.join("config/config.vdf");
+    let config = read_file(&path)?.ok_or_else(|| bad_file(&path, "it is missing"))?;
+    let changed = with_launcher(&config).map_err(|reason| bad_file(&path, reason))?;
+    let mode = fs::metadata(&path).map(|file| file.permissions());
+    let partial = path.with_extension("partial");
+    let save = || {
+        fs::write(&partial, "")?;
+        fs::set_permissions(&partial, mode?)?;
+        fs::write(&partial, &changed)?;
+        fs::rename(&partial, &path)
+    };
+    save().map_err(|error| {
+        let _ = fs::remove_file(&partial);
+        failed("change", &path, error)
+    })
+}
+
+/// Adds only the launcher to Steam's settings, and leaves the rest exactly
+/// the same. Checks the result before returning it.
+pub fn with_launcher(config: &str) -> Result<String> {
+    let keys = ["InstallConfigStore", "Software", "Valve", "Steam"];
+    let tools = |text: &str| -> Result<Vec<(String, Vdf)>> {
+        let mut block = parse_vdf(text)?;
+        for key in keys.iter().chain(&["CompatToolMapping"]) {
+            let Vdf::Block(entries) = block else {
+                return Err(format!("{key:?} is not in a block"));
+            };
+            let found = entries
+                .into_iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(key));
+            block = found.ok_or_else(|| format!("{key:?} is missing"))?.1;
+        }
+        match block {
+            Vdf::Block(entries) => Ok(entries),
+            Vdf::Text(_) => Err("\"CompatToolMapping\" is not a block".into()),
+        }
+    };
+    let before = tools(config)?;
+    if before.iter().any(|(id, _)| id == GAME_ID) {
+        return Err("it already has a tool for this game".into());
+    }
+    let key = "\"CompatToolMapping\"";
+    if config.matches(key).count() != 1 {
+        return Err("\"CompatToolMapping\" isn't there exactly once".into());
+    }
+    let start = config.find(key).unwrap_or_default();
+    let open = config[start..]
+        .find('{')
+        .ok_or("\"CompatToolMapping\" is not a block")?;
+    let at = start + open + 1;
+    let tabs = "\t".repeat(5);
+    let entry = format!(
+        "\n{tabs}\"{GAME_ID}\"\n{tabs}{{\n{tabs}\t\"name\"\t\t\"{LAUNCHER_TOOL}\"\n\
+         {tabs}\t\"config\"\t\t\"\"\n{tabs}\t\"priority\"\t\t\"250\"\n{tabs}}}"
+    );
+    let changed = format!("{}{entry}{}", &config[..at], &config[at..]);
+    let after = tools(&changed)?;
+    let is_right = after
+        .first()
+        .is_some_and(|(id, tool)| id == GAME_ID && tool.text("name") == Some(LAUNCHER_TOOL));
+    if !is_right || after[1..] != before[..] {
+        return Err("the launcher couldn't be added safely".into());
+    }
+    Ok(changed)
 }
 
 /// Downloads Bridgeplay, checks it, then moves it into our libs folder.

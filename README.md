@@ -31,6 +31,10 @@ For the best speed, plug in your Mac and turn off Low Power Mode.
   modifies and re-signs Steam, which removes a macOS security protection
   (hardened runtime). Valve doesn't support this, and it may break the Steam
   Subscriber Agreement.
+- justOnMac adds a launcher that skips Bridgeplay's setup steps when nothing
+  has changed, so the game starts sooner. In testing, the game sometimes got
+  stuck before its first frame, both with and without it. If that happens,
+  press **Stop** in Steam and try again.
 - It's [unclear](https://github.com/raymondchins/Bridgeplay/blob/v0.7.71/docs/GPTK-LICENSE.md)
   whether Apple's Game Porting Toolkit license covers playing games.
 - Setup has worked on one Mac with v0.1.0. The app's window hasn't been used for
@@ -74,12 +78,15 @@ Always use that copy from then on.
 
 ## Undo it
 
-1. Quit Steam. Open `Bridgeplay.app` in `program/libs` and choose **Remove
+1. In Steam, open the game's **Properties > Compatibility** and turn off its
+   compatibility tool. Quit Steam, then delete `justonmac-proton` from
+   `~/Library/Application Support/Steam/compatibilitytools.d`.
+2. Open `Bridgeplay.app` in `program/libs` and choose **Remove
    Everything**.
-2. **Before opening Steam**, copy `program/backups/steam_dev.cfg`, if it exists,
+3. **Before opening Steam**, copy `program/backups/steam_dev.cfg`, if it exists,
    to `~/Library/Application Support/Steam/Steam.AppBundle/Steam/Contents/MacOS/`.
    Otherwise, Steam may delete the game.
-3. If Steam's signature wasn't restored, reinstall the Steam app. Don't delete
+4. If Steam's signature wasn't restored, reinstall the Steam app. Don't delete
    `~/Library/Application Support/Steam`, because it may contain the game.
 
 ## Development
