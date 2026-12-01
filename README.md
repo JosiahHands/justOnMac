@@ -1,254 +1,106 @@
 # justOnMac
 
-Sets up the Steam version of Just Cause 3 on an Apple Silicon Mac with macOS 26
-or later. After that, start the game with Steam's Play button or its shortcut in
-`~/Applications`.
+Sets up the Steam version of Just Cause 3 to run on Apple Silicon Macs with
+macOS 26 or later. Then just press **Play** in Steam.
 
-**Status:** v0.1.0's full setup has worked on one Mac, and Steam starts the game
-there. v0.2.0 does the same setup, but its new window hasn't been used for a
-full setup yet.
+## Install, update or repair
 
-## How to use it
+Finish any Steam downloads, quit your games and read the [risks](#risks). Then
+choose one:
 
-Let Steam finish downloading the game and anything else, and quit any games.
-Read [Before you run it](#before-you-run-it), then choose one option.
+**Click:** [download justOnMac](https://github.com/JosiahHands/justOnMac/releases/latest/download/justOnMac.zip),
+unzip it if needed, and open it. If macOS blocks it and you trust it, click
+**Open Anyway** in **System Settings > Privacy & Security**.
 
-### Option 1: click to install
-
-1. **[Download justOnMac](https://github.com/JosiahHands/justOnMac/releases/latest/download/justOnMac.zip)**.
-   If your browser doesn't unzip it, double-click it in your Downloads folder.
-2. Double-click **justOnMac**. The first time, macOS will block it, because it
-   isn't notarized by Apple. If you trust it, go to **System Settings > Privacy
-   & Security**, click **Open Anyway** and confirm.
-3. Read what it will change, then click **Agree and Set Up**.
-
-Everything happens in one window. When it's done, click **Play Now** or
-**Close**.
-
-### Option 2: use Terminal
+**Terminal:**
 
 ```bash
 /bin/bash -c "$(curl -fsSL https://github.com/JosiahHands/justOnMac/releases/latest/download/install.sh)"
 ```
 
-Read what it will change, then type `y` and press Return. Everything runs in the
-same Terminal window, and you get your prompt back when it's done. macOS doesn't
-block this version. To read [the script](program/install.sh) first, open it here
-or download it with the address above.
+Both ask before changing anything. If the settings page opens, turn on
+**Bridgeplay** under **App Management**. If a Steam update breaks the game, quit
+Steam and use either option again. Keep the `~/justOnMac` folder, because the
+game needs it.
 
-### With either option
+## Risks
 
-- **One permission:** changing Steam needs your permission. If you haven't
-  already given it, the right settings page opens. Turn on Bridgeplay under
-  **App Management**, and setup continues by itself.
-- **Other windows:** justOnMac doesn't open Steam or the game unless you click
-  **Play Now**. Bridgeplay's icon may appear in the Dock during setup. macOS may
-  also show its own messages.
-- **Update justOnMac:** download it again, or run the same command again. If
-  everything is already set up, it changes nothing else.
-- **Fix the game after a Steam update:** quit Steam, then open justOnMac or run
-  the same command again. It always asks before changing Steam.
+- [Bridgeplay](https://github.com/raymondchins/Bridgeplay#what-bridgeplay-changes-in-steam)
+  modifies and re-signs Steam, which removes a macOS security protection
+  (hardened runtime). Valve doesn't support this, and it may break the Steam
+  Subscriber Agreement.
+- It's [unclear](https://github.com/raymondchins/Bridgeplay/blob/v0.7.71/docs/GPTK-LICENSE.md)
+  whether Apple's Game Porting Toolkit license covers playing games.
+- Setup has worked on one Mac with v0.1.0. The app's window hasn't been used for
+  a full setup yet.
 
-Keep the `justOnMac` folder in your home folder, because the game uses files in
-it. You can delete the download.
+## Supported Macs
 
-## What it does
+| Mac | Can it run the game? |
+|---|---|
+| Apple Silicon, macOS 26 or later | Yes |
+| Apple Silicon, macOS 12–15 | After a [free macOS update](https://support.apple.com/122867) |
+| Intel | [No, Bridgeplay doesn't support it](https://github.com/raymondchins/Bridgeplay/issues/1852) |
 
-1. Finds the game in any Steam library. Before the first setup, it also checks
-   that the game has finished downloading.
-2. Downloads what's missing and checks it before using it:
-   - [Bridgeplay](https://github.com/raymondchins/Bridgeplay) v0.7.71: checks
-     its checksum, developer signature and Apple notarization.
-   - Apple's Game Porting Toolkit: checks Bridgeplay's signature on the whole
-     download, then Apple's signatures on its Mac files.
-   - Wine: Bridgeplay downloads and checks this itself.
-   - Rosetta: if it's missing, installs it with macOS's own tool.
-3. Closes Steam, adds Bridgeplay to it, and sets up Wine as Steam's default way
-   to run Windows games.
-4. If `steam_dev.cfg` contains `@sSteamCmdForcePlatformType windows`, removes
-   that line. Without Bridgeplay, Steam needs it to keep the Windows version of
-   the game, so the program only removes it if the game is backed up,
-   Bridgeplay is working and Steam is closed.
+### Other options
 
-If setup closes Steam, it stays closed until you open it or click **Play Now**.
+justOnMac doesn't set these up, and we haven't tested them:
 
-justOnMac doesn't change the game's files or settings. If the lighting looks
-wrong, turn off global illumination in the game. If the screen is black, try
-adding `/borderless /windowed` to the game's launch options in Steam. Players
-reported these fixes with CrossOver; they haven't been tested with Bridgeplay.
+- **[Boot Camp](https://support.apple.com/102622)** (many Intel Macs): runs the
+  game in Windows 10, which no longer gets regular updates. Back up your Mac
+  first.
+- **[GeForce NOW](https://www.nvidia.com/geforce-now/):** streams your Steam
+  copy. Availability varies by region, and the free plan limits session length.
+- **[CrossOver](https://www.codeweavers.com/crossover)** (paid, with a free
+  trial): we found no reports of this game working on Intel or macOS 15 or
+  earlier.
 
-## Before you run it
+## Files and backups
 
-- **Steam:** Bridgeplay modifies and re-signs your Steam app. This replaces
-  Valve's signature and removes a macOS security protection (hardened runtime).
-  Valve doesn't support it, and it may break the Steam Subscriber Agreement.
-  Read [what Bridgeplay changes][changes] first.
-- **Apple's license:** it allows "developing, testing, or evaluating" games.
-  It's unclear whether that covers playing them. Read
-  [Bridgeplay's notes][license] first. After the download, Apple's license is in
-  `program/libs/gptk/License.rtf`.
-- **Steam updates:** a Steam update can remove Bridgeplay. Run justOnMac to put
-  it back. If Steam has changed too much for v0.7.71, open
-  `program/libs/Bridgeplay.app` to update Bridgeplay. Don't turn on its "Block
-  Steam client updates" option, because it also blocks security fixes.
+Downloads, logs and backups are in `~/justOnMac/program` (or `program/` if you
+built it yourself). Bridgeplay also uses
+`~/Library/Application Support/bridgeplay` and a few other fixed places.
 
-[changes]: https://github.com/raymondchins/Bridgeplay#what-bridgeplay-changes-in-steam
-[license]: https://github.com/raymondchins/Bridgeplay/blob/v0.7.71/docs/GPTK-LICENSE.md
+If Steam is set to act like it's on Windows, setup backs up the game and
+`steam_dev.cfg` to `program/backups`, then removes that setting. You can delete
+the `game-<build>` backup once the game works, but keep `steam_dev.cfg` for
+[undoing setup](#undo-it).
 
-## Where files are stored
-
-Everything justOnMac downloads or saves stays in one `program/` folder, including
-Apple's graphics. Both options use `~/justOnMac/program/`, so you can switch
-between them. Option 2 also puts the program in `~/justOnMac`. Copies built in
-the project use the project's `program/` folder. In this README, `program/`
-means whichever one you're using.
-
-This folder can't be next to the app, because macOS can run a downloaded app
-from a temporary folder that can't be changed.
-
-Bridgeplay needs the graphics in its own folder, so that folder has a link to
-them. If you move `program/`, the link breaks. Only move it
-[for a game on another drive](#if-the-game-is-on-another-drive).
-
-Some files can't be kept there:
-
-- Bridgeplay's own data, including Wine, is in
-  `~/Library/Application Support/bridgeplay` and a few other fixed places in
-  your home folder. It has no setting to change this.
-- Bridgeplay's changes to Steam have to be in Steam's own folders.
-- The game and its Windows files stay in your Steam library.
-
-## Backups
-
-Before removing the Windows setting, the program saves these in
-`program/backups/`:
-
-- **`steam_dev.cfg`:** the original file.
-- **`game-<build>`:** an instant copy of the game and Steam's record of it. It
-  uses almost no space at first, but can grow to the size of the game as the
-  game is updated. You can delete it once the game works. It must be on the
-  same drive as the game.
-
-If Steam removes the game, you may be able to restore it without downloading it
-again. This hasn't been tested. Quit Steam, then copy these from `game-<build>`
-back to your Steam library:
-
-- `Just Cause 3` goes in `steamapps/common/`
-- `appmanifest_225540.acf` goes in `steamapps/`
-
-Before you reopen Steam, make sure Bridgeplay is working or `steam_dev.cfg` has
-been put back. Otherwise, Steam may remove the game again.
-
-### If the game is on another drive
-
-This only matters if setup stops because it can't back up the game. Use option 2
-first, so the program is in `~/justOnMac`. Then move that whole folder to the
-game's drive and run the `justOnMac` program inside it. From then on, use that
-copy, because the download and the command use `~/justOnMac`.
+**Game on another drive:** if the backup fails, install with Terminal, move
+`~/justOnMac` to the game's drive, and run the `justOnMac` program inside it.
+Always use that copy from then on.
 
 ## Undo it
 
-1. Quit Steam. Open `program/libs/Bridgeplay.app` and choose **Remove
-   Everything** on the Status page.
-2. If `program/backups/steam_dev.cfg` exists, copy it to
-   `~/Library/Application Support/Steam/Steam.AppBundle/Steam/Contents/MacOS/`
-   **before you open Steam**. Otherwise, Steam may remove the Windows version of
-   the game.
-3. Reinstall the Steam app from Valve if its signature wasn't restored. Don't
-   delete `~/Library/Application Support/Steam`, because the game is in there.
-
-## Folders
-
-| Folder | Contents |
-|---|---|
-| `program/code/` | The program's code |
-| `program/libs/rust/` | Rust libraries for checking signatures |
-| `program/libs/` (everything else) | Bridgeplay and Apple's graphics (not stored in git) |
-| `program/backups/`, `program/logs/` | Backups and Bridgeplay's setup messages (not stored in git) |
-| `program/install.sh` | The script that option 2 runs |
-| `program/Info.plist` | The app's settings |
-| `run/` | The built program and app (not stored in git) |
-| `tests/` | Tests |
-| `tools/` | Development tools; Rust is installed in `tools/rust/` (not stored in git) |
+1. Quit Steam. Open `Bridgeplay.app` in `program/libs` and choose **Remove
+   Everything**.
+2. **Before opening Steam**, copy `program/backups/steam_dev.cfg`, if it exists,
+   to `~/Library/Application Support/Steam/Steam.AppBundle/Steam/Contents/MacOS/`.
+   Otherwise, Steam may delete the game.
+3. If Steam's signature wasn't restored, reinstall the Steam app. Don't delete
+   `~/Library/Application Support/Steam`, because it may contain the game.
 
 ## Development
 
-Requires an Apple Silicon Mac with Xcode or its Command Line Tools. After setup,
-building doesn't need internet.
+You need an Apple Silicon Mac with Xcode or its Command Line Tools.
 
 ```sh
-tools/setup.sh             # install Rust (first time only)
-tools/check.sh             # check licenses and formatting, lint and test
-tools/check.sh --ignored   # same, but run only the real download tests
-tools/build.sh             # build the program, app and zip file in run/
-tools/licenses.sh          # update the built-in licenses (see below)
+tools/setup.sh      # install Rust in tools/rust
+tools/check.sh      # run checks and tests (--ignored runs the download tests)
+tools/build.sh      # build the program and app in run/
+tools/licenses.sh   # run after changing LICENSE, Rust or a library
 ```
 
-The app and the Terminal version are the same program. In Finder, double-click
-`run/justOnMac.app` to use the window, or `run/justOnMac` to use Terminal.
+Merging program changes into `main` tests and publishes the next version. To
+choose the version, change it in `program/Cargo.toml` and `program/Cargo.lock`,
+or push a `vX.X.X` tag.
 
-The tests never open Bridgeplay or change the real Steam. They don't cover the
-window, which is in `program/code/window.rs`.
+## License
 
-### Releases
+[MIT](LICENSE). Notices for included code are in
+[licenses.html](program/licenses.html) and shown by `justOnMac --licenses`.
+Bridgeplay, Wine, Apple's software, Steam and the game have their own licenses
+and aren't included.
 
-[GitHub Actions](.github/workflows/release.yml) checks and builds the program,
-then publishes a release with `justOnMac.zip` (the app), `justOnMac` (the
-Terminal version) and `install.sh`:
-
-- **Automatically:** merging program changes into `main` publishes the next
-  version, such as `v0.2.1` after `v0.2.0`. Changes to only the README or tests
-  don't publish a release.
-- **With a version you choose:** before merging, set a higher version for
-  `just-on-mac` in both `program/Cargo.toml` and `program/Cargo.lock`. Or push a
-  tag in the form `vX.X.X`:
-
-  ```sh
-  git switch main && git pull
-  git tag v0.3.0 && git push origin v0.3.0
-  ```
-
-Later automatic releases continue from the highest version.
-
-If a check fails, nothing is published. Pull requests that change the workflow
-run the same checks and build, but never publish.
-
-## Licenses
-
-justOnMac is available under the [MIT License](LICENSE).
-
-The program also contains code from these projects:
-
-| Project | License |
-|---|---|
-| [ed25519-compact](https://github.com/jedisct1/rust-ed25519-compact) and [ct-codecs](https://github.com/jedisct1/rust-ct-codecs) by Frank Denis | MIT |
-| [Rust's standard library](https://github.com/rust-lang/rust) | MIT or Apache 2.0, with some parts under other licenses |
-
-All their notices are in [`program/licenses.html`](program/licenses.html) and
-built into the program. To save a copy from a downloaded version, use the
-command for your option:
-
-```sh
-~/Downloads/justOnMac.app/Contents/MacOS/justOnMac --licenses > licenses.html
-~/justOnMac/justOnMac --licenses > licenses.html
-```
-
-After changing `LICENSE`, Rust or a library, run `tools/licenses.sh`. The checks
-fail if this file is out of date.
-
-This repository and its releases don't include the software below. justOnMac or
-Bridgeplay downloads it to your Mac, or you already have it. The MIT License
-doesn't cover it:
-
-- **[Bridgeplay](https://github.com/raymondchins/Bridgeplay):** GPL-3.0, with
-  [parts under other licenses](https://github.com/raymondchins/Bridgeplay/blob/v0.7.71/NOTICE).
-- **Wine:** LGPL-2.1 or later. Bridgeplay's version also includes parts under
-  other licenses.
-- **Apple's Game Porting Toolkit and Rosetta:** Apple's licenses. See
-  [Before you run it](#before-you-run-it).
-- **Steam and Just Cause 3:** their owners' terms. You need your own copy of the
-  game.
-
-This is an unofficial project. It isn't affiliated with or endorsed by Apple,
-Valve, Bridgeplay, CodeWeavers, or the makers or publisher of Just Cause 3.
-Their names and trademarks belong to them.
+This unofficial project isn't affiliated with the owners of any software named
+here.

@@ -6,14 +6,11 @@ set -euo pipefail
 url="https://github.com/JosiahHands/justOnMac/releases/latest/download/justOnMac"
 folder="$HOME/justOnMac"
 
-# uname can say that an Apple Silicon Mac is an Intel one, so ask macOS.
-if [ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" != "1" ]; then
-    echo "justOnMac needs an Apple Silicon Mac." >&2
-    exit 1
-fi
+# justOnMac explains whether this Mac can run the game, but it can't open on
+# anything older than this.
 version="$(sw_vers -productVersion)"
-if [ "${version%%.*}" -lt 26 ]; then
-    echo "justOnMac needs macOS 26 or later. This Mac has macOS $version." >&2
+if [ "${version%%.*}" -lt 12 ]; then
+    echo "justOnMac needs macOS 12 or later. This Mac has macOS $version." >&2
     exit 1
 fi
 

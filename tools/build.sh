@@ -1,13 +1,20 @@
 #!/bin/bash
-# Builds the program, and puts these in run/:
+# Builds the program for Apple Silicon and Intel, and puts these in run/:
 # - justOnMac: the Terminal version
 # - justOnMac.app: the same program, but it opens in its own window
 # - justOnMac.zip: the app, ready to download
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 
-cargo build --release --locked --manifest-path program/Cargo.toml
-install -m 755 program/target/release/just-on-mac run/justOnMac
+targets=(aarch64-apple-darwin x86_64-apple-darwin)
+programs=()
+for target in "${targets[@]}"; do
+    cargo build --release --locked --manifest-path program/Cargo.toml --target "$target"
+    programs+=("program/target/$target/release/just-on-mac")
+done
+# Combine them into one program. macOS chooses the right one for each Mac.
+lipo -create -output run/justOnMac "${programs[@]}"
+codesign --force --sign - run/justOnMac
 
 app="run/justOnMac.app"
 rm -rf "$app" run/justOnMac.zip

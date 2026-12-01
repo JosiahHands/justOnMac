@@ -7,8 +7,8 @@ use std::cell::RefCell;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::{env, fs};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::{env, fs, thread};
 
 use just_on_mac::*;
 
@@ -55,6 +55,8 @@ impl FakeMac {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let home = env::temp_dir().join(format!("just-on-mac-test-{}-{id}", process::id()));
         let paths = Paths {
+            apple_silicon: true,
+            macos: "26.0".into(),
             steam_dir: home.join("Library/Application Support/Steam"),
             steam_app: home.join("Steam.app"),
             shortcut: home.join("Applications/Just Cause 3.app"),
@@ -232,6 +234,54 @@ fn install_game(library: &Path) {
 fn assert_error<T: std::fmt::Debug>(result: Result<T>, expected: &str) {
     let error = result.unwrap_err();
     assert!(error.contains(expected), "{error}");
+}
+
+// ---- Checking the Mac ----
+
+#[test]
+fn supports_only_macs_that_bridgeplay_supports() {
+    let mut mac = FakeMac::new();
+    for (apple_silicon, macos, expected) in [
+        (true, "26", None),
+        (true, "26.6.2", None),
+        (true, "27.1", None),
+        (true, "100.0", None),
+        (true, "25.9", Some("This Mac has macOS 25.9.")),
+        (true, "15.7.1", Some("This Mac has macOS 15.7.1.")),
+        (true, "12.0", Some("This Mac has macOS 12.0.")),
+        (false, "15.7.1", Some("This Mac has an Intel processor.")),
+        (false, "26.6.2", Some("This Mac has an Intel processor.")),
+        (true, "", Some("Could not understand the macOS version")),
+        (true, "new", Some("Could not understand the macOS version")),
+    ] {
+        mac.paths.apple_silicon = apple_silicon;
+        mac.paths.macos = macos.into();
+        match expected {
+            None => check_mac(&mac.paths).unwrap(),
+            Some(expected) => assert_error(check_mac(&mac.paths), expected),
+        }
+    }
+}
+
+#[test]
+fn changes_nothing_on_an_unsupported_mac() {
+    for (apple_silicon, macos) in [(false, "26.6.2"), (true, "15.7.1")] {
+        let mut mac = FakeMac::new();
+        install_game(mac.steam());
+        fs::create_dir_all(&mac.paths.steam_app).unwrap();
+        write(&mac.dev_cfg(), FORCE_WINDOWS);
+        mac.turn_on("steam-is-open");
+        fs::remove_dir(&mac.paths.program_dir).unwrap();
+        mac.paths.apple_silicon = apple_silicon;
+        mac.paths.macos = macos.into();
+
+        let result = install(&mac.paths, approval_is_not_needed);
+        assert_error(result, "Nothing was changed.");
+        assert_eq!(mac.opened(), "");
+        assert!(mac.dev_cfg().exists());
+        // It doesn't even create its own folder.
+        assert!(!mac.paths.program_dir.exists());
+    }
 }
 
 // ---- Finding the game ----
@@ -842,6 +892,26 @@ fn only_one_copy_can_run_at_a_time() {
 }
 
 #[test]
+fn releases_the_lock_even_while_other_programs_are_starting() {
+    // A program that's starting can briefly share the open lock file.
+    let mac = FakeMac::new();
+    let stop = AtomicBool::new(false);
+    let still_locked = thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = Command::new("/usr/bin/true").output();
+                }
+            });
+        }
+        let failures = (0..5000).filter(|_| lock(&mac.paths).is_err()).count();
+        stop.store(true, Ordering::Relaxed);
+        failures
+    });
+    assert_eq!(still_locked, 0);
+}
+
+#[test]
 fn refuses_to_open_a_fake_bridgeplay_or_change_steam() {
     let mac = FakeMac::new();
     install_game(mac.steam());
@@ -1007,4 +1077,15 @@ fn installer_keeps_the_old_copy_if_the_download_fails() {
             .unwrap()
             .contains("old version")
     );
+}
+
+#[test]
+fn installer_changes_nothing_if_macos_is_too_old() {
+    let mac = FakeMac::new();
+    for (version, works) in [("10.15.7", false), ("11.7", false), ("12.0", true)] {
+        write_script(&mac.home.join("bin/sw_vers"), &format!("echo {version}"));
+        let output = run_installer(&mac, FAKE_CURL);
+        assert_eq!(output.status.code(), Some(if works { 3 } else { 1 }));
+        assert_eq!(mac.home.join("justOnMac").exists(), works, "{version}");
+    }
 }
