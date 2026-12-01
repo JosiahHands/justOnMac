@@ -5,7 +5,8 @@
 #   program/Cargo.toml if it's higher than the last release. Otherwise, it adds
 #   one to the last number, such as v0.2.0 to v0.2.1.
 # - Pushing a vX.X.X tag publishes that version.
-# - Pull requests that change this file run everything except publishing.
+# - Pull requests that change the program, tools, tests or this file run
+#   everything except publishing.
 name: Release
 
 on:
@@ -19,7 +20,13 @@ on:
       - "tools/**"
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
   pull_request:
-    paths: [".github/workflows/release.yml"]
+    paths:
+      - ".cargo/**"
+      - ".github/workflows/release.yml"
+      - "program/**"
+      - "rust-toolchain.toml"
+      - "tests/**"
+      - "tools/**"
 
 # Publish one release at a time for each branch or tag, so two merges can't
 # choose the same version.

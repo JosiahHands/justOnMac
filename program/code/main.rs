@@ -4,7 +4,9 @@ use std::env;
 use std::io::{self, IsTerminal, Write};
 use std::process::{self, ExitCode};
 
-use just_on_mac::{Paths, Result, ask_for_approval, check_mac, install, start_game};
+use just_on_mac::{
+    Paths, Result, ask_for_approval, check_mac, install, power_settings, ready_message, start_game,
+};
 
 /// The licenses for all the code in this program. They're built in because
 /// they have to come with every copy. Created by tools/licenses.sh.
@@ -39,8 +41,7 @@ fn use_terminal() -> ExitCode {
     };
     match Paths::for_this_mac().and_then(|paths| install(&paths, approve)) {
         Ok(()) => {
-            println!("\nDone. To play, open Steam and press Play.");
-            println!("The first start can take a few minutes.");
+            println!("\nDone. {}", ready_message(&power_settings()));
             ExitCode::SUCCESS
         }
         Err(error) => {
@@ -78,8 +79,8 @@ fn install_in_window() -> Result<()> {
         Ok(())
     })?;
 
-    let text = "To play, open Steam and press Play. The first start can take a few minutes.";
-    if window::ask("Just Cause 3 is ready", text, "Close", "Play Now") {
+    let text = ready_message(&power_settings());
+    if window::ask("Just Cause 3 is ready", &text, "Close", "Play Now") {
         start_game(&paths)?;
     }
     Ok(())

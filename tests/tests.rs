@@ -729,6 +729,23 @@ fn starts_the_game_in_the_steam_bridgeplay_changed() {
 }
 
 #[test]
+fn warns_about_low_power_mode_only_when_it_is_on() {
+    for (settings, warns) in [
+        ("Currently in use:\n powermode            1\n sleep 1", true),
+        (" lowpowermode         1", true),
+        (" powermode            0", false),
+        (" powermode            2", false),
+        (" lowpowermode         0\n hibernatemode 1", false),
+        (" highpowermode        1", false),
+        ("", false),
+    ] {
+        let message = ready_message(settings);
+        assert!(message.starts_with("To play, open Steam"));
+        assert_eq!(message.contains("Low Power Mode"), warns, "{settings:?}");
+    }
+}
+
+#[test]
 fn opens_and_changes_nothing_when_everything_is_set_up() {
     let mac = FakeMac::new();
     install_game(mac.steam());

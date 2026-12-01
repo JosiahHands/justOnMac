@@ -354,6 +354,29 @@ Type y and press Return to continue: "
     }
 }
 
+/// What to tell the user when everything is ready. `power_settings` is what
+/// `pmset -g` prints.
+pub fn ready_message(power_settings: &str) -> String {
+    let mut message =
+        "To play, open Steam and press Play. The first start can take a few minutes.".to_owned();
+    // The name depends on the Mac. For both, 1 is Low Power Mode.
+    let low_power = power_settings.lines().any(|line| {
+        let words: Vec<_> = line.split_whitespace().collect();
+        matches!(words[..], ["lowpowermode" | "powermode", "1", ..])
+    });
+    if low_power {
+        message += "\n\nLow Power Mode is on, which can slow the game down. For the best \
+                    speed, plug in your Mac and turn it off in System Settings > Battery.";
+    }
+    message
+}
+
+/// Returns nothing if the settings can't be read, because they only affect
+/// the advice in `ready_message`.
+pub fn power_settings() -> String {
+    run(Command::new("/usr/bin/pmset").arg("-g")).unwrap_or_default()
+}
+
 /// Starts the game the same way as Steam's Play button.
 pub fn start_game(paths: &Paths) -> Result<()> {
     // Don't open Steam while another copy of this program is changing it.

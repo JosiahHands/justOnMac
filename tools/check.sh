@@ -7,4 +7,5 @@ source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 tools/licenses.sh --check
 cargo fmt --manifest-path program/Cargo.toml -- --check
 cargo clippy --locked --manifest-path program/Cargo.toml --all-targets -- -D warnings
+/usr/bin/python3 tests/test_tools.py
 cargo test --locked --manifest-path program/Cargo.toml -- "$@"
