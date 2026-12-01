@@ -56,6 +56,18 @@ pub struct Paths {
     pub open: PathBuf,
     pub pgrep: PathBuf,
     pub codesign: PathBuf,
+    /// Exists if Apple's Rosetta is installed.
+    pub rosetta: PathBuf,
+    /// Shows messages in the app's window, instead of printing them.
+    pub window: Option<fn(Message)>,
+}
+
+/// What setup tells the user as it runs.
+pub enum Message<'a> {
+    /// What it's doing now.
+    Status(&'a str),
+    /// How far along that is. Each one replaces the last.
+    Progress(&'a str),
 }
 
 impl Paths {
@@ -65,7 +77,7 @@ impl Paths {
         let program_dir = env::current_exe()
             .and_then(fs::canonicalize)
             .ok()
-            .and_then(|exe| program_dir_for(&exe))
+            .and_then(|exe| program_dir_for(&exe, &home))
             .ok_or("The folder that justOnMac is in could not be found.")?;
         Ok(Self {
             steam_dir: support.join("Steam"),
@@ -76,6 +88,8 @@ impl Paths {
             open: "/usr/bin/open".into(),
             pgrep: "/usr/bin/pgrep".into(),
             codesign: "/usr/bin/codesign".into(),
+            rosetta: "/Library/Apple/usr/libexec/oah/libRosettaRuntime".into(),
+            window: None,
         })
     }
 
@@ -87,34 +101,56 @@ impl Paths {
     pub fn backups(&self) -> PathBuf {
         self.program_dir.join("backups")
     }
+
+    /// Messages can use more than one line. Spaces at the start of a line are
+    /// only for Terminal.
+    fn show(&self, message: &str) {
+        match self.window {
+            Some(show) => {
+                let words: Vec<_> = message.split_whitespace().collect();
+                show(Message::Status(&words.join(" ")));
+            }
+            None => println!("{message}"),
+        }
+    }
 }
 
 /// Chooses where this program saves files. In the project, that's the program
-/// folder next to run/. A downloaded copy uses a program folder next to itself.
-/// Both are based on where this program is, so they can be moved.
-pub fn program_dir_for(exe: &Path) -> Option<PathBuf> {
-    let folder = exe.parent()?;
+/// folder next to run/. Otherwise, it's a program folder next to this program
+/// if it has already used one, so it can be moved. If not, it's in the user's
+/// home folder. It can't always be next to this program, because macOS can run
+/// a downloaded app from a temporary folder that can't be changed.
+pub fn program_dir_for(exe: &Path, home: &Path) -> Option<PathBuf> {
+    // If this is the app, use the folder that the whole app is in.
+    let app = exe
+        .ancestors()
+        .find(|path| path.extension().is_some_and(|end| end == "app"));
+    let folder = app.unwrap_or(exe).parent()?;
     if folder.ends_with("run") {
         let project = folder.with_file_name("program");
         if project.is_dir() {
             return Some(project);
         }
     }
-    Some(folder.join("program"))
+    let next_to_this = folder.join("program");
+    if next_to_this.join(".lock").exists() {
+        return Some(next_to_this);
+    }
+    Some(home.join("justOnMac/program"))
 }
 
-/// Sets up anything that's missing, then starts the game. Calls `approve`
-/// before downloading or changing anything.
-pub fn play(paths: &Paths, approve: impl FnOnce() -> Result<()>) -> Result<()> {
-    // Keep this until the game starts, so another copy of this program can't
+/// Sets up anything that's missing. Before downloading or changing anything,
+/// gives `approve` a list of the changes.
+pub fn install(paths: &Paths, approve: impl FnOnce(&str) -> Result<()>) -> Result<()> {
+    // Keep this until setup finishes, so another copy of this program can't
     // act on old checks or open Steam while it's being changed.
     let _lock = lock(paths)?;
 
-    println!("[1/3] Finding Just Cause 3...");
+    paths.show("[1/3] Finding Just Cause 3...");
     let game = find_game(&paths.steam_dir);
     if let Ok(game) = &game {
-        println!("      Found build {}", game.build_id);
-        println!("      {}", game.install_dir.display());
+        paths.show(&format!("      Found build {}", game.build_id));
+        paths.show(&format!("      {}", game.install_dir.display()));
     }
     if !paths.steam_app.is_dir() {
         return Err("Steam is not in the Applications folder. Move it there, \
@@ -133,7 +169,7 @@ pub fn play(paths: &Paths, approve: impl FnOnce() -> Result<()>) -> Result<()> {
     if has_windows_setting || !set_up_before {
         game?;
     } else if game.is_err() {
-        println!("      Steam will finish anything the game needs");
+        paths.show("      Steam will finish anything the game needs");
     }
 
     // Steam uses a game's own tool instead of the default, so setting up the
@@ -151,33 +187,33 @@ pub fn play(paths: &Paths, approve: impl FnOnce() -> Result<()>) -> Result<()> {
 
     let needs_bridgeplay = !bridgeplay_is_set_up(paths);
     if needs_bridgeplay || has_windows_setting {
-        approve()?;
+        approve(&changes(paths))?;
         set_up(paths, needs_bridgeplay, has_windows_setting)?;
     } else {
-        println!("      Everything is already set up");
+        paths.show("      Everything is already set up");
     }
-    start_game(paths)
+    Ok(())
 }
 
 fn set_up(paths: &Paths, needs_bridgeplay: bool, has_windows_setting: bool) -> Result<()> {
-    println!("[2/3] Getting everything ready...");
+    paths.show("[2/3] Getting everything ready...");
     if needs_bridgeplay {
         let app = paths.bridgeplay_app();
         if !app.exists() {
-            install_bridgeplay(&app)?;
+            install_bridgeplay(paths)?;
         }
         check_signature(&app)?;
         install_graphics(paths)?;
-        install_rosetta()?;
+        install_rosetta(paths)?;
     }
 
-    println!("[3/3] Setting up Steam...");
+    paths.show("[3/3] Setting up Steam...");
     quit_steam(paths)?;
     if has_windows_setting {
         // Check again, because Steam may have started an update since step 1.
         let game = find_game(&paths.steam_dir)?;
         back_up_game(&game, paths)?;
-        println!("      Backed up the game (uses almost no extra space)");
+        paths.show("      Backed up the game (uses almost no extra space)");
     }
     if needs_bridgeplay {
         set_up_bridgeplay(paths)?;
@@ -193,23 +229,20 @@ fn set_up(paths: &Paths, needs_bridgeplay: bool, has_windows_setting: bool) -> R
             return Err("Bridgeplay stopped working during setup. Run this again.".into());
         }
         stop_forcing_windows(paths)?;
-        println!("      Removed the setting that makes Steam act like it's on Windows");
+        paths.show("      Removed the setting that makes Steam act like it's on Windows");
     }
     if shortcut_opens_game(&paths.shortcut) {
-        println!("      The shortcut in Applications starts the game too");
+        paths.show("      The shortcut in Applications starts the game too");
     }
     Ok(())
 }
 
-/// Explains what setup changes, and continues only if the user types "y".
-pub fn ask_for_approval(is_terminal: bool, input: &mut impl BufRead) -> Result<()> {
-    if !is_terminal {
-        return Err("Setup needs your approval. Open justOnMac from Finder.".into());
-    }
-    print!(
-        "
-Before you continue, setup will:
-
+/// Lists what setup changes. In each item, every line after the first starts
+/// with two spaces.
+fn changes(paths: &Paths) -> String {
+    let license = paths.program_dir.join("libs/gptk/License.rtf");
+    let mut changes = format!(
+        "\
 - Close Steam. Finish any other Steam downloads and games first.
 - Add Bridgeplay to your Steam app and re-sign it. This replaces Valve's
   signature and removes a macOS security protection. Valve doesn't support
@@ -218,11 +251,30 @@ Before you continue, setup will:
   Apple's license allows developing, testing or evaluating games. It's
   unclear whether that covers playing them. Bridgeplay explains this here:
   https://github.com/raymondchins/Bridgeplay/blob/v0.7.71/docs/GPTK-LICENSE.md
-  Apple's license will be saved in program/libs/gptk/License.rtf. Only
-  continue if you accept it.
+  Apple's license will be saved here. Only continue if you accept it:
+  {license}
 - If Steam is set to act like it's on Windows, back up the game and that
-  setting, then remove the setting.
-- Start the game.
+  setting, then remove the setting.",
+        license = license.display()
+    );
+    if !paths.rosetta.exists() {
+        changes += "
+- Install Apple's Rosetta. Only continue if you've read and accept its
+  license, which is listed here: https://www.apple.com/legal/sla/";
+    }
+    changes
+}
+
+/// Lists the changes in Terminal, and continues only if the user types "y".
+pub fn ask_for_approval(changes: &str, is_terminal: bool, input: &mut impl BufRead) -> Result<()> {
+    if !is_terminal {
+        return Err("Setup needs your approval. Run justOnMac in Terminal.".into());
+    }
+    print!(
+        "
+Before you continue, setup will:
+
+{changes}
 
 The README explains how to undo this.
 
@@ -239,6 +291,8 @@ Type y and press Return to continue: "
 
 /// Starts the game the same way as Steam's Play button.
 pub fn start_game(paths: &Paths) -> Result<()> {
+    // Don't open Steam while another copy of this program is changing it.
+    let _lock = lock(paths)?;
     // Naming the app makes sure this opens the Steam that Bridgeplay changed.
     run(Command::new(&paths.open)
         .arg("-a")
@@ -257,7 +311,7 @@ pub fn lock(paths: &Paths) -> Result<File> {
         .and_then(|()| File::create(&path))
         .map_err(|error| failed("create", &path, error))?;
     file.try_lock()
-        .map_err(|_| "Setup is already running in another window.")?;
+        .map_err(|_| "justOnMac is already running. Let it finish first.")?;
     Ok(file)
 }
 
@@ -399,7 +453,7 @@ pub fn back_up_game(game: &Game, paths: &Paths) -> Result<()> {
     result.map_err(|error| {
         let mut message = failed("back up", &game.install_dir, &error);
         if error.kind() == io::ErrorKind::CrossesDevices {
-            message += ". Move the folder that justOnMac is in to the same drive as the game, then run this again.";
+            message += ". The README explains what to do when the game is on another drive.";
         }
         message
     })
@@ -481,12 +535,12 @@ fn tool_is_ready(paths: &Paths, tool: &str) -> bool {
         && wine.join("wine/x86_64-windows/d3d11.dll").is_file()
 }
 
-/// Downloads Bridgeplay, checks it, then moves it to `app`.
-pub fn install_bridgeplay(app: &Path) -> Result<()> {
-    println!("      Downloading Bridgeplay (31 MB)...");
-    install_download(app, |work| {
+/// Downloads Bridgeplay, checks it, then moves it into our libs folder.
+pub fn install_bridgeplay(paths: &Paths) -> Result<()> {
+    paths.show("      Downloading Bridgeplay (31 MB)...");
+    install_download(&paths.bridgeplay_app(), |work| {
         let zip = work.join("Bridgeplay.zip");
-        download(BRIDGEPLAY_URL, &zip)?;
+        download(paths, BRIDGEPLAY_URL, &zip)?;
         let checksum = run(Command::new("/usr/bin/shasum")
             .args(["-a", "256"])
             .arg(&zip))?;
@@ -515,8 +569,8 @@ pub fn install_graphics(paths: &Paths) -> Result<()> {
 
     let graphics = paths.program_dir.join("libs/gptk");
     if !graphics.exists() {
-        println!("      Downloading Apple's graphics (47 MB)...");
-        install_download(&graphics, download_graphics)?;
+        paths.show("      Downloading Apple's graphics (47 MB)...");
+        install_download(&graphics, |work| download_graphics(paths, work))?;
     }
     check_graphics(&graphics)?;
 
@@ -529,12 +583,12 @@ pub fn install_graphics(paths: &Paths) -> Result<()> {
         .map_err(|error| failed("create", &link, error))
 }
 
-fn download_graphics(work: &Path) -> Result<PathBuf> {
+fn download_graphics(paths: &Paths, work: &Path) -> Result<PathBuf> {
     let zip = work.join("graphics.zip");
     let signature = work.join("graphics.zip.sig");
     for attempt in 1.. {
-        download(&format!("{GRAPHICS_URL}.sig"), &signature)?;
-        download(GRAPHICS_URL, &zip)?;
+        download(paths, &format!("{GRAPHICS_URL}.sig"), &signature)?;
+        download(paths, GRAPHICS_URL, &zip)?;
         let data = fs::read(&zip).map_err(|error| failed("read", &zip, error))?;
         let text = read_file(&signature)?.unwrap_or_default();
         match check_download(&data, &text) {
@@ -543,7 +597,7 @@ fn download_graphics(work: &Path) -> Result<PathBuf> {
             // Bridgeplay replaces these two files a few seconds apart, so they
             // may not match. Download both again.
             Err(_) => {
-                println!("      The download didn't pass its check. Trying again...");
+                paths.show("      The download didn't pass its check. Trying again...");
                 let _ = fs::remove_file(&zip);
                 let _ = fs::remove_file(&signature);
                 thread::sleep(Duration::from_secs(10));
@@ -618,10 +672,10 @@ fn unzip(zip: &Path, folder: &Path) -> Result<()> {
     run(ditto.args(["-x", "-k"]).arg(zip).arg(folder)).map(|_| ())
 }
 
-fn download(url: &str, file: &Path) -> Result<()> {
+fn download(paths: &Paths, url: &str, file: &Path) -> Result<()> {
     for attempt in 1..=5 {
         if attempt > 1 {
-            println!("      The download was interrupted. Trying again...");
+            paths.show("      The download was interrupted. Trying again...");
             thread::sleep(Duration::from_secs(2));
         }
         // "--continue-at -" resumes from what the last attempt downloaded.
@@ -672,25 +726,23 @@ pub fn check_signature(app: &Path) -> Result<()> {
     })
 }
 
-fn install_rosetta() -> Result<()> {
-    if Path::new("/Library/Apple/usr/libexec/oah/libRosettaRuntime").exists() {
+/// The user accepts Rosetta's license when they approve the setup.
+fn install_rosetta(paths: &Paths) -> Result<()> {
+    if paths.rosetta.exists() {
         return Ok(());
     }
-    // This shows Apple's license and waits for the user to accept it.
-    println!("      Installing Apple's Rosetta...");
-    let status = Command::new("/usr/sbin/softwareupdate")
-        .arg("--install-rosetta")
-        .status();
-    if status.is_ok_and(|status| status.success()) {
-        return Ok(());
-    }
-    Err("Rosetta could not be installed. Run this again to retry.".into())
+    paths.show("      Installing Apple's Rosetta...");
+    run(Command::new("/usr/sbin/softwareupdate").args(["--install-rosetta", "--agree-to-license"]))
+        .map(|_| ())
+        .map_err(|error| {
+            format!("Rosetta could not be installed. Run this again to retry. {error}")
+        })
 }
 
 /// Adds Bridgeplay to Steam, then installs Wine and makes it the default way to
 /// run Windows games. Steam must be closed.
 pub fn set_up_bridgeplay(paths: &Paths) -> Result<()> {
-    println!("      Adding Bridgeplay to Steam...");
+    paths.show("      Adding Bridgeplay to Steam...");
     // With "--unattended", Bridgeplay stops if Steam has been opened again,
     // instead of closing it.
     let install = ["--install-into-steam", "--unattended"];
@@ -707,9 +759,11 @@ pub fn set_up_bridgeplay(paths: &Paths) -> Result<()> {
             Err(_) => {}
         }
         if attempt == 1 {
-            println!("      macOS needs your permission. In the settings window, turn on");
-            println!("      Bridgeplay under App Management. If it's already on, turn it");
-            println!("      off and on again. Setup will then continue by itself.");
+            paths.show(
+                "      macOS needs your permission. In the settings window, turn on
+      Bridgeplay under App Management. If it's already on, turn it
+      off and on again. Setup will then continue by itself.",
+            );
             run(Command::new(&paths.open).arg(
                 "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension\
                  ?Privacy_AppBundles",
@@ -718,7 +772,7 @@ pub fn set_up_bridgeplay(paths: &Paths) -> Result<()> {
         thread::sleep(Duration::from_secs(3));
     }
 
-    println!("      Installing Wine (about 530 MB)...");
+    paths.show("      Installing Wine (about 530 MB)...");
     let output = run_bridgeplay(paths, &["--setup-winecx"], "WineCX is set up.")?;
     if !output.contains("Game Porting Toolkit linked") {
         return Err(format!(
@@ -771,12 +825,17 @@ fn run_bridgeplay(paths: &Paths, command: &[&str], finished: &str) -> Result<Str
         // Keep updating one line, because downloads print a lot of progress.
         let latest = text.lines().last().unwrap_or_default();
         if latest != shown {
-            print!("\r\x1b[2K      {latest}");
-            let _ = io::stdout().flush();
+            match paths.window {
+                Some(show) => show(Message::Progress(latest)),
+                None => {
+                    print!("\r\x1b[2K      {latest}");
+                    let _ = io::stdout().flush();
+                }
+            }
             shown = latest.to_owned();
         }
         if closed {
-            if !shown.is_empty() {
+            if !shown.is_empty() && paths.window.is_none() {
                 println!();
             }
             if text.lines().any(|line| line.ends_with(finished)) {
@@ -802,7 +861,7 @@ pub fn quit_steam(paths: &Paths) -> Result<()> {
     if !steam_is_running(paths)? {
         return Ok(());
     }
-    println!("      Closing Steam...");
+    paths.show("      Closing Steam...");
     run(Command::new(&paths.open).args(["-g", "steam://exit"]))?;
     for _ in 0..60 {
         thread::sleep(Duration::from_secs(1));

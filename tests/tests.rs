@@ -1,10 +1,12 @@
 //! These tests use temporary folders, never the real Steam or program folder.
 //! They replace `open` and `pgrep` with scripts, so they can't open, close or
-//! change any real apps. They never run the real program.
+//! change any real apps. They never run the real program. The installer's
+//! tests replace its download, so they never use the internet.
 
+use std::cell::RefCell;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process;
+use std::process::{self, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::{env, fs};
 
@@ -61,9 +63,12 @@ impl FakeMac {
             open: home.join("open"),
             pgrep: home.join("pgrep"),
             codesign: home.join("codesign"),
+            rosetta: home.join("rosetta"),
+            window: None,
         };
         fs::create_dir_all(&paths.steam_dir).unwrap();
         fs::create_dir_all(&paths.program_dir).unwrap();
+        write(&paths.rosetta, "");
         write_script(&paths.open, FAKE_OPEN);
         write_script(&paths.pgrep, r#"[ -e "$(dirname "$0")/steam-is-open" ]"#);
         write_script(
@@ -169,11 +174,6 @@ impl FakeMac {
             .collect()
     }
 
-    fn start_command(&self) -> String {
-        let steam = self.paths.steam_app.display();
-        format!("-a {steam} steam://run/225540\n")
-    }
-
     /// Where Bridgeplay looks for Apple's graphics.
     fn graphics(&self) -> PathBuf {
         let data = &self.paths.bridgeplay_data;
@@ -201,7 +201,7 @@ fn write_script(path: &Path, script: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-fn approval_is_not_needed() -> Result<()> {
+fn approval_is_not_needed(_: &str) -> Result<()> {
     panic!("asked for approval")
 }
 
@@ -472,7 +472,7 @@ fn refuses_apps_not_signed_by_bridgeplay() {
 fn downloads_and_checks_the_real_bridgeplay() {
     let mac = FakeMac::new();
     let app = mac.paths.bridgeplay_app();
-    install_bridgeplay(&app).unwrap();
+    install_bridgeplay(&mac.paths).unwrap();
     check_signature(&app).unwrap();
 
     // Only the app is left behind, and everything stayed in program/libs.
@@ -672,17 +672,21 @@ fn starts_the_game_in_the_steam_bridgeplay_changed() {
 
     write_script(&mac.paths.open, "echo 'No Steam' >&2; exit 1");
     assert_error(start_game(&mac.paths), "No Steam");
+
+    // Steam must stay closed while another copy changes it.
+    let _other = lock(&mac.paths).unwrap();
+    assert_error(start_game(&mac.paths), "already running");
 }
 
 #[test]
-fn only_starts_the_game_when_everything_is_set_up() {
+fn opens_and_changes_nothing_when_everything_is_set_up() {
     let mac = FakeMac::new();
     install_game(mac.steam());
     mac.set_up_bridgeplay();
     mac.turn_on("steam-is-open");
 
-    play(&mac.paths, approval_is_not_needed).unwrap();
-    assert_eq!(mac.opened(), mac.start_command());
+    install(&mac.paths, approval_is_not_needed).unwrap();
+    assert_eq!(mac.opened(), "");
     assert!(mac.saved().is_empty());
 }
 
@@ -692,8 +696,8 @@ fn lets_steam_update_the_game_once_everything_is_set_up() {
     mac.set_up_bridgeplay();
     write_manifest(mac.steam(), 4 | 2, "20206564");
 
-    play(&mac.paths, approval_is_not_needed).unwrap();
-    assert_eq!(mac.opened(), mac.start_command());
+    install(&mac.paths, approval_is_not_needed).unwrap();
+    assert_eq!(mac.opened(), "");
 }
 
 #[test]
@@ -705,11 +709,11 @@ fn can_repair_bridgeplay_when_the_game_looks_unfinished() {
     fs::remove_file(mac.dylib()).unwrap();
 
     // It gets as far as asking, instead of stopping at the game.
-    assert_error(play(&mac.paths, || Err("Asked".into())), "Asked");
+    assert_error(install(&mac.paths, |_| Err("Asked".into())), "Asked");
 
     // With the Windows setting, the game must be ready.
     write(&mac.dev_cfg(), FORCE_WINDOWS);
-    assert_error(play(&mac.paths, approval_is_not_needed), "is not ready");
+    assert_error(install(&mac.paths, approval_is_not_needed), "is not ready");
     assert_eq!(mac.opened(), "");
 }
 
@@ -720,7 +724,7 @@ fn changes_nothing_if_the_game_is_not_ready() {
     fs::create_dir_all(&mac.paths.steam_app).unwrap();
     write(&mac.dev_cfg(), FORCE_WINDOWS);
 
-    assert_error(play(&mac.paths, approval_is_not_needed), "is not ready");
+    assert_error(install(&mac.paths, approval_is_not_needed), "is not ready");
     assert_eq!(mac.opened(), "");
     assert!(mac.dev_cfg().exists());
     assert!(mac.saved().is_empty());
@@ -734,7 +738,7 @@ fn changes_nothing_if_the_game_uses_a_tool_that_is_not_ready() {
     write(&mac.dev_cfg(), FORCE_WINDOWS);
     mac.set_tools(&[("0", TOOL), ("225540", "another-tool")]);
 
-    let result = play(&mac.paths, approval_is_not_needed);
+    let result = install(&mac.paths, approval_is_not_needed);
     assert_error(result, "with \"another-tool\"");
     assert_eq!(mac.opened(), "");
     assert!(mac.dev_cfg().exists());
@@ -748,7 +752,7 @@ fn changes_nothing_without_approval() {
     write(&mac.dev_cfg(), FORCE_WINDOWS);
     mac.turn_on("steam-is-open");
 
-    assert_error(play(&mac.paths, || Err("No".into())), "No");
+    assert_error(install(&mac.paths, |_| Err("No".into())), "No");
     assert_eq!(mac.opened(), "");
     assert!(mac.dev_cfg().exists());
     assert!(mac.saved().is_empty());
@@ -757,14 +761,14 @@ fn changes_nothing_without_approval() {
 #[test]
 fn only_y_counts_as_approval() {
     for answer in ["y\n", "Y\n", " y \n"] {
-        ask_for_approval(true, &mut answer.as_bytes()).unwrap();
+        ask_for_approval("", true, &mut answer.as_bytes()).unwrap();
     }
     for answer in ["", "\n", "n\n", "yes please\n", "no\ny\n"] {
-        let result = ask_for_approval(true, &mut answer.as_bytes());
+        let result = ask_for_approval("", true, &mut answer.as_bytes());
         assert_error(result, "nothing was changed");
     }
     // Nothing can approve it automatically.
-    let result = ask_for_approval(false, &mut "y\n".as_bytes());
+    let result = ask_for_approval("", false, &mut "y\n".as_bytes());
     assert_error(result, "needs your approval");
 }
 
@@ -776,13 +780,13 @@ fn closes_steam_and_backs_up_the_game_before_changing_the_setting() {
     write(&mac.dev_cfg(), FORCE_WINDOWS);
     mac.turn_on("steam-is-open");
 
-    play(&mac.paths, || Ok(())).unwrap();
-    let start = mac.start_command();
-    assert_eq!(mac.opened(), format!("-g steam://exit\n{start}"));
+    install(&mac.paths, |_| Ok(())).unwrap();
+    // It leaves starting Steam and the game to the user.
+    assert_eq!(mac.opened(), "-g steam://exit\n");
     assert!(mac.paths.backups().join("game-20206564").is_dir());
     assert!(!mac.dev_cfg().exists());
 
-    play(&mac.paths, approval_is_not_needed).unwrap();
+    install(&mac.paths, approval_is_not_needed).unwrap();
 }
 
 #[test]
@@ -793,7 +797,7 @@ fn keeps_the_windows_setting_if_the_game_cannot_be_backed_up() {
     write(&mac.dev_cfg(), FORCE_WINDOWS);
     write(&mac.paths.backups(), "a file where the folder should go");
 
-    assert_error(play(&mac.paths, || Ok(())), "Could not back up");
+    assert_error(install(&mac.paths, |_| Ok(())), "Could not back up");
     assert!(mac.dev_cfg().exists());
     assert_eq!(mac.opened(), "");
 }
@@ -810,7 +814,7 @@ fn keeps_the_windows_setting_if_steam_opens_again() {
         r#"cd "$(dirname "$0")"; [ -e checked ] || { touch checked; exit 1; }"#,
     );
 
-    assert_error(play(&mac.paths, || Ok(())), "opened during setup");
+    assert_error(install(&mac.paths, |_| Ok(())), "opened during setup");
     assert!(mac.dev_cfg().exists());
     assert_eq!(mac.opened(), "");
 }
@@ -823,13 +827,16 @@ fn only_one_copy_can_run_at_a_time() {
 
     // This applies even when there's nothing to set up.
     let other = lock(&mac.paths).unwrap();
-    assert_error(play(&mac.paths, approval_is_not_needed), "already running");
+    assert_error(
+        install(&mac.paths, approval_is_not_needed),
+        "already running",
+    );
     assert_eq!(mac.opened(), "");
     drop(other);
 
     // The first copy keeps its lock while it waits for approval.
     write(&mac.dev_cfg(), FORCE_WINDOWS);
-    let result = play(&mac.paths, || lock(&mac.paths).map(|_| ()));
+    let result = install(&mac.paths, |_| lock(&mac.paths).map(|_| ()));
     assert_error(result, "already running");
     assert!(mac.dev_cfg().exists());
 }
@@ -844,36 +851,160 @@ fn refuses_to_open_a_fake_bridgeplay_or_change_steam() {
     write(&mac.dev_cfg(), FORCE_WINDOWS);
     mac.turn_on("steam-is-open");
 
-    assert_error(play(&mac.paths, || Ok(())), "security check");
+    assert_error(install(&mac.paths, |_| Ok(())), "security check");
     assert_eq!(mac.opened(), "");
     assert!(mac.dev_cfg().exists());
 }
 
 #[test]
-fn saves_files_in_the_project_or_next_to_a_downloaded_copy() {
+fn lists_every_change_and_mentions_rosetta_only_if_needed() {
     let mac = FakeMac::new();
-    let folder_for = |exe: &str| program_dir_for(&mac.home.join(exe)).unwrap();
+    install_game(mac.steam());
+    fs::create_dir_all(&mac.paths.steam_app).unwrap();
+    let list = || install(&mac.paths, |changes| Err(changes.into())).unwrap_err();
 
-    // In the project, and then in a downloaded copy.
-    assert_eq!(folder_for("run/justOnMac"), mac.paths.program_dir);
-    let downloaded = mac.home.join("justOnMac/program");
-    assert_eq!(folder_for("justOnMac/justOnMac"), downloaded);
+    let license = mac.paths.program_dir.join("libs/gptk/License.rtf");
+    assert!(list().contains(license.to_str().unwrap()));
+    assert!(!list().contains("Rosetta"));
+    fs::remove_file(&mac.paths.rosetta).unwrap();
+    assert!(list().contains("- Install Apple's Rosetta."));
 
-    // A folder called "run" isn't always part of the project, and a program
-    // folder next door doesn't always belong to this program.
-    let other = mac.home.join("other/run/program");
-    assert_eq!(folder_for("other/run/justOnMac"), other);
-    let next_door = mac.home.join("Downloads/program");
-    assert_eq!(folder_for("Downloads/justOnMac"), next_door);
+    // The window relies on this to put each item on one line.
+    for line in list().lines() {
+        assert!(line.starts_with("- ") || line.starts_with("  "), "{line}");
+    }
 }
 
 #[test]
-fn a_downloaded_copy_creates_its_program_folder() {
+fn shows_messages_in_the_window() {
+    thread_local! {
+        static SHOWN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+    let mut mac = FakeMac::new();
+    mac.set_up_bridgeplay();
+    mac.turn_on("needs-permission");
+    mac.paths.window = Some(|message| {
+        let message = match message {
+            Message::Status(text) => format!("Status: {text}"),
+            Message::Progress(text) => format!("Progress: {text}"),
+        };
+        SHOWN.with_borrow_mut(|shown| shown.push(message));
+    });
+
+    set_up_bridgeplay(&mac.paths).unwrap();
+    let shown = SHOWN.take();
+    assert_eq!(shown[0], "Status: Adding Bridgeplay to Steam...");
+    // The instructions are one message without Terminal's line breaks, and
+    // nothing replaces them while it waits.
+    assert!(shown[1].starts_with("Status: macOS needs your permission. In the"));
+    assert!(shown[1].ends_with("turn it off and on again. Setup will then continue by itself."));
+    assert!(shown[2].starts_with("Progress: ") && shown[2].ends_with("installed into Steam."));
+    assert_eq!(shown[3], "Status: Installing Wine (about 530 MB)...");
+}
+
+#[test]
+fn chooses_where_to_save_files() {
+    let mac = FakeMac::new();
+    let folder_for = |exe: &str| program_dir_for(&mac.home.join(exe), &mac.home).unwrap();
+    let app = "justOnMac.app/Contents/MacOS/justOnMac";
+
+    // The project uses its own program folder.
+    assert_eq!(folder_for("run/justOnMac"), mac.paths.program_dir);
+    assert_eq!(folder_for(&format!("run/{app}")), mac.paths.program_dir);
+
+    // Everything else uses one folder, wherever it runs from. A folder called
+    // "run" isn't always part of the project, and a program folder next door
+    // doesn't always belong to this program.
+    let usual = mac.home.join("justOnMac/program");
+    fs::create_dir_all(mac.home.join("Downloads/program")).unwrap();
+    for folder in [
+        "justOnMac",
+        "Downloads",
+        "other/run",
+        "AppTranslocation/1/d",
+    ] {
+        assert_eq!(folder_for(&format!("{folder}/justOnMac")), usual);
+        assert_eq!(folder_for(&format!("{folder}/{app}")), usual);
+    }
+
+    // A folder that has been used before can be moved, such as to the game's
+    // drive.
+    let moved = mac.home.join("Drive/justOnMac/program");
+    write(&moved.join(".lock"), "");
+    assert_eq!(folder_for("Drive/justOnMac/justOnMac"), moved);
+    assert_eq!(folder_for(&format!("Drive/justOnMac/{app}")), moved);
+}
+
+#[test]
+fn creates_its_program_folder() {
     let mac = FakeMac::new();
     install_game(mac.steam());
     mac.set_up_bridgeplay();
     fs::remove_dir(&mac.paths.program_dir).unwrap();
 
-    play(&mac.paths, approval_is_not_needed).unwrap();
+    install(&mac.paths, approval_is_not_needed).unwrap();
     assert!(mac.paths.program_dir.is_dir());
+}
+
+// ---- Installer ----
+
+/// Runs the installer with a fake home folder and a fake download.
+fn run_installer(mac: &FakeMac, curl: &str) -> process::Output {
+    write_script(&mac.home.join("bin/curl"), curl);
+    let path = env::var("PATH").unwrap();
+    Command::new("/bin/bash")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/install.sh"))
+        .env("HOME", &mac.home)
+        .env("PATH", format!("{}/bin:{path}", mac.home.display()))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+/// Saves a program that prints its version and uses its own exit code. Like
+/// the real curl, it saves to the file named after --output.
+const FAKE_CURL: &str = r#"
+while [ "$1" != "--output" ]; do shift; done
+printf '#!/bin/sh\necho "new version"\nexit 3\n' > "$2"
+"#;
+
+#[test]
+fn installer_installs_updates_and_runs_in_the_same_window() {
+    let mac = FakeMac::new();
+    let program = mac.home.join("justOnMac/justOnMac");
+    let saved = mac.home.join("justOnMac/program/backups/steam_dev.cfg");
+    write_script(&program, "echo old version");
+    write(&saved, FORCE_WINDOWS);
+
+    // The second time is an update. Both run the new version, return its
+    // exit code, and leave everything else alone.
+    for _ in 0..2 {
+        let output = run_installer(&mac, FAKE_CURL);
+        let printed = String::from_utf8(output.stdout).unwrap();
+        assert!(printed.ends_with("new version\n"), "{printed}");
+        assert_eq!(output.status.code(), Some(3));
+        assert_eq!(fs::read_to_string(&saved).unwrap(), FORCE_WINDOWS);
+        assert!(!program.with_extension("new").exists());
+    }
+
+    // It also works the first time, with no folder.
+    fs::remove_dir_all(program.parent().unwrap()).unwrap();
+    assert_eq!(run_installer(&mac, FAKE_CURL).status.code(), Some(3));
+}
+
+#[test]
+fn installer_keeps_the_old_copy_if_the_download_fails() {
+    let mac = FakeMac::new();
+    let program = mac.home.join("justOnMac/justOnMac");
+    write_script(&program, "echo old version");
+
+    let output = run_installer(&mac, &format!("{FAKE_CURL}\nexit 22"));
+    assert_eq!(output.status.code(), Some(22));
+    let printed = String::from_utf8(output.stdout).unwrap();
+    assert!(!printed.contains("version"), "{printed}");
+    assert!(
+        fs::read_to_string(&program)
+            .unwrap()
+            .contains("old version")
+    );
 }
