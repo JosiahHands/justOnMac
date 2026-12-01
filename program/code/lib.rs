@@ -367,9 +367,19 @@ pub fn start_game(paths: &Paths) -> Result<()> {
     .map_err(|error| format!("Steam could not be opened. {error}"))
 }
 
-/// Stops two copies of this program from making changes at the same time. The
-/// lock is released when the returned file is dropped.
-pub fn lock(paths: &Paths) -> Result<File> {
+/// Keeps other copies of this program from making changes until it's dropped.
+pub struct Lock(File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // Closing the file isn't always enough. Another program that's just
+        // starting can briefly share it, which would keep it locked.
+        let _ = self.0.unlock();
+    }
+}
+
+/// Stops two copies of this program from making changes at the same time.
+pub fn lock(paths: &Paths) -> Result<Lock> {
     let path = paths.program_dir.join(".lock");
     // A downloaded copy doesn't have a program folder until its first run.
     let file = fs::create_dir_all(&paths.program_dir)
@@ -377,7 +387,7 @@ pub fn lock(paths: &Paths) -> Result<File> {
         .map_err(|error| failed("create", &path, error))?;
     file.try_lock()
         .map_err(|_| "justOnMac is already running. Let it finish first.")?;
-    Ok(file)
+    Ok(Lock(file))
 }
 
 // ---- Finding the game ----

@@ -7,8 +7,8 @@ use std::cell::RefCell;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::{env, fs};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::{env, fs, thread};
 
 use just_on_mac::*;
 
@@ -889,6 +889,26 @@ fn only_one_copy_can_run_at_a_time() {
     let result = install(&mac.paths, |_| lock(&mac.paths).map(|_| ()));
     assert_error(result, "already running");
     assert!(mac.dev_cfg().exists());
+}
+
+#[test]
+fn releases_the_lock_even_while_other_programs_are_starting() {
+    // A program that's starting can briefly share the open lock file.
+    let mac = FakeMac::new();
+    let stop = AtomicBool::new(false);
+    let still_locked = thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = Command::new("/usr/bin/true").output();
+                }
+            });
+        }
+        let failures = (0..5000).filter(|_| lock(&mac.paths).is_err()).count();
+        stop.store(true, Ordering::Relaxed);
+        failures
+    });
+    assert_eq!(still_locked, 0);
 }
 
 #[test]
