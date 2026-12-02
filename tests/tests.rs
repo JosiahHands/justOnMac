@@ -1514,7 +1514,16 @@ fn reads_another_programs_wine_prefix() {
         .env("WINEPREFIX", "/games/one/pfx")
         .spawn()
         .unwrap();
-    let found = environment(child.id() as i32);
+    // Until the new program has started, the process still shows this one's.
+    let wanted = b"WINEPREFIX=/games/one/pfx".to_vec();
+    let mut found = Vec::new();
+    for _ in 0..100 {
+        found = environment(child.id() as i32);
+        if found.contains(&wanted) {
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(20));
+    }
     child.kill().unwrap();
     child.wait().unwrap();
     assert!(found.contains(&b"WINEPREFIX=/games/one/pfx".to_vec()));
