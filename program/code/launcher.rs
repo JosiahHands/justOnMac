@@ -83,7 +83,7 @@ pub fn main(tool: &Path) -> Result<i32> {
         args: env::args_os().skip(1).collect(),
         env: env::vars_os().collect(),
     };
-    launch.run()
+    launch.with_vsync_off().run()
 }
 
 pub struct Launch {
@@ -104,6 +104,76 @@ pub struct Recorded {
 }
 
 impl Launch {
+    /// With VSync on, any frame that misses the display's refresh waits for
+    /// the next one, so busy scenes drop towards half the refresh rate. In
+    /// tests, turning it off in both Bridgeplay and the game raised the 1% low
+    /// FPS in the game's opening battle from about 65 to 102. This keeps any
+    /// VSync setting the user chose for Bridgeplay.
+    pub fn with_vsync_off(mut self) -> Self {
+        let names = ["VSYNC", "BRIDGEPLAY_VSYNC", "NOTPROTON_VSYNC"];
+        let chosen = names[1..]
+            .iter()
+            .any(|name| self.env.contains_key(OsStr::new(name)));
+        let in_fixes = ["gamefixes-default", "gamefixes"].iter().any(|folder| {
+            ["default.conf".into(), format!("{GAME_ID}.conf")]
+                .iter()
+                .any(|file| {
+                    let path = self.bridgeplay_data.join(folder).join(file);
+                    fs::read_to_string(path).is_ok_and(|text| {
+                        text.lines().any(|line| {
+                            line.split_once('=')
+                                .is_some_and(|(name, _)| names.contains(&name.trim()))
+                        })
+                    })
+                })
+        });
+        let is_game = self.var("STEAM_COMPAT_APP_ID") == Some(OsStr::new(GAME_ID));
+        if is_game && !chosen && !in_fixes {
+            self.env.insert("BRIDGEPLAY_VSYNC".into(), "0".into());
+        }
+        self
+    }
+
+    /// Turns off the game's own VSync once, the first time the game has saved
+    /// its settings. If the user turns it back on in the game's options, it
+    /// stays on.
+    pub fn turn_off_game_vsync(&self) {
+        let done = self.tool.join("game-vsync-off");
+        let settings = self.data().join(
+            "pfx/drive_c/users/steamuser/Documents/Square Enix/Just Cause 3/Saves/0/settings.json",
+        );
+        if done.exists() {
+            return;
+        }
+        // The game hasn't saved its settings yet, so try again next time.
+        let Ok(mut text) = fs::read_to_string(&settings) else {
+            return;
+        };
+        let Some(at) = vsync_value(&text) else {
+            return;
+        };
+        if text.as_bytes()[at] == b'1' {
+            text.replace_range(at..at + 1, "0");
+            let Ok(file) = fs::metadata(&settings) else {
+                return;
+            };
+            let partial =
+                settings.with_file_name(format!(".settings.json.justonmac-{}", std::process::id()));
+            let saved = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&partial)
+                .and_then(|mut new| new.write_all(text.as_bytes()))
+                .and_then(|()| fs::set_permissions(&partial, file.permissions()))
+                .and_then(|()| fs::rename(&partial, &settings));
+            if saved.is_err() {
+                let _ = fs::remove_file(&partial);
+                return;
+            }
+        }
+        let _ = write_file(&done, "");
+    }
+
     pub fn run(&self) -> Result<i32> {
         let verb = self.args.first().map(|verb| verb.as_bytes());
         self.wait_for_wine_to_close();
@@ -237,6 +307,7 @@ impl Launch {
 
     fn start(&self) -> Result<i32> {
         listen_for_stop();
+        self.turn_off_game_vsync();
         let saved = self.tool.join("launch");
         if let Some(recorded) = fs::read(&saved).ok().and_then(|data| self.matching(&data)) {
             let began = SystemTime::now();
@@ -605,6 +676,26 @@ impl Launch {
             .open(path)
             .and_then(|mut file| writeln!(file, "{} {step}", now.as_millis()));
     }
+}
+
+/// Where the 0 or 1 of the game's VSync setting is, if it's there exactly once.
+pub fn vsync_value(settings: &str) -> Option<usize> {
+    let key = "\"DisplayVSync\"";
+    if settings.matches(key).count() != 1 {
+        return None;
+    }
+    let after = settings.find(key)? + key.len();
+    let rest = &settings[after..];
+    let colon = rest.trim_start();
+    let value = colon.strip_prefix(':')?.trim_start();
+    let at = settings.len() - value.len();
+    let digit = value.as_bytes().first()?;
+    // The whole value, not the start of a number such as 1.5 or 1e1.
+    let ends = value
+        .as_bytes()
+        .get(1)
+        .is_none_or(|next| matches!(next, b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n'));
+    (matches!(digit, b'0' | b'1') && ends).then_some(at)
 }
 
 pub fn drew_after(log: &str, milliseconds: u128) -> bool {

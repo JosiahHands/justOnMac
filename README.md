@@ -3,6 +3,11 @@
 Sets up the Steam version of Just Cause 3 to run on Apple Silicon Macs with
 macOS 26 or later. Then just press **Play** in Steam.
 
+**New in v0.4.0:** on our M5 Pro, the game starts in about 3.6 seconds
+instead of 10, closes about 2.5 seconds after you quit instead of 33, and its
+1% low FPS in a big battle rose from about 65 to over 100. See the
+[release notes](https://github.com/JosiahHands/justOnMac/releases/latest).
+
 ## Install, update or repair
 
 Finish any Steam downloads, quit your games and read the [risks](#risks). Then
@@ -32,10 +37,9 @@ For the best speed, plug in your Mac and turn off Low Power Mode.
   (hardened runtime). Valve doesn't support this, and it may break the Steam
   Subscriber Agreement.
 - justOnMac adds a launcher that skips Bridgeplay's setup steps when nothing
-  has changed, so the game starts in about 3.5 seconds instead of 9. In 60 test
-  launches, the game got stuck before its first frame once with the launcher
-  and once without it. If that happens, press **Stop** in Steam and try again.
-- It's [unclear](https://github.com/raymondchins/Bridgeplay/blob/v0.7.71/docs/GPTK-LICENSE.md)
+  has changed. The game can still get stuck before its first frame. If that
+  happens, press **Stop** in Steam and try again.
+- It's [unclear](https://github.com/raymondchins/Bridgeplay/blob/v0.7.74/docs/GPTK-LICENSE.md)
   whether Apple's Game Porting Toolkit license covers playing games.
 - Setup has worked on one Mac with v0.1.0. The app's window hasn't been used for
   a full setup yet.
@@ -81,7 +85,8 @@ Always use that copy from then on.
 1. If the game still starts, open its **Properties > Compatibility** in Steam
    and turn off its compatibility tool. Then quit Steam and delete
    `justonmac-proton` from `~/Library/Application Support/Steam/compatibilitytools.d`.
-   If Steam isn't working, only delete that folder.
+   If Steam isn't working, only delete that folder. To turn VSync back on,
+   use the game's options.
 2. Open `Bridgeplay.app` in `program/libs` and choose **Remove
    Everything**.
 3. **Before opening Steam**, copy `program/backups/steam_dev.cfg`, if it exists,

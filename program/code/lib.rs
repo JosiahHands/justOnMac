@@ -26,8 +26,11 @@ pub type Result<T> = std::result::Result<T, String>;
 
 // To change the Bridgeplay version, update both the URL and the checksum.
 const BRIDGEPLAY_URL: &str =
-    "https://github.com/raymondchins/Bridgeplay/releases/download/v0.7.71/Bridgeplay.zip";
-const BRIDGEPLAY_SHA256: &str = "ca2ff64fefdb74f72cdda650c0f55fce03b74f1d44214e6aeb7a1ac81e6702ef";
+    "https://github.com/raymondchins/Bridgeplay/releases/download/v0.7.74/Bridgeplay.zip";
+const BRIDGEPLAY_SHA256: &str = "066a1966b709e1b9c91742a073e7ffbd752d2be72e1ae24fee88a4e5fc189988";
+/// The version in that download. An older copy that setup installed is
+/// updated, because 0.7.71 could get stuck before the game's first frame.
+const BRIDGEPLAY_VERSION: &str = "0.7.74";
 
 /// Matches only apps signed with the Bridgeplay developer's Apple certificate.
 const BRIDGEPLAY_SIGNATURE: &str = "=identifier \"com.bridgeplay.Bridgeplay\" \
@@ -253,7 +256,8 @@ pub fn install(paths: &Paths, approve: impl FnOnce(&str) -> Result<()>) -> Resul
         ));
     }
 
-    let needs_bridgeplay = !bridgeplay_is_set_up(paths);
+    let needs_bridgeplay =
+        !bridgeplay_is_set_up(paths) || bridgeplay_is_outdated(paths) || update_is_pending(paths);
     let needs_launcher = !launcher_is_set_up(paths);
     if needs_bridgeplay || has_windows_setting || needs_launcher {
         approve(&changes(
@@ -278,7 +282,12 @@ fn set_up(
     paths.show("[2/3] Getting everything ready...");
     if needs_bridgeplay {
         let app = paths.bridgeplay_app();
-        if !app.exists() {
+        if !app.exists() || bridgeplay_is_outdated(paths) {
+            // Until Steam has the new version too, setup isn't finished, even
+            // though the app looks up to date.
+            let pending = update_marker(paths);
+            write_file(&pending, BRIDGEPLAY_VERSION)
+                .map_err(|error| failed("write", &pending, error))?;
             install_bridgeplay(paths)?;
         }
         check_signature(&app)?;
@@ -334,13 +343,14 @@ fn changes(
     if needs_bridgeplay {
         changes += &format!(
             "
-- Add Bridgeplay to your Steam app and re-sign it. This replaces Valve's
-  signature and removes a macOS security protection. Valve doesn't support
-  this, and it may break the Steam Subscriber Agreement.
+- Add Bridgeplay {BRIDGEPLAY_VERSION} to your Steam app, or update it, and re-sign
+  Steam. This replaces Valve's signature and removes a macOS security
+  protection. Valve doesn't support this, and it may break the Steam
+  Subscriber Agreement.
 - Download up to 610 MB, including Wine and Apple's Game Porting Toolkit.
   Apple's license allows developing, testing or evaluating games. It's
   unclear whether that covers playing them. Bridgeplay explains this here:
-  https://github.com/raymondchins/Bridgeplay/blob/v0.7.71/docs/GPTK-LICENSE.md
+  https://github.com/raymondchins/Bridgeplay/blob/v0.7.74/docs/GPTK-LICENSE.md
   Apple's license will be saved here. Only continue if you accept it:
   {license}",
             license = license.display()
@@ -360,7 +370,11 @@ fn changes(
         changes += "
 - Add a faster launcher to Steam, or update it, and set Steam to use it for
   this game. If you've chosen a tool for this game yourself, that isn't
-  changed.";
+  changed. For smoother busy scenes, the launcher turns off Bridgeplay's
+  VSync on every launch, unless you've set it yourself, and turns off the
+  game's own VSync once, after the game first saves its settings. The
+  screen may tear a little. You can turn VSync back on in the game's
+  options.";
     }
     changes
 }
@@ -839,6 +853,33 @@ pub fn with_launcher(config: &str) -> Result<String> {
     Ok(changed)
 }
 
+/// Whether the Bridgeplay app that setup installed is older than the version
+/// it downloads. A copy the user installed somewhere else isn't changed.
+pub fn bridgeplay_is_outdated(paths: &Paths) -> bool {
+    let plist = paths.bridgeplay_app().join("Contents/Info.plist");
+    let numbers = |version: &str| -> Vec<u32> {
+        version
+            .trim()
+            .split('.')
+            .map(|part| part.parse().unwrap_or(0))
+            .collect()
+    };
+    plist.is_file()
+        && run(Command::new("/usr/bin/plutil")
+            .args(["-extract", "CFBundleShortVersionString", "raw"])
+            .arg(&plist))
+        .is_ok_and(|version| numbers(&version) < numbers(BRIDGEPLAY_VERSION))
+}
+
+/// Exists from replacing Bridgeplay until Steam has been updated too.
+fn update_marker(paths: &Paths) -> PathBuf {
+    paths.program_dir.join("bridgeplay-update-pending")
+}
+
+fn update_is_pending(paths: &Paths) -> bool {
+    update_marker(paths).exists()
+}
+
 /// Downloads Bridgeplay, checks it, then moves it into our libs folder.
 pub fn install_bridgeplay(paths: &Paths) -> Result<()> {
     paths.show("      Downloading Bridgeplay (31 MB)...");
@@ -961,11 +1002,33 @@ fn check_graphics(graphics: &Path) -> Result<()> {
 /// Gives `get` a temporary folder next to `target`, then moves what it returns
 /// to `target`. A move is all or nothing, so it can't leave half an install.
 fn install_download(target: &Path, get: impl FnOnce(&Path) -> Result<PathBuf>) -> Result<()> {
+    // An older copy waits here until the new one is in place. If setup was
+    // interrupted while swapping them, put the older one back first.
+    let old = target.with_extension("old");
+    if old.exists() && !target.exists() {
+        fs::rename(&old, target).map_err(|error| failed("restore", target, error))?;
+    }
     let work = target.with_file_name("download");
     let _ = fs::remove_dir_all(&work);
     fs::create_dir_all(&work).map_err(|error| failed("create", &work, error))?;
     let result = get(&work).and_then(|downloaded| {
-        fs::rename(downloaded, target).map_err(|error| failed("install", target, error))
+        let had_old = target.exists();
+        if had_old {
+            let _ = fs::remove_dir_all(&old);
+            fs::rename(target, &old).map_err(|error| failed("replace", target, error))?;
+        }
+        match fs::rename(&downloaded, target) {
+            Ok(()) => {
+                let _ = fs::remove_dir_all(&old);
+                Ok(())
+            }
+            Err(error) => {
+                if had_old {
+                    let _ = fs::rename(&old, target);
+                }
+                Err(failed("install", target, error))
+            }
+        }
     });
     let _ = fs::remove_dir_all(&work);
     result
@@ -1089,6 +1152,7 @@ pub fn set_up_bridgeplay(paths: &Paths) -> Result<()> {
                     Run this again to retry."
             .into());
     }
+    let _ = fs::remove_file(update_marker(paths));
     Ok(())
 }
 

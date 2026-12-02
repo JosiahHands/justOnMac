@@ -5,14 +5,14 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::{env, fs, thread};
 
-use just_on_mac::launcher::{Launch, drew_after, environment, parse, tool_folder};
+use just_on_mac::launcher::{Launch, drew_after, environment, parse, tool_folder, vsync_value};
 use just_on_mac::*;
 
 const TOOL: &str = "bridgeplay-proton-winecx-11.17";
@@ -1313,6 +1313,37 @@ fn lists_every_change_and_mentions_rosetta_only_if_needed() {
         "{update}"
     );
 
+    // An older Bridgeplay that setup installed is updated. Re-signing Steam
+    // is listed again.
+    let app = updated.paths.bridgeplay_app().join("Contents/Info.plist");
+    let version = |number: &str| {
+        let plist = format!(
+            r#"<?xml version="1.0"?><plist version="1.0"><dict>
+            <key>CFBundleShortVersionString</key><string>{number}</string></dict></plist>"#
+        );
+        write(&app, &plist);
+    };
+    version("0.7.71");
+    let update = install(&updated.paths, |changes| Err(changes.into())).unwrap_err();
+    assert!(
+        update.contains("Bridgeplay 0.7.74") && update.contains("re-sign"),
+        "{update}"
+    );
+    version("0.7.74");
+    let update = install(&updated.paths, |changes| Err(changes.into())).unwrap_err();
+    assert!(!update.contains("re-sign"), "{update}");
+    // A newer copy isn't replaced with an older one.
+    version("0.10.0");
+    let update = install(&updated.paths, |changes| Err(changes.into())).unwrap_err();
+    assert!(!update.contains("re-sign"), "{update}");
+    // If an update stopped before Steam got it, it isn't finished.
+    write(
+        &updated.paths.program_dir.join("bridgeplay-update-pending"),
+        "0.7.74",
+    );
+    let update = install(&updated.paths, |changes| Err(changes.into())).unwrap_err();
+    assert!(update.contains("re-sign"), "{update}");
+
     // The window relies on this to put each item on one line.
     for line in list().lines() {
         assert!(line.starts_with("- ") || line.starts_with("  "), "{line}");
@@ -1491,4 +1522,76 @@ fn reads_another_programs_wine_prefix() {
     assert!(!found.contains(&b"WINEPREFIX=/games/two/pfx".to_vec()));
     assert!(!found.contains(&b"sleep 5".to_vec()));
     assert!(environment(-1).is_empty());
+}
+
+#[test]
+fn turns_vsync_off_once_and_keeps_the_users_choice() {
+    let mac = FakeMac::new();
+    let game = game_dir(mac.steam()).join("JustCause3.exe");
+    let launch = fake_launch(&mac, &[Path::new("waitforexitandrun"), &game]);
+    let vsync = |launch: &Launch| launch.env.get(OsStr::new("BRIDGEPLAY_VSYNC")).cloned();
+
+    // Bridgeplay's VSync is turned off, unless the user chose a setting.
+    let launch = launch.with_vsync_off();
+    assert_eq!(vsync(&launch), Some("0".into()));
+    let mut chosen = fake_launch(&mac, &[Path::new("waitforexitandrun"), &game]);
+    chosen.env.insert("BRIDGEPLAY_VSYNC".into(), "1".into());
+    assert_eq!(vsync(&chosen.with_vsync_off()), Some("1".into()));
+    let fixes = mac.paths.bridgeplay_data.join("gamefixes/225540.conf");
+    write(&fixes, "VSYNC=1\n");
+    let fixed = fake_launch(&mac, &[Path::new("waitforexitandrun"), &game]).with_vsync_off();
+    assert_eq!(vsync(&fixed), None);
+
+    // The game's own setting is turned off once, after the game has saved it.
+    let data = mac.steam().join("steamapps/compatdata/225540");
+    let settings = data.join(
+        "pfx/drive_c/users/steamuser/Documents/Square Enix/Just Cause 3/Saves/0/settings.json",
+    );
+    launch.turn_off_game_vsync();
+    assert!(!settings.exists());
+    let on =
+        "{\r\n\t\"DisplayFullscreen\": 1,\r\n\t\"DisplayVSync\": 1,\r\n\t\"DisplayGamma\": 50\r\n}";
+    write(&settings, on);
+    launch.turn_off_game_vsync();
+    assert_eq!(
+        fs::read_to_string(&settings).unwrap(),
+        on.replace("VSync\": 1", "VSync\": 0")
+    );
+    // If the user turns it back on, it stays on.
+    write(&settings, on);
+    launch.turn_off_game_vsync();
+    assert_eq!(fs::read_to_string(&settings).unwrap(), on);
+
+    // A setting it doesn't recognise is left alone and tried again later.
+    fs::remove_file(launch.tool.join("game-vsync-off")).unwrap();
+    write(&settings, "{\"DisplayVSync\": true}");
+    launch.turn_off_game_vsync();
+    assert!(!launch.tool.join("game-vsync-off").exists());
+    write(&settings, "{\"DisplayVSync\":1}");
+    launch.turn_off_game_vsync();
+    assert_eq!(
+        fs::read_to_string(&settings).unwrap(),
+        "{\"DisplayVSync\":0}"
+    );
+    assert_eq!(vsync_value("{\"DisplayVSync\": 12}"), None);
+    for odd in ["0.5", "1e1", "1.0", "true"] {
+        assert_eq!(
+            vsync_value(&format!("{{\"DisplayVSync\": {odd}}}")),
+            None,
+            "{odd}"
+        );
+    }
+
+    // Other games that use this launcher keep their own VSync.
+    let mut other = fake_launch(&mac, &[Path::new("waitforexitandrun"), &game]);
+    other
+        .env
+        .insert("STEAM_COMPAT_APP_ID".into(), "1234".into());
+    fs::remove_file(&fixes).unwrap();
+    assert_eq!(vsync(&other.with_vsync_off()), None);
+
+    // Bridgeplay's files can also use the full name.
+    write(&fixes, "BRIDGEPLAY_VSYNC=1\n");
+    let fixed = fake_launch(&mac, &[Path::new("waitforexitandrun"), &game]).with_vsync_off();
+    assert_eq!(vsync(&fixed), None);
 }
