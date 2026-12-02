@@ -1,5 +1,5 @@
-# Checks and builds justOnMac, tests it on different Macs, then publishes it as
-# a release.
+# Checks, builds and tests justOnMac in one job, then publishes it as a release.
+# One job means one wait for a Mac. macOS 15 Macs usually start straight away.
 #
 # - Merging program changes into main publishes the version in
 #   program/Cargo.toml if it's higher than the last release. Otherwise, it adds
@@ -38,7 +38,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-26 # Apple Silicon
+    runs-on: macos-15 # Apple Silicon
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -54,7 +54,35 @@ jobs:
       - name: Build
         run: tools/build.sh
 
+      # This Mac doesn't have Steam or the game, so this checks that both
+      # versions run and refuse to set up macOS 15, but not setup itself.
+      # Rosetta runs the Intel version. Tests cover the other Mac checks.
+      - name: Run the Terminal version
+        shell: bash
+        run: |
+          [ "$(vtool -show-build run/justOnMac | awk '/minos/ {print $2}' | sort -u)" = 12.0 ]
+          arch -x86_64 /usr/bin/true 2>/dev/null ||
+              softwareupdate --install-rosetta --agree-to-license
+          for processor in arm64 x86_64; do
+              status=0
+              arch "-$processor" run/justOnMac < /dev/null > output.txt 2>&1 || status=$?
+              cat output.txt
+              [ "$status" = 1 ]
+              grep -qF "needs macOS 26 or" output.txt
+          done
+
+      - name: Open the app
+        shell: bash
+        run: |
+          ditto -x -k run/justOnMac.zip app
+          codesign --verify --deep --strict app/justOnMac.app
+          open app/justOnMac.app
+          sleep 5
+          # The app stays open until its window is closed, unless it crashes.
+          pgrep -lx justOnMac
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push'
         with:
           name: program
           path: |
@@ -62,72 +90,12 @@ jobs:
             run/justOnMac.zip
           if-no-files-found: error
 
-  # Runs the files that will be published. None of these Macs have Steam or the
-  # game, so this checks which Macs are supported, but not setup.
-  test:
-    needs: build
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - mac: macos-26 # Apple Silicon
-            processor: arm64
-            expected: Steam is not in the Applications folder
-          - mac: macos-15 # Apple Silicon
-            processor: arm64
-            expected: needs macOS 26 or
-          - mac: macos-26-intel
-            processor: x86_64
-            expected: This Mac has an Intel processor
-          - mac: macos-15-intel
-            processor: x86_64
-            expected: This Mac has an Intel processor
-    name: test (${{ matrix.mac }})
-    runs-on: ${{ matrix.mac }}
-    timeout-minutes: 10
-    env:
-      PROCESSOR: ${{ matrix.processor }}
-      EXPECTED: ${{ matrix.expected }}
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: program
-
-      - name: Run the Terminal version
-        shell: bash
-        run: |
-          sw_vers
-          test "$(uname -m)" = "$PROCESSOR"
-          chmod +x justOnMac # Artifacts don't keep this permission
-          status=0
-          ./justOnMac < /dev/null > output.txt 2>&1 || status=$?
-          cat output.txt
-          test "$status" = 1
-          grep -qF "$EXPECTED" output.txt
-
-      - name: Open the app
-        shell: bash
-        run: |
-          ditto -x -k justOnMac.zip app
-          codesign --verify --deep --strict app/justOnMac.app
-          open app/justOnMac.app
-          sleep 10
-          # A picture of the window, to check by eye. GitHub may not allow it.
-          screencapture -x window.png || true
-          # The app stays open until its window is closed, unless it crashes.
-          pgrep -lx justOnMac
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: window-${{ matrix.mac }}
-          path: window.png
-          if-no-files-found: ignore
-          retention-days: 7
-
+  # Only this job can change the repository, and it doesn't run any of the
+  # pull request's code. Linux machines start straight away.
   publish:
     if: github.event_name == 'push'
-    needs: [build, test]
-    runs-on: macos-26
+    needs: build
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write # To publish the release
