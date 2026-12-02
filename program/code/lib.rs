@@ -254,16 +254,27 @@ pub fn install(paths: &Paths, approve: impl FnOnce(&str) -> Result<()>) -> Resul
     }
 
     let needs_bridgeplay = !bridgeplay_is_set_up(paths);
-    if needs_bridgeplay || has_windows_setting || !launcher_is_set_up(paths) {
-        approve(&changes(paths))?;
-        set_up(paths, needs_bridgeplay, has_windows_setting)?;
+    let needs_launcher = !launcher_is_set_up(paths);
+    if needs_bridgeplay || has_windows_setting || needs_launcher {
+        approve(&changes(
+            paths,
+            needs_bridgeplay,
+            has_windows_setting,
+            needs_launcher,
+        ))?;
+        set_up(paths, needs_bridgeplay, has_windows_setting, needs_launcher)?;
     } else {
         paths.show("      Everything is already set up");
     }
     Ok(())
 }
 
-fn set_up(paths: &Paths, needs_bridgeplay: bool, has_windows_setting: bool) -> Result<()> {
+fn set_up(
+    paths: &Paths,
+    needs_bridgeplay: bool,
+    has_windows_setting: bool,
+    needs_launcher: bool,
+) -> Result<()> {
     paths.show("[2/3] Getting everything ready...");
     if needs_bridgeplay {
         let app = paths.bridgeplay_app();
@@ -299,7 +310,8 @@ fn set_up(paths: &Paths, needs_bridgeplay: bool, has_windows_setting: bool) -> R
         stop_forcing_windows(paths)?;
         paths.show("      Removed the setting that makes Steam act like it's on Windows");
     }
-    if !launcher_is_set_up(paths) {
+    // Only if it was in the list the user approved.
+    if needs_launcher {
         set_up_launcher(paths)?;
         paths.show("      Added the faster launcher");
     }
@@ -311,11 +323,17 @@ fn set_up(paths: &Paths, needs_bridgeplay: bool, has_windows_setting: bool) -> R
 
 /// Lists what setup changes. In each item, every line after the first starts
 /// with two spaces.
-fn changes(paths: &Paths) -> String {
+fn changes(
+    paths: &Paths,
+    needs_bridgeplay: bool,
+    has_windows_setting: bool,
+    needs_launcher: bool,
+) -> String {
     let license = paths.program_dir.join("libs/gptk/License.rtf");
-    let mut changes = format!(
-        "\
-- Close Steam. Finish any other Steam downloads and games first.
+    let mut changes = "- Close Steam. Finish any other Steam downloads and games first.".to_owned();
+    if needs_bridgeplay {
+        changes += &format!(
+            "
 - Add Bridgeplay to your Steam app and re-sign it. This replaces Valve's
   signature and removes a macOS security protection. Valve doesn't support
   this, and it may break the Steam Subscriber Agreement.
@@ -324,17 +342,25 @@ fn changes(paths: &Paths) -> String {
   unclear whether that covers playing them. Bridgeplay explains this here:
   https://github.com/raymondchins/Bridgeplay/blob/v0.7.71/docs/GPTK-LICENSE.md
   Apple's license will be saved here. Only continue if you accept it:
-  {license}
-- If Steam is set to act like it's on Windows, back up the game and that
-  setting, then remove the setting.
-- Add a faster launcher to Steam, and set Steam to use it for this game. If
-  you've chosen a tool for this game yourself, that isn't changed.",
-        license = license.display()
-    );
-    if !paths.rosetta.exists() {
-        changes += "
+  {license}",
+            license = license.display()
+        );
+        if !paths.rosetta.exists() {
+            changes += "
 - Install Apple's Rosetta. Only continue if you've read and accept its
   license, which is listed here: https://www.apple.com/legal/sla/";
+        }
+    }
+    if has_windows_setting {
+        changes += "
+- Steam is set to act like it's on Windows. Back up the game and that
+  setting, then remove the setting.";
+    }
+    if needs_launcher {
+        changes += "
+- Add a faster launcher to Steam, or update it, and set Steam to use it for
+  this game. If you've chosen a tool for this game yourself, that isn't
+  changed.";
     }
     changes
 }
@@ -747,6 +773,15 @@ pub fn set_up_launcher(paths: &Paths) -> Result<()> {
         fs::write(&partial, "")?;
         fs::set_permissions(&partial, mode?)?;
         fs::write(&partial, &changed)?;
+        // Check again just before replacing it, because copying the launcher
+        // takes a moment. If Steam changed its settings, keep them.
+        if steam_is_running(paths).unwrap_or(true)
+            || read_file(&path).ok().flatten() != Some(config)
+        {
+            return Err(io::Error::other(
+                "Steam was opened during setup. Quit it, then run this again.",
+            ));
+        }
         fs::rename(&partial, &path)
     };
     save().map_err(|error| {

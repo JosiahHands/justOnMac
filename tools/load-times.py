@@ -155,6 +155,7 @@ class Launch:
     def __init__(self, play=None):
         self.times = {} if play is None else {"play": play}
         self.launcher = None
+        self.exact_game = False
         self.main_run = False
         self.running = False
 
@@ -198,9 +199,15 @@ class Launch:
             if "game" in self.times:
                 self.read_exact("exited", found.group(1))
             return
+        # Watching for Play only notices it at the next check, so the
+        # launcher's exact time can be slightly earlier.
+        when = int(found.group(1)) / 1000
+        if self.times["play"] - 0.5 <= when < self.times["play"]:
+            self.times["play"] = when
         # There are no Bridgeplay steps before the game.
         self.read_exact("bridgeplay", found.group(1))
         self.read_exact("game", found.group(1))
+        self.exact_game = "game" in self.times and self.times["game"] == when
 
     def read_state(self, line, now):
         state = re.search(STATE, line)
@@ -218,15 +225,18 @@ class Launch:
         """Bridgeplay saves the exact times of the first window and frame."""
         if "game" not in self.times:
             return
+        # Earlier times could be from an old launch. Bridgeplay's start is only
+        # noticed at the next check, so allow a little before it. The
+        # launcher's start is exact.
+        after = self.times["game"] - (0 if self.exact_game else 0.1)
         if first_window.strip().isdigit():
-            self.read_exact("window", first_window)
-        # Earlier lines could be from an old launch.
+            self.read_exact("window", first_window, after)
         for drawn in re.finditer(r"hook_next_drawable: .* drawable=yes t=(\d+)", wine_log):
-            self.read_exact("frame", drawn.group(1))
+            self.read_exact("frame", drawn.group(1), after)
 
-    def read_exact(self, name, milliseconds):
+    def read_exact(self, name, milliseconds, after=None):
         when = int(milliseconds) / 1000
-        if when >= self.times["play"]:
+        if when >= max(self.times["play"], after or 0):
             self.note(name, when)
 
     def should_stop(self, now, stop_after):
@@ -250,7 +260,9 @@ class Launch:
             ("close", "stop", "closed"),
         ]:
             if first in self.times and last in self.times:
-                result[step] = self.times[last] - self.times[first]
+                # Some times are only noticed at the next check, so a step can
+                # look slightly negative. It can't really be.
+                result[step] = max(0.0, self.times[last] - self.times[first])
         return result
 
 
@@ -407,6 +419,13 @@ def main():
             raise SystemExit("No past launches were found. Start the game first.")
         print("Past launches. START and CLOSE can be off by about a second.")
         show(launches[-6:], None)
+        # Faster launches skip Bridgeplay's own log, so they aren't listed.
+        last = (game.game_data() / "bridgeplay-run.log").stat().st_mtime
+        faster = [line for line in game.read(game.game_data() / "justonmac-launch.log").splitlines()
+                  if line.endswith(" start") and int(line.split()[0]) / 1000 > last]
+        if faster:
+            print(f"\n{len(faster)} later launches used justOnMac's faster launcher, which "
+                  "only `measure` can time.")
         return
 
     started = game.conditions()

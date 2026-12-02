@@ -105,8 +105,9 @@ def conditions():
     backend = re.search(r"^backend=(.*)", launch, re.M)
     # Later files replace settings in earlier ones.
     bridgeplay = {}
-    for folder in ("gamefixes-default", "gamefixes"):
-        for file in ("default.conf", f"{GAME_ID}.conf"):
+    # Bridgeplay reads both default.conf files before either game file.
+    for file in ("default.conf", f"{GAME_ID}.conf"):
+        for folder in ("gamefixes-default", "gamefixes"):
             text = read(BRIDGEPLAY / folder / file)
             bridgeplay.update(re.findall(r"^\s*([A-Z][A-Z0-9_]*)=(.*?)\s*$", text, re.M))
     return {

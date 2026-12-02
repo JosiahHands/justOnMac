@@ -12,7 +12,7 @@ use std::process::{self, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::{env, fs, thread};
 
-use just_on_mac::launcher::{Launch, drew_after, parse, tool_folder};
+use just_on_mac::launcher::{Launch, drew_after, environment, parse, tool_folder};
 use just_on_mac::*;
 
 const TOOL: &str = "bridgeplay-proton-winecx-11.17";
@@ -1112,6 +1112,46 @@ fn skips_only_install_checks_that_passed_and_have_not_changed() {
     fs::create_dir(data.join("pfx")).unwrap();
     launch.run().unwrap();
     assert_eq!(runs(), 4);
+
+    // Bridgeplay's repairs and its setting for full launches always check.
+    write(&data.join("notproton-rebuild"), "");
+    launch.run().unwrap();
+    assert_eq!(runs(), 5);
+    fs::remove_file(data.join("notproton-rebuild")).unwrap();
+    launch.run().unwrap();
+    assert_eq!(runs(), 6);
+    let mut full = fake_launch(&mac, &check);
+    full.env.insert("BRIDGEPLAY_FULL_LAUNCH".into(), "1".into());
+    full.run().unwrap();
+    full.run().unwrap();
+    assert_eq!(runs(), 8);
+}
+
+#[test]
+fn lets_bridgeplay_start_the_game_if_the_saved_command_cannot() {
+    let mac = FakeMac::new();
+    let game = game_dir(mac.steam()).join("JustCause3.exe");
+    let launch = fake_launch(&mac, &[Path::new("waitforexitandrun"), &game]);
+    let data = mac.steam().join("steamapps/compatdata/225540");
+    let game = game.to_str().unwrap();
+    let pfx = data.join("pfx");
+    let pfx = pfx.to_str().unwrap();
+    let command = format!("WINEPREFIX={pfx}\0WINESERVER=/s\0/missing/launcher\0{game}\0");
+    let key = launch.launch_key().unwrap();
+    let saved = launch.tool.join("launch");
+    write(&saved, "");
+    fs::write(
+        &saved,
+        [key.as_bytes(), b"\0\0", command.as_bytes()].concat(),
+    )
+    .unwrap();
+    write(&launch.tool.join("install-check"), "old");
+
+    assert_eq!(launch.run().unwrap(), 0);
+    let runs = fs::read_to_string(data.join("runs")).unwrap();
+    assert_eq!(runs.trim(), "waitforexitandrun");
+    assert!(!saved.exists());
+    assert!(!launch.tool.join("install-check").exists());
 }
 
 #[test]
@@ -1161,9 +1201,15 @@ fn uses_the_saved_command_only_if_nothing_has_changed() {
     let game = game_dir(mac.steam()).join("JustCause3.exe");
     let mut launch = fake_launch(&mac, &[Path::new("waitforexitandrun"), &game]);
     let game = game.to_str().unwrap();
-    let command = format!("WINEPREFIX=/p\0WINESERVER=/s\0/launcher\0steam.exe\0{game}\0");
+    let pfx = mac.steam().join("steamapps/compatdata/225540/pfx");
+    let pfx = pfx.to_str().unwrap();
+    let command = format!("WINEPREFIX={pfx}\0WINESERVER=/s\0/launcher\0steam.exe\0{game}\0");
     let key = launch.launch_key().unwrap();
     let saved = [key.as_bytes(), b"\0\0", command.as_bytes()].concat();
+    // A command for another Wine prefix is never used.
+    let other = command.replace(pfx, "/p");
+    let other = [key.as_bytes(), b"\0\0", other.as_bytes()].concat();
+    assert_eq!(launch.matching(&other), None);
     assert_eq!(launch.matching(&saved), parse(command.as_bytes()));
     assert!(launch.matching(&saved).is_some());
     assert_eq!(launch.matching(command.as_bytes()), None);
@@ -1175,6 +1221,31 @@ fn uses_the_saved_command_only_if_nothing_has_changed() {
     launch.env.insert("BRIDGEPLAY_BENCH".into(), "1".into());
     assert_eq!(launch.matching(&saved), None);
     launch.env.remove(&OsString::from("BRIDGEPLAY_BENCH"));
+    assert!(launch.matching(&saved).is_some());
+
+    // This setting asks Bridgeplay to do every step, every time.
+    launch
+        .env
+        .insert("NOTPROTON_FULL_LAUNCH".into(), "1".into());
+    assert_eq!(launch.matching(&saved), None);
+    launch.env.remove(&OsString::from("NOTPROTON_FULL_LAUNCH"));
+
+    // Bridgeplay rewrites its tool whenever Steam opens. Only a real change
+    // matters.
+    let run = launch.bridgeplay.join("run");
+    let script = fs::read(&run).unwrap();
+    fs::remove_file(&run).unwrap();
+    write_script(&run, "");
+    fs::write(&run, &script).unwrap();
+    assert!(launch.matching(&saved).is_some());
+    fs::write(&run, [script.as_slice(), b"\n"].concat()).unwrap();
+    assert_eq!(launch.matching(&saved), None);
+    fs::write(&run, &script).unwrap();
+    assert!(launch.matching(&saved).is_some());
+    // So does whether it can run.
+    fs::set_permissions(&run, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(launch.matching(&saved), None);
+    fs::set_permissions(&run, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(launch.matching(&saved).is_some());
 
     // Bridgeplay has to do any repairs that are waiting.
@@ -1199,6 +1270,8 @@ fn rejects_incomplete_saved_commands() {
         wine.into(),
         game.into(),
         format!("WINEPREFIX=/p\0{game}"),
+        // A name given twice could mean the game gets another prefix.
+        format!("{wine}WINEPREFIX=/q\0{game}"),
         format!("{wine}/launcher\0steam.exe\0"),
         format!("{wine}launcher\0steam.exe\0/JustCause3.exe\0"),
         // The end is missing.
@@ -1229,6 +1302,16 @@ fn lists_every_change_and_mentions_rosetta_only_if_needed() {
     assert!(!list().contains("Rosetta"));
     fs::remove_file(&mac.paths.rosetta).unwrap();
     assert!(list().contains("- Install Apple's Rosetta."));
+
+    // Once Bridgeplay works, an update only lists what it changes.
+    let updated = FakeMac::new();
+    updated.set_up_bridgeplay();
+    let update = install(&updated.paths, |changes| Err(changes.into())).unwrap_err();
+    assert!(update.contains("faster launcher"), "{update}");
+    assert!(
+        !update.contains("re-sign") && !update.contains("Rosetta"),
+        "{update}"
+    );
 
     // The window relies on this to put each item on one line.
     for line in list().lines() {
@@ -1380,4 +1463,32 @@ fn installer_changes_nothing_if_macos_is_too_old() {
         assert_eq!(output.status.code(), Some(if works { 3 } else { 1 }));
         assert_eq!(mac.home.join("justOnMac").exists(), works, "{version}");
     }
+}
+
+#[test]
+fn reads_another_programs_wine_prefix() {
+    // macOS hides its own programs' details, but not other programs', such as
+    // Wine. A copy signed like Wine works the same way.
+    let mac = FakeMac::new();
+    let sleep = mac.home.join("bash");
+    fs::copy("/bin/bash", &sleep).unwrap();
+    let signed = Command::new("/usr/bin/codesign")
+        .args(["--force", "--sign", "-"])
+        .arg(&sleep)
+        .output()
+        .unwrap();
+    assert!(signed.status.success());
+    let mut child = Command::new(&sleep)
+        .args(["-c", "sleep 5", "WINEPREFIX=/games/two/pfx"])
+        .env("WINEPREFIX", "/games/one/pfx")
+        .spawn()
+        .unwrap();
+    let found = environment(child.id() as i32);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(found.contains(&b"WINEPREFIX=/games/one/pfx".to_vec()));
+    // Its arguments aren't part of its environment.
+    assert!(!found.contains(&b"WINEPREFIX=/games/two/pfx".to_vec()));
+    assert!(!found.contains(&b"sleep 5".to_vec()));
+    assert!(environment(-1).is_empty());
 }

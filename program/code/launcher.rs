@@ -11,6 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString, c_int};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -47,6 +48,14 @@ extern "C" fn stop_requested(_: c_int) {
 unsafe extern "C" {
     fn signal(signal: c_int, handler: extern "C" fn(c_int)) -> usize;
     fn kill(pid: c_int, signal: c_int) -> c_int;
+    fn sysctl(
+        name: *const c_int,
+        length: u32,
+        old: *mut u8,
+        old_length: *mut usize,
+        new: *const u8,
+        new_length: usize,
+    ) -> c_int;
 }
 
 const SIGHUP: c_int = 1;
@@ -163,6 +172,9 @@ impl Launch {
     /// during that time. If Steam doesn't start the game, Wine closes by
     /// itself. If the launch has changed, Bridgeplay closes it first.
     fn start_wine_early(&self) {
+        if self.bridgeplay_has_work() {
+            return;
+        }
         let saved = fs::read(self.tool.join("launch")).unwrap_or_default();
         let Some(recorded) = after_key(&saved).and_then(parse) else {
             return;
@@ -203,6 +215,9 @@ impl Launch {
     /// Steam's list of what to install, and the Wine files it's installed in.
     /// `None` if the list can't be read, so the check always runs.
     fn install_key(&self) -> Option<String> {
+        if self.wants_full_launch() || self.bridgeplay_has_work() {
+            return None;
+        }
         let client = self.var("STEAM_COMPAT_CLIENT_INSTALL_PATH")?;
         // The list's path uses Windows separators.
         let list = self.args.get(2)?.to_str()?.replace('\\', "/");
@@ -224,15 +239,18 @@ impl Launch {
         listen_for_stop();
         let saved = self.tool.join("launch");
         if let Some(recorded) = fs::read(&saved).ok().and_then(|data| self.matching(&data)) {
-            self.log("start");
             let began = SystemTime::now();
             let status = self.start_directly(&recorded)?;
             // It's only reliable if the game draws something, so let
             // Bridgeplay do all of its steps next time.
-            if !self.drew_since(began) {
+            if status.is_none() || !self.drew_since(began) {
                 let _ = fs::remove_file(&saved);
+                let _ = fs::remove_file(self.tool.join("install-check"));
             }
-            return Ok(status);
+            // If the saved command couldn't start at all, Bridgeplay can.
+            if let Some(status) = status {
+                return Ok(status);
+            }
         }
         let _ = fs::remove_file(&saved);
         self.start_with_bridgeplay(&saved)
@@ -244,18 +262,22 @@ impl Launch {
         let command = after_key(data)?;
         let key = &data[..data.len() - command.len() - 2];
         let same = key == self.launch_key()?.as_bytes();
-        same.then(|| parse(command)).flatten()
+        let recorded = same.then(|| parse(command)).flatten()?;
+        let prefix = self.data().join("pfx");
+        let ours = recorded
+            .env
+            .iter()
+            .any(|(name, value)| name == "WINEPREFIX" && Path::new(value) == prefix);
+        ours.then_some(recorded)
     }
 
     /// Everything that Bridgeplay's final command depends on. Returns `None`
     /// if Bridgeplay has work waiting, such as repairing the Wine files.
     pub fn launch_key(&self) -> Option<String> {
-        let data = self.data();
-        for waiting in ["notproton-switch", "notproton-rebuild"] {
-            if data.join(waiting).exists() {
-                return None;
-            }
+        if self.wants_full_launch() || self.bridgeplay_has_work() {
+            return None;
         }
+        let data = self.data();
         let support = &self.bridgeplay_data;
         let build = fs::read_to_string(self.bridgeplay.join("build")).ok()?;
         let wine = support
@@ -325,8 +347,23 @@ impl Launch {
         Some(key)
     }
 
+    /// Whether Bridgeplay has work waiting, such as repairing the Wine files.
+    fn bridgeplay_has_work(&self) -> bool {
+        let data = self.data();
+        ["notproton-switch", "notproton-rebuild"]
+            .iter()
+            .any(|waiting| data.join(waiting).exists())
+    }
+
+    /// Bridgeplay's setting that runs all of its steps on every launch.
+    fn wants_full_launch(&self) -> bool {
+        let set = |name: &str| self.var(name) == Some(OsStr::new("1"));
+        set("BRIDGEPLAY_FULL_LAUNCH") || set("NOTPROTON_FULL_LAUNCH")
+    }
+
     /// Runs the command Bridgeplay last used, with Steam's current details.
-    fn start_directly(&self, recorded: &Recorded) -> Result<i32> {
+    /// Returns `None` if it couldn't start.
+    fn start_directly(&self, recorded: &Recorded) -> Result<Option<i32>> {
         let (program, args) = recorded
             .command
             .split_first()
@@ -340,9 +377,15 @@ impl Launch {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let mut game = command
-            .spawn()
-            .map_err(|error| failed("run", Path::new(program), error))?;
+        // Only watch a game process this launch starts, not one left over.
+        let old_games = self.game_processes();
+        // The game could draw before this program gets to run again.
+        let began = SystemTime::now();
+        let Ok(mut game) = command.spawn() else {
+            self.log("couldn't start");
+            return Ok(None);
+        };
+        self.log_at("start", began);
         // Like Bridgeplay, keep the Mac awake while the game is open.
         let _ = Command::new("/usr/bin/caffeinate")
             .args(["-d", "-i", "-w", &game.id().to_string()])
@@ -351,11 +394,41 @@ impl Launch {
             .stderr(Stdio::null())
             .spawn();
 
+        let mut stopped = None;
+        // After the game quits, Wine keeps its services and Bridgeplay's Steam
+        // helper open for 30 seconds, and Steam waits for them. So once the
+        // game has quit, close them.
+        let mut game_pid = None;
+        let mut game_quit = false;
+        let mut last_look = Instant::now();
         let status = loop {
+            if !game_quit && game_pid.is_none() && last_look.elapsed() > Duration::from_millis(500)
+            {
+                game_pid = self
+                    .game_processes()
+                    .into_iter()
+                    .find(|pid| !old_games.contains(pid));
+                last_look = Instant::now();
+            }
+            // SAFETY: signal 0 only checks whether the process is still there.
+            if let Some(pid) = game_pid
+                && unsafe { kill(pid, 0) } != 0
+            {
+                self.log("game quit");
+                self.close_wine(recorded);
+                game_pid = None;
+                game_quit = true;
+            }
             if STOP.swap(false, Ordering::Relaxed) {
                 self.log("stopping");
-                stop_game();
+                self.stop_game();
                 self.close_wine(recorded);
+                stopped = Some(Instant::now());
+            }
+            // If Wine couldn't close it, close the program this started.
+            if stopped.is_some_and(|time| time.elapsed() > Duration::from_secs(5)) {
+                let _ = game.kill();
+                stopped = None;
             }
             if let Some(status) = check(&mut game)? {
                 break status;
@@ -365,7 +438,7 @@ impl Launch {
         // Close anything the game left running, as Bridgeplay does.
         self.close_wine(recorded);
         self.log("ended");
-        Ok(exit_code(status))
+        Ok(Some(exit_code(status)))
     }
 
     fn closing_lock(&self) -> io::Result<fs::File> {
@@ -376,9 +449,34 @@ impl Launch {
             .open(self.tool.join("closing.lock"))
     }
 
-    /// Closes Wine in the background, because it can take most of a second to
-    /// save its settings, and Steam doesn't need to wait for that. Wine's
-    /// command keeps the lock until it finishes, even after this exits.
+    /// Closes the game itself straight away. Wine closes it too, but more
+    /// slowly, and Steam only says the game has closed about two seconds after
+    /// its last process ends. Only a game using this Wine prefix is closed.
+    fn stop_game(&self) {
+        for pid in self.game_processes() {
+            // SAFETY: this only sends a signal to the game's own process.
+            unsafe { kill(pid, SIGKILL) };
+        }
+    }
+
+    /// The game's own Windows process, but only if it uses this Wine prefix.
+    fn game_processes(&self) -> Vec<c_int> {
+        let prefix = self.data().join("pfx");
+        let wanted = [b"WINEPREFIX=".as_slice(), prefix.as_os_str().as_bytes()].concat();
+        let pattern = r"^[A-Za-z]:\\.*\\JustCause3\.exe";
+        let found = run(Command::new("/usr/bin/pgrep").args(["-f", pattern])).unwrap_or_default();
+        found
+            .lines()
+            .filter_map(|pid| pid.parse::<c_int>().ok())
+            .filter(|&pid| environment(pid).contains(&wanted))
+            .collect()
+    }
+
+    /// Closes this game's Wine, which closes the game and everything else it
+    /// started at once. Only this game's Wine prefix is affected. This runs in
+    /// the background, because Wine can take most of a second to save its
+    /// settings, and Steam doesn't need to wait for that. Wine's command keeps
+    /// the lock until it finishes, even after this exits.
     fn close_wine(&self, recorded: &Recorded) {
         let server = recorded.env.iter().find(|(name, _)| name == "WINESERVER");
         let (Some((_, server)), Ok(lock)) = (server, self.closing_lock()) else {
@@ -424,6 +522,10 @@ impl Launch {
             .env("JUSTONMAC_RECORD", &record)
             .spawn()
             .map_err(|error| failed("run", &folder, error))?;
+        // Bridgeplay can change files that the key covers, so this has to be
+        // the key from after its steps, when it saves the command. If anything
+        // changes while the game is open, the command might not match.
+        let mut key_at_start = None;
         let status = loop {
             if STOP.swap(false, Ordering::Relaxed) {
                 // SAFETY: this process hasn't been waited for, so its number
@@ -433,14 +535,16 @@ impl Launch {
             if let Some(status) = check(&mut game)? {
                 break status;
             }
+            if key_at_start.is_none() && record.exists() {
+                key_at_start = Some(self.launch_key());
+            }
             thread::sleep(Duration::from_millis(10));
         };
-        // Bridgeplay can change files that the key covers, so this has to be
-        // the key from after its steps, not before.
         if let Ok(command) = fs::read(&record)
             && parse(&command).is_some()
             && self.drew_since(began)
             && let Some(key) = self.launch_key()
+            && key_at_start == Some(Some(key.clone()))
         {
             let data = [key.as_bytes(), b"\0\0", &command].concat();
             let _ = write_private(&record, &data).and_then(|()| fs::rename(&record, saved));
@@ -486,11 +590,13 @@ impl Launch {
 
     /// Saves when each step happened, for tools/load-times.py.
     fn log(&self, step: &str) {
+        self.log_at(step, SystemTime::now());
+    }
+
+    fn log_at(&self, step: &str, time: SystemTime) {
         let path = self.data().join("justonmac-launch.log");
         let is_big = fs::metadata(&path).is_ok_and(|file| file.len() > 64 * 1024);
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
+        let now = time.duration_since(UNIX_EPOCH).unwrap_or_default();
         let _ = fs::OpenOptions::new()
             .create(true)
             .write(true)
@@ -574,6 +680,12 @@ pub fn parse(data: &[u8]) -> Option<Recorded> {
             _ => command.push(OsString::from_vec(item.to_vec())),
         }
     }
+    // Each name once, so every check sees the value the game gets.
+    let mut names: Vec<_> = env.iter().map(|(name, _)| name).collect();
+    names.sort();
+    if names.windows(2).any(|pair| pair[0] == pair[1]) {
+        return None;
+    }
     let has = |wanted: &str| env.iter().any(|(name, _)| name == wanted);
     let complete = has("WINEPREFIX") && has("WINESERVER");
     let runs_game = command.len() > 1
@@ -584,9 +696,22 @@ pub fn parse(data: &[u8]) -> Option<Recorded> {
     (complete && runs_game).then_some(Recorded { env, command })
 }
 
-/// Changes if the file is replaced or edited. Missing files count too.
+/// Changes if the file is edited. Missing files count too. Bridgeplay
+/// rewrites some files whenever Steam opens, so small files are compared by
+/// what's in them. Large ones, such as Wine's libraries, are compared by
+/// their size, time and place on disk, so reading them doesn't slow the start.
 fn file_id(path: &Path) -> String {
+    const SMALL: u64 = 1024 * 1024;
     match fs::metadata(path) {
+        Ok(file) if file.is_file() && file.size() <= SMALL => match fs::read(path) {
+            Ok(data) => {
+                let mut hasher = DefaultHasher::new();
+                data.hash(&mut hasher);
+                let mode = file.mode() & 0o7777;
+                format!("{path:?} {} {mode:o} {:x}\n", data.len(), hasher.finish())
+            }
+            Err(_) => format!("{path:?} unreadable\n"),
+        },
         Ok(file) => format!(
             "{path:?} {} {} {} {}.{}\n",
             file.dev(),
@@ -622,31 +747,41 @@ fn listen_for_stop() {
     }
 }
 
-/// Closes the game before the rest of Wine. Steam checks what's still running
-/// soon after the first program closes, then not again for about 2.5 seconds.
-/// The game takes the longest to close, so closing it last misses that check.
-fn stop_game() {
-    // Only the game's own process has this Windows path. Bridgeplay and Steam
-    // use the Mac path.
-    let pattern = r"^[A-Za-z]:\\.*\\JustCause3\.exe";
-    let Ok(uid) = run(Command::new("/usr/bin/id").arg("-u")) else {
-        return;
+/// Another program's environment, if it's this user's.
+pub fn environment(pid: c_int) -> Vec<Vec<u8>> {
+    const CTL_KERN: c_int = 1;
+    const KERN_PROCARGS2: c_int = 49;
+    let name = [CTL_KERN, KERN_PROCARGS2, pid];
+    let mut data = vec![0u8; 256 * 1024];
+    let mut length = data.len();
+    // SAFETY: the buffer and its length match, and nothing new is set.
+    let result = unsafe {
+        sysctl(
+            name.as_ptr(),
+            3,
+            data.as_mut_ptr(),
+            &mut length,
+            std::ptr::null(),
+            0,
+        )
     };
-    let found = run(Command::new("/usr/bin/pgrep").args(["-U", uid.trim(), "-f", pattern]))
-        .unwrap_or_default();
-    let games: Vec<c_int> = found.lines().filter_map(|pid| pid.parse().ok()).collect();
-    for &game in &games {
-        // SAFETY: this only sends a signal. Wine closes programs the same way.
-        unsafe { kill(game, SIGKILL) };
+    if result != 0 || length < 4 {
+        return Vec::new();
     }
-    // Don't use pgrep for this, because it can't see a program's command once
-    // it starts closing. Signal 0 only checks whether it's still there.
-    let began = Instant::now();
-    while games.iter().any(|&game| unsafe { kill(game, 0) } == 0)
-        && began.elapsed() < Duration::from_secs(3)
-    {
-        thread::sleep(Duration::from_millis(2));
+    data.truncate(length);
+    // The number of arguments, the program's path, then the arguments and the
+    // environment, each ending with a NUL. The path can have extra NULs after it.
+    let count = i32::from_ne_bytes([data[0], data[1], data[2], data[3]]);
+    let mut items = data[4..].split(|&byte| byte == 0);
+    let _path = items.next();
+    let mut items = items.skip_while(|item| item.is_empty());
+    for _ in 0..count.max(0) {
+        items.next();
     }
+    items
+        .filter(|item| !item.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect()
 }
 
 fn check(child: &mut Child) -> Result<Option<ExitStatus>> {

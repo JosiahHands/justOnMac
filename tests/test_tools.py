@@ -172,6 +172,29 @@ class LoadTimes(unittest.TestCase):
         self.assertEqual(launch.times["exited"], 120.1)
         self.assertNotIn("stop", launch.times)
 
+    def test_accepts_a_launcher_start_seen_with_play(self):
+        launch = load_times.Launch(100.0)
+        with redirect_stdout(StringIO()):
+            launch.read_launcher("99980 start")
+            launch.read_files("", "hook_next_drawable: layer=L drawable=yes t=103000")
+        self.assertEqual(launch.times["play"], 99.98)
+        self.assertAlmostEqual(launch.steps()["start"], 3.02)
+
+    def test_never_reports_a_negative_step(self):
+        launch = load_times.Launch(100.0)
+        launch.times.update({"game": 103.0, "window": 102.95, "frame": 104.0})
+        self.assertEqual(launch.steps()["window"], 0.0)
+
+    def test_ignores_a_frame_from_before_the_game_started(self):
+        launch = load_times.Launch(100.0)
+        with redirect_stdout(StringIO()):
+            launch.read_launcher("101200 start")
+            launch.read_files("", "hook_next_drawable: layer=L drawable=yes t=100500")
+            self.assertNotIn("frame", launch.times)
+            launch.read_files("", "hook_next_drawable: layer=L drawable=yes t=101150\n"
+                              "hook_next_drawable: layer=L drawable=yes t=104200")
+        self.assertEqual(launch.times["frame"], 104.2)
+
     def test_follows_a_whole_launch(self):
         launch = self.follow(
             # Steam's check runs first, and its steps don't count.
