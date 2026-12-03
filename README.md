@@ -8,7 +8,27 @@ instead of 10, closes about 2.5 seconds after you quit instead of 33, and its
 1% low FPS in a big battle rose from about 65 to over 100. See the
 [release notes](https://github.com/JosiahHands/justOnMac/releases/latest).
 
-## Install, update or repair
+## Install
+
+To update or repair, skip to step 2.
+
+### 1. Install the game in Steam
+
+Steam for Mac only lets you download Just Cause 3 while it's set to act like
+it's on Windows:
+
+1. Install [Steam](https://store.steampowered.com/about/), open it, sign in,
+   then quit it with **Steam > Quit Steam**.
+2. In Terminal, run:
+
+   ```bash
+   echo "@sSteamCmdForcePlatformType windows" >> "$HOME/Library/Application Support/Steam/Steam.AppBundle/Steam/Contents/MacOS/steam_dev.cfg"
+   ```
+
+3. Open Steam, install Just Cause 3 and wait for the download to finish. Don't
+   press **Play** yet. Then quit Steam.
+
+### 2. Install justOnMac
 
 Finish any Steam downloads, quit your games and read the [risks](#risks). Then
 choose one:
@@ -23,10 +43,11 @@ unzip it if needed, and open it. If macOS blocks it and you trust it, click
 /bin/bash -c "$(curl -fsSL https://github.com/JosiahHands/justOnMac/releases/latest/download/install.sh)"
 ```
 
-Both ask before changing anything. If the settings page opens, turn on
-**Bridgeplay** under **App Management**. If a Steam update breaks the game, quit
-Steam and use either option again. Keep the `~/justOnMac` folder, because the
-game needs it.
+Both ask before changing anything. They turn off the Windows setting from step
+1, because Bridgeplay needs Steam to know it's on a Mac. If the settings page
+opens, turn on **Bridgeplay** under **App Management**. If a Steam update breaks
+the game, quit Steam and use either option again. Keep the `~/justOnMac`
+folder, because the game needs it.
 
 For the best speed, plug in your Mac and turn off Low Power Mode.
 
