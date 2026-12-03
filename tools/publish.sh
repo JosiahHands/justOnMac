@@ -32,6 +32,12 @@ else
     fi
 fi
 
+# Put this version's notes above GitHub's list of changes, if there are any.
+notes=()
+if head -n 1 program/release-notes.md 2>/dev/null | grep -qF " $tag:"; then
+    notes=(--notes-file program/release-notes.md)
+fi
+
 echo "Publishing $tag"
 gh release create "$tag" run/justOnMac.zip run/justOnMac program/install.sh \
-    --target "$GITHUB_SHA" --title "justOnMac $tag" --generate-notes
+    --target "$GITHUB_SHA" --title "justOnMac $tag" --generate-notes ${notes[@]+"${notes[@]}"}

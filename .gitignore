@@ -15,3 +15,7 @@
 !/run/.gitkeep
 
 .DS_Store
+
+# Results from tools/load-times.py and tools/fps.py
+/tools/results/
+__pycache__/
