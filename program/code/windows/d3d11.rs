@@ -5309,6 +5309,9 @@ struct PipeKey {
     colors: [u64; RT_SLOTS],
     depth: u64,
     samples: u32,
+    /// Metal's primitive topology class, for shaders that pick the render
+    /// target array layer, which Metal must know it for. Otherwise 0.
+    topology_class: u8,
 }
 
 struct Pipe {
@@ -5384,6 +5387,32 @@ struct Exec {
 
 fn bits(mask: u32) -> impl Iterator<Item = u32> {
     (0..32).filter(move |i| mask & (1 << i) != 0)
+}
+
+/// Metal's topology class (1 points, 2 lines, 3 triangles) of what `vs`
+/// draws, if it writes SV_RenderTargetArrayIndex; otherwise 0.
+fn topology_class(state: &State, mode: u8, vs: &Compiled, hs: Option<&Arc<Compiled>>) -> u8 {
+    let layered = vs
+        .shader
+        .outputs
+        .iter()
+        .any(|o| o.semantic.eq_ignore_ascii_case("SV_RenderTargetArrayIndex"));
+    if !layered {
+        return 0;
+    }
+    match mode {
+        PIPE_GEOMETRY => vs.shader.geometry.map_or(3, |g| g.output_primitive.min(3) as u8),
+        PIPE_DOMAIN => match hs.and_then(|hs| hs.shader.tessellation).map(|t| t.output_primitive) {
+            Some(1) => 1,
+            Some(2) => 2,
+            _ => 3,
+        },
+        _ => match state.topology {
+            1 => 1,
+            2 | 3 | 10 | 11 => 2,
+            _ => 3,
+        },
+    }
 }
 
 fn primitive(topology: u32) -> Option<u64> {
@@ -6020,6 +6049,7 @@ impl Exec {
                 .chain(pass.depth.iter())
                 .next()
                 .map_or(1, |t| t.samples),
+            topology_class: topology_class(state, mode, vs, hs),
         };
         if let Some((last, pipe)) = &self.last_pipe
             && *last == key
@@ -6912,6 +6942,10 @@ unsafe fn make_pipeline(
         }
         if key.mode == PIPE_TO_BUFFER {
             msg!(desc, "setRasterizationEnabled:", false => bool; ());
+        }
+        if key.topology_class != 0 {
+            let class = key.topology_class as u64;
+            msg!(desc, "setInputPrimitiveTopology:", class => u64; ());
         }
         if let Some(t) = tessellation.filter(|_| key.mode == PIPE_DOMAIN) {
             // Direct3D numbers partitioning integer, pow2, fractional odd,
