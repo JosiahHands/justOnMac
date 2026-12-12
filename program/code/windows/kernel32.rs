@@ -41,7 +41,7 @@ use std::ffi::{CString, c_char, c_int, c_void};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Component, Path, PathBuf};
 use std::ptr;
@@ -469,6 +469,11 @@ mod mac {
         pub fn getpid() -> c_int;
         pub fn kill(pid: c_int, signal: c_int) -> c_int;
         pub fn fsync(fd: c_int) -> c_int;
+        pub fn read(fd: c_int, buffer: *mut c_void, count: usize) -> isize;
+        pub fn write(fd: c_int, buffer: *const c_void, count: usize) -> isize;
+        pub fn pread(fd: c_int, buffer: *mut c_void, count: usize, offset: i64) -> isize;
+        pub fn pwrite(fd: c_int, buffer: *const c_void, count: usize, offset: i64) -> isize;
+        pub fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64;
         pub fn dup(fd: c_int) -> c_int;
         pub fn isatty(fd: c_int) -> c_int;
         pub fn pathconf(path: *const c_char, name: c_int) -> i64;
@@ -1045,7 +1050,7 @@ fn file_error(error: &io::Error, path: Option<&Path>) -> u32 {
 /// such as events, have a [`Waitable`], and [`wait`] works on all of them.
 pub mod handles {
     use std::any::Any;
-    use std::cell::UnsafeCell;
+    use std::cell::{RefCell, UnsafeCell};
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
@@ -1119,6 +1124,7 @@ pub mod handles {
         insert(Arc::new(Event(Waitable::new(Signal::Event {
             manual: manual_reset,
             set,
+            pulsed: Vec::new(),
         }))))
     }
 
@@ -1175,11 +1181,17 @@ pub mod handles {
         Event {
             manual: bool,
             set: bool,
+            /// The [`thread_key`]s of the threads that `PulseEvent` woke,
+            /// which haven't seen it yet.
+            pulsed: Vec<u32>,
         },
         /// Owned by the thread with this [`thread_key`], or 0.
         Mutex {
             owner: u32,
             count: u32,
+            /// Its owner ended without releasing it, which the next thread
+            /// to get it hears with `WAIT_ABANDONED`.
+            abandoned: bool,
         },
         Semaphore {
             count: i32,
@@ -1198,7 +1210,7 @@ pub mod handles {
     impl Signal {
         fn ready(&mut self, me: u32, now: Instant) -> bool {
             match self {
-                Signal::Event { set, .. } => *set,
+                Signal::Event { set, pulsed, .. } => *set || pulsed.contains(&me),
                 Signal::Mutex { owner, .. } => *owner == 0 || *owner == me,
                 Signal::Semaphore { count, .. } => *count > 0,
                 Signal::Ended(ended) => *ended,
@@ -1216,19 +1228,43 @@ pub mod handles {
             }
         }
 
-        fn take(&mut self, me: u32) {
+        /// Takes the signal for thread `me`, which it's ready for. Returns
+        /// whether `me` now owns a mutex it didn't before, and whether that
+        /// mutex was abandoned.
+        fn take(&mut self, me: u32) -> (bool, bool) {
             match self {
-                Signal::Event { manual: false, set }
-                | Signal::Timer {
+                Signal::Event {
+                    manual,
+                    set,
+                    pulsed,
+                } => {
+                    if *set {
+                        *set = *set && *manual;
+                    } else if *manual {
+                        pulsed.retain(|&key| key != me);
+                    } else {
+                        // A pulse wakes one thread of an auto-reset event.
+                        pulsed.clear();
+                    }
+                }
+                Signal::Timer {
                     manual: false, set, ..
                 } => *set = false,
-                Signal::Mutex { owner, count } => {
+                Signal::Mutex {
+                    owner,
+                    count,
+                    abandoned,
+                } => {
                     *owner = me;
                     *count += 1;
+                    if *count == 1 {
+                        return (true, std::mem::take(abandoned));
+                    }
                 }
                 Signal::Semaphore { count, .. } => *count -= 1,
                 _ => {}
             }
+            (false, false)
         }
 
         fn due(&self) -> Option<Instant> {
@@ -1247,9 +1283,100 @@ pub mod handles {
 
     struct Waiter {
         wake: Condvar,
+        /// Its thread's [`thread_key`].
+        key: u32,
     }
 
-    thread_local!(static WAITER: Arc<Waiter> = Arc::new(Waiter { wake: Condvar::new() }));
+    thread_local!(static WAITER: Arc<Waiter> = Arc::new(Waiter {
+        wake: Condvar::new(),
+        key: thread_key(),
+    }));
+
+    /// The mutexes a thread owns. When it ends, they're abandoned.
+    struct OwnedMutexes {
+        key: u32,
+        mutexes: RefCell<Vec<Arc<dyn Object>>>,
+    }
+
+    impl Drop for OwnedMutexes {
+        fn drop(&mut self) {
+            for object in self.mutexes.get_mut().drain(..) {
+                if let Some(waitable) = object.waitable() {
+                    waitable.change(|signal| {
+                        if let Signal::Mutex {
+                            owner,
+                            count,
+                            abandoned,
+                        } = signal
+                            && *owner == self.key
+                        {
+                            *owner = 0;
+                            *count = 0;
+                            *abandoned = true;
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    thread_local!(static OWNED: OwnedMutexes = OwnedMutexes {
+        key: thread_key(),
+        mutexes: RefCell::new(Vec::new()),
+    });
+
+    /// Remembers that this thread owns a mutex, so it's abandoned if the
+    /// thread ends first.
+    pub fn note_owned(object: Arc<dyn Object>) {
+        let _ = OWNED.try_with(|owned| {
+            let mut mutexes = owned.mutexes.borrow_mut();
+            if !mutexes.iter().any(|other| same(other, &*object)) {
+                mutexes.push(object);
+            }
+        });
+    }
+
+    /// This thread released a mutex completely.
+    pub fn note_released(object: &dyn Object) {
+        let _ = OWNED.try_with(|owned| {
+            owned
+                .mutexes
+                .borrow_mut()
+                .retain(|other| !same(other, object))
+        });
+    }
+
+    fn same(a: &Arc<dyn Object>, b: &dyn Object) -> bool {
+        std::ptr::addr_eq(Arc::as_ptr(a), b as *const dyn Object)
+    }
+
+    /// Like `PulseEvent`: wakes the threads waiting for an event, or one
+    /// of them for an auto-reset event, and leaves it reset.
+    pub fn pulse_event(handle: usize) -> bool {
+        let Some(object) = get(handle) else {
+            return false;
+        };
+        let Some(waitable) = object.waitable() else {
+            return false;
+        };
+        let locked = lock(&SIGNALS);
+        let waiting: Vec<u32> =
+            waitable.waiters(&locked, |waiters| waiters.iter().map(|w| w.key).collect());
+        let pulsed = waitable.with(&locked, |signal| match signal {
+            Signal::Event { set, pulsed, .. } => {
+                *set = false;
+                *pulsed = waiting;
+                true
+            }
+            _ => false,
+        });
+        waitable.waiters(&locked, |waiters| {
+            for waiter in waiters.iter() {
+                waiter.wake.notify_one();
+            }
+        });
+        pulsed
+    }
 
     /// A kernel object's signal and the threads waiting for it.
     pub struct Waitable {
@@ -1320,18 +1447,33 @@ pub mod handles {
             let mut ready = waitables
                 .iter()
                 .map(|w| w.is_none_or(|w| w.with(&locked, |s| s.ready(me, now))));
+            let take = |i: usize| -> bool {
+                let Some(waitable) = waitables[i] else {
+                    return false;
+                };
+                let (owned, abandoned) = waitable.with(&locked, |signal| signal.take(me));
+                if owned {
+                    note_owned(objects[i].clone());
+                }
+                abandoned
+            };
             if all {
                 if ready.all(|ready| ready) {
-                    for waitable in waitables.iter().flatten() {
-                        waitable.with(&locked, |signal| signal.take(me));
-                    }
-                    break WAIT_OBJECT_0;
+                    let abandoned = (0..waitables.len())
+                        .map(take)
+                        .collect::<Vec<_>>()
+                        .iter()
+                        .position(|&abandoned| abandoned);
+                    break match abandoned {
+                        Some(i) => WAIT_ABANDONED_0 + i as u32,
+                        None => WAIT_OBJECT_0,
+                    };
                 }
             } else if let Some(i) = ready.position(|ready| ready) {
-                if let Some(waitable) = waitables[i] {
-                    waitable.with(&locked, |signal| signal.take(me));
-                }
-                break WAIT_OBJECT_0 + i as u32;
+                break match take(i) {
+                    true => WAIT_ABANDONED_0 + i as u32,
+                    false => WAIT_OBJECT_0 + i as u32,
+                };
             }
             if deadline.is_some_and(|deadline| now >= deadline) {
                 break WAIT_TIMEOUT;
@@ -1362,6 +1504,12 @@ pub mod handles {
         };
         if registered {
             for waitable in waitables.iter().flatten() {
+                // A pulse it didn't take is gone.
+                waitable.with(&locked, |signal| {
+                    if let Signal::Event { pulsed, .. } = signal {
+                        pulsed.retain(|&key| key != me);
+                    }
+                });
                 waitable.waiters(&locked, |waiters| {
                     if let Some(i) = waiters.iter().position(|w| Arc::ptr_eq(w, &waiter)) {
                         waiters.swap_remove(i);
@@ -1572,6 +1720,7 @@ unsafe extern "win64" fn CreateEventA(_: usize, manual: Bool, set: Bool, name: *
         new_sync(Signal::Event {
             manual: manual != 0,
             set: set != 0,
+            pulsed: Vec::new(),
         }),
     )
 }
@@ -1588,6 +1737,7 @@ unsafe extern "win64" fn CreateEventW(
         new_sync(Signal::Event {
             manual: manual != 0,
             set: set != 0,
+            pulsed: Vec::new(),
         }),
     )
 }
@@ -1600,7 +1750,11 @@ unsafe extern "win64" fn CreateEventExA(_: usize, name: *const u8, flags: u32, _
     let set = flags & CREATE_EVENT_INITIAL_SET != 0;
     create_named(
         unsafe { ansi(name) },
-        new_sync(Signal::Event { manual, set }),
+        new_sync(Signal::Event {
+            manual,
+            set,
+            pulsed: Vec::new(),
+        }),
     )
 }
 
@@ -1609,7 +1763,11 @@ unsafe extern "win64" fn CreateEventExW(_: usize, name: *const u16, flags: u32, 
     let set = flags & CREATE_EVENT_INITIAL_SET != 0;
     create_named(
         unsafe { wide(name) },
-        new_sync(Signal::Event { manual, set }),
+        new_sync(Signal::Event {
+            manual,
+            set,
+            pulsed: Vec::new(),
+        }),
     )
 }
 
@@ -1643,32 +1801,48 @@ unsafe extern "win64" fn ResetEvent(event: usize) -> Bool {
     }
 }
 
-/// Sets an event long enough to wake its waiters. This sets it and lets the
-/// waiters reset it, which is close enough for auto-reset events.
+/// Wakes the threads waiting for an event, or one of them for an
+/// auto-reset event, and leaves it reset.
 unsafe extern "win64" fn PulseEvent(event: usize) -> Bool {
-    unsafe { SetEvent(event) }
-}
-
-fn new_mutex(owned: bool) -> Signal {
-    match owned {
-        true => Signal::Mutex {
-            owner: thread_key(),
-            count: 1,
-        },
-        false => Signal::Mutex { owner: 0, count: 0 },
+    match handles::pulse_event(event) {
+        true => TRUE,
+        false => fail(ERROR_INVALID_HANDLE, FALSE),
     }
 }
 
+fn new_mutex(owned: bool) -> Signal {
+    Signal::Mutex {
+        owner: if owned { thread_key() } else { 0 },
+        count: owned as u32,
+        abandoned: false,
+    }
+}
+
+/// Makes or opens a mutex. One this thread made owned is noted, so it's
+/// abandoned if the thread ends with it.
+fn create_mutex(name: Option<String>, owned: bool) -> usize {
+    let handle = create_named(name, new_sync(new_mutex(owned)));
+    if owned
+        && let Some(object) = handles::get(handle)
+        && let Some(waitable) = object.waitable()
+        && waitable
+            .read(|signal| matches!(signal, Signal::Mutex { owner, .. } if *owner == thread_key()))
+    {
+        handles::note_owned(object);
+    }
+    handle
+}
+
 unsafe extern "win64" fn CreateMutexA(_: usize, owned: Bool, name: *const u8) -> usize {
-    create_named(unsafe { ansi(name) }, new_sync(new_mutex(owned != 0)))
+    create_mutex(unsafe { ansi(name) }, owned != 0)
 }
 
 unsafe extern "win64" fn CreateMutexW(_: usize, owned: Bool, name: *const u16) -> usize {
-    create_named(unsafe { wide(name) }, new_sync(new_mutex(owned != 0)))
+    create_mutex(unsafe { wide(name) }, owned != 0)
 }
 
 unsafe extern "win64" fn CreateMutexExW(_: usize, name: *const u16, flags: u32, _: u32) -> usize {
-    create_named(unsafe { wide(name) }, new_sync(new_mutex(flags & 1 != 0)))
+    create_mutex(unsafe { wide(name) }, flags & 1 != 0)
 }
 
 unsafe extern "win64" fn OpenMutexW(_access: u32, _inherit: Bool, name: *const u16) -> usize {
@@ -1683,18 +1857,23 @@ unsafe extern "win64" fn ReleaseMutex(mutex: usize) -> Bool {
     };
     let me = thread_key();
     let released = object.0.change(|signal| match signal {
-        Signal::Mutex { owner, count } if *owner == me && *count > 0 => {
+        Signal::Mutex { owner, count, .. } if *owner == me && *count > 0 => {
             *count -= 1;
             if *count == 0 {
                 *owner = 0;
             }
-            Ok(())
+            Ok(*count == 0)
         }
         Signal::Mutex { .. } => Err(ERROR_NOT_OWNER),
         _ => Err(ERROR_INVALID_HANDLE),
     });
     match released {
-        Ok(()) => TRUE,
+        Ok(free) => {
+            if free {
+                handles::note_released(&*object);
+            }
+            TRUE
+        }
         Err(code) => fail(code, FALSE),
     }
 }
@@ -1991,9 +2170,26 @@ impl CriticalSection {
     }
 }
 
+/// What a critical section's OwningThread holds for this thread: its
+/// Windows thread ID, like Windows, or for a Mac thread without a Windows
+/// environment, a number no Windows thread has. It never changes for a
+/// thread, so a section entered before the thread got an ID can still be
+/// left.
+fn section_owner() -> usize {
+    thread_local!(static OWNER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+    OWNER.with(|owner| {
+        if owner.get() == 0 {
+            let id = loader::current_thread_id()
+                .map_or(0x8000_0000 | thread_key() as usize, |id| id as usize);
+            owner.set(id);
+        }
+        owner.get()
+    })
+}
+
 unsafe extern "win64" fn EnterCriticalSection(address: *mut c_void) {
     let section = unsafe { critical_section(address) };
-    let me = thread_key() as usize;
+    let me = section_owner();
     let spins = section.spin_count.load(Ordering::Relaxed).min(4000);
     for _ in 0..=spins {
         if section.try_take(me) {
@@ -2014,12 +2210,12 @@ unsafe extern "win64" fn EnterCriticalSection(address: *mut c_void) {
 
 unsafe extern "win64" fn TryEnterCriticalSection(address: *mut c_void) -> Bool {
     let section = unsafe { critical_section(address) };
-    section.try_take(thread_key() as usize) as Bool
+    section.try_take(section_owner()) as Bool
 }
 
 unsafe extern "win64" fn LeaveCriticalSection(address: *mut c_void) {
     let section = unsafe { critical_section(address) };
-    if section.owner.load(Ordering::Relaxed) != thread_key() as usize
+    if section.owner.load(Ordering::Relaxed) != section_owner()
         || section.recursion.fetch_sub(1, Ordering::Relaxed) > 1
     {
         return;
@@ -2216,7 +2412,13 @@ unsafe extern "win64" fn ReleaseSRWLockShared(lock: *mut c_void) {
     }
 }
 
-/// An INIT_ONCE is one pointer: 0 at first, 1 while running, 2 when done.
+/// An INIT_ONCE is one pointer. Its low two bits are 0 at first, 1 while
+/// running and 2 when done. Once done, the rest is the context the function
+/// gave, which every later call gets back.
+const INIT_ONCE_RUNNING: usize = 1;
+const INIT_ONCE_DONE: usize = 2;
+const INIT_ONCE_STATE: usize = 3;
+
 unsafe extern "win64" fn InitOnceExecuteOnce(
     once: *mut c_void,
     function: usize,
@@ -2225,11 +2427,18 @@ unsafe extern "win64" fn InitOnceExecuteOnce(
 ) -> Bool {
     let state = unsafe { &*(once as *const AtomicUsize) };
     loop {
-        match state.compare_exchange(0, 1, Ordering::Acquire, Ordering::Acquire) {
+        match state.compare_exchange(0, INIT_ONCE_RUNNING, Ordering::Acquire, Ordering::Acquire) {
             Ok(_) => break,
-            Err(2) => return TRUE,
+            Err(value) if value & INIT_ONCE_STATE == INIT_ONCE_DONE => {
+                unsafe { set(context, value & !INIT_ONCE_STATE) };
+                return TRUE;
+            }
             Err(_) => {
-                park(once as usize, || state.load(Ordering::Acquire) == 1, None);
+                park(
+                    once as usize,
+                    || state.load(Ordering::Acquire) == INIT_ONCE_RUNNING,
+                    None,
+                );
             }
         }
     }
@@ -2237,7 +2446,14 @@ unsafe extern "win64" fn InitOnceExecuteOnce(
     // SAFETY: the game gives a PINIT_ONCE_FN.
     let function: InitFunction = unsafe { std::mem::transmute(function) };
     let done = unsafe { function(once, parameter, context) } != 0;
-    state.store(if done { 2 } else { 0 }, Ordering::Release);
+    let made = match context.is_null() {
+        true => 0,
+        false => (unsafe { context.read_unaligned() }) & !INIT_ONCE_STATE,
+    };
+    state.store(
+        if done { made | INIT_ONCE_DONE } else { 0 },
+        Ordering::Release,
+    );
     unpark(once as usize);
     match done {
         true => TRUE,
@@ -2327,6 +2543,9 @@ pub struct Thread {
 
 struct ThreadControl {
     suspended: u32,
+    /// Whether macOS has it suspended for us, which only changes with the
+    /// lock held so suspending and resuming can't race.
+    mach_suspended: bool,
     /// Whether it has started running the game's code.
     started: bool,
     /// Whether `CreateThread` has finished setting it up.
@@ -2350,6 +2569,7 @@ impl Thread {
             mach: AtomicU32::new(0),
             control: Mutex::new(ThreadControl {
                 suspended: suspended as u32,
+                mach_suspended: false,
                 started,
                 ready: started,
             }),
@@ -2389,6 +2609,16 @@ fn current_thread() -> Arc<dyn Object> {
         Arc::new(thread)
     });
     thread.clone()
+}
+
+/// Tells the thread's handles that it ended with `code`, so the threads
+/// waiting for it wake. The loader calls this for every Windows thread,
+/// including the game's first one, which `CreateThread` didn't start.
+pub fn thread_ended(id: u32, code: u32) {
+    let ended = lock(&THREADS).remove(&id);
+    if let Some(thread) = ended {
+        thread.end(code);
+    }
 }
 
 fn thread(handle: usize) -> Option<Arc<Thread>> {
@@ -2528,12 +2758,25 @@ unsafe extern "win64" fn SuspendThread(handle: usize) -> u32 {
         return fail(ERROR_INVALID_PARAMETER, u32::MAX);
     }
     control.suspended += 1;
-    let running = previous == 0 && control.started;
-    // A thread can suspend itself, so this unlocks first.
-    drop(control);
-    if running {
-        // SAFETY: the port is a thread of this process.
-        unsafe { mac::thread_suspend(thread.mach.load(Ordering::Relaxed)) };
+    if previous != 0 || !control.started {
+        return previous;
+    }
+    let port = thread.mach.load(Ordering::Relaxed);
+    if port == mach_thread_self() {
+        // A thread suspending itself sleeps until it's resumed. macOS can't
+        // suspend it with the lock held, because then nobody could resume it.
+        while control.suspended > 0 {
+            control = thread
+                .changed
+                .wait(control)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        return previous;
+    }
+    // With the lock held, so ResumeThread can't run before this.
+    // SAFETY: the port is a thread of this process.
+    if unsafe { mac::thread_suspend(port) } == 0 {
+        control.mach_suspended = true;
     }
     previous
 }
@@ -2547,14 +2790,13 @@ unsafe extern "win64" fn ResumeThread(handle: usize) -> u32 {
     if previous > 0 {
         control.suspended -= 1;
         if control.suspended == 0 {
-            match control.started {
+            if control.mach_suspended {
+                control.mach_suspended = false;
                 // SAFETY: the port is a thread of this process.
-                true => unsafe { mac::thread_resume(thread.mach.load(Ordering::Relaxed)) },
-                false => {
-                    thread.changed.notify_all();
-                    0
-                }
-            };
+                unsafe { mac::thread_resume(thread.mach.load(Ordering::Relaxed)) };
+            }
+            // A thread that hasn't started, or that suspended itself.
+            thread.changed.notify_all();
         }
     }
     previous
@@ -3202,9 +3444,13 @@ pub fn set_command_line(line: &str) -> bool {
     COMMAND_LINE.set(line.to_string()).is_ok()
 }
 
-/// The game's command line.
+/// The game's command line: the one the loader started it with, or else
+/// just the .exe's path.
 pub fn command_line() -> &'static str {
     COMMAND_LINE.get_or_init(|| {
+        if let Some(line) = loader::command_line() {
+            return line;
+        }
         let exe = loader::module_handle(None).and_then(loader::module_path);
         let exe = exe.map_or_else(
             || r"S:\JustCause3.exe".to_string(),
@@ -3521,33 +3767,55 @@ const STATUS_PENDING: usize = 0x103;
 const STATUS_END_OF_FILE: usize = 0xC000_0011;
 
 /// Reads or writes until it's all done or the file ends, or once for
-/// consoles and pipes, which give what they have.
-fn transfer(
+/// consoles and pipes, which give what they have. `at` is where in the file,
+/// or `u64::MAX` for its end.
+///
+/// The buffer is the game's memory, which may not have been written yet,
+/// or be read-only for writes, so it's only ever used through the pointer,
+/// never as a Rust slice.
+///
+/// # Safety
+/// `buffer` must be `size` bytes the game can read, or write if reading.
+unsafe fn transfer(
     file: &FileObject,
-    buffer: &mut [u8],
+    buffer: *mut u8,
+    size: usize,
     at: Option<u64>,
     writing: bool,
 ) -> io::Result<usize> {
+    let fd = file.file.as_raw_fd();
     let mut done = 0;
-    let mut handle = &file.file;
-    while done < buffer.len() {
-        let part = &mut buffer[done..];
-        let count = match (writing, at) {
-            (false, None) => handle.read(part),
-            (false, Some(at)) => file.file.read_at(part, at + done as u64),
-            (true, None) => handle.write(part),
-            (true, Some(u64::MAX)) => {
-                handle.seek(SeekFrom::End(0))?;
-                handle.write(part)
+    if writing && at == Some(u64::MAX) {
+        // SAFETY: the file is open.
+        if unsafe { mac::lseek(fd, 0, 2) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    while done < size {
+        // SAFETY: the caller checks the buffer; `done` is inside it.
+        let count = unsafe {
+            let part = buffer.add(done).cast::<c_void>();
+            let left = size - done;
+            match (writing, at) {
+                (false, None) => mac::read(fd, part, left),
+                (false, Some(at)) => mac::pread(fd, part, left, (at + done as u64) as i64),
+                (true, None | Some(u64::MAX)) => mac::write(fd, part, left),
+                (true, Some(at)) => mac::pwrite(fd, part, left, (at + done as u64) as i64),
             }
-            (true, Some(at)) => file.file.write_at(part, at + done as u64),
         };
         match count {
-            Ok(0) => break,
-            Ok(count) => done += count,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) if done == 0 => return Err(error),
-            Err(_) => break,
+            0 => break,
+            count if count > 0 => done += count as usize,
+            _ => {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if done == 0 {
+                    return Err(error);
+                }
+                break;
+            }
         }
         if file.kind != FileKind::Disk && !writing {
             break;
@@ -3571,12 +3839,9 @@ unsafe fn read_or_write(
     if file.kind == FileKind::Directory {
         return fail(ERROR_INVALID_FUNCTION, FALSE);
     }
-    let buffer: &mut [u8] = match size {
-        0 => &mut [],
-        _ if buffer.is_null() => return fail(ERROR_NOACCESS, FALSE),
-        // SAFETY: the game gives a buffer of `size` bytes.
-        _ => unsafe { slice::from_raw_parts_mut(buffer, size as usize) },
-    };
+    if size != 0 && buffer.is_null() {
+        return fail(ERROR_NOACCESS, FALSE);
+    }
     let at = (overlapped != 0).then(|| unsafe {
         read_at::<u32>(overlapped, 16) as u64 | (read_at::<u32>(overlapped, 20) as u64) << 32
     });
@@ -3584,7 +3849,8 @@ unsafe fn read_or_write(
         (Some(at), FileKind::Disk) => Some(at),
         _ => None,
     };
-    let result = transfer(&file, buffer, at, writing);
+    // SAFETY: the game gives a buffer of `size` bytes.
+    let result = unsafe { transfer(&file, buffer, size as usize, at, writing) };
     if let (Ok(count), Some(at), false) = (&result, at, file.overlapped) {
         // Without FILE_FLAG_OVERLAPPED, the file's position moves too.
         let end = if at == u64::MAX {
@@ -5091,10 +5357,16 @@ unsafe extern "win64" fn MapViewOfFileEx(
     if access & FILE_MAP_EXECUTE != 0 && mapping.executable {
         protection |= mac::PROT_EXEC;
     }
+    // A view can only go where nothing is, on a 64 KB boundary. Without
+    // MAP_FIXED, macOS treats the address as a hint and never replaces
+    // memory that's in use.
+    if !address.is_multiple_of(ALLOCATION_GRANULARITY) {
+        return fail(ERROR_MAPPED_ALIGNMENT, 0);
+    }
     let flags = match copy {
         true => mac::MAP_PRIVATE,
         false => mac::MAP_SHARED,
-    } | if address != 0 { mac::MAP_FIXED } else { 0 };
+    };
     // SAFETY: a new mapping of a file this owns.
     let view = unsafe {
         mac::mmap(
@@ -5108,6 +5380,11 @@ unsafe extern "win64" fn MapViewOfFileEx(
     };
     if view == mac::MAP_FAILED {
         return fail(ERROR_NOT_ENOUGH_MEMORY, 0);
+    }
+    if address != 0 && view as usize != address {
+        // SAFETY: this was just mapped, and nothing has it.
+        unsafe { mac::munmap(view, size) };
+        return fail(ERROR_INVALID_ADDRESS, 0);
     }
     lock(&VIEWS).insert(view as usize, size);
     view as usize
@@ -5301,6 +5578,7 @@ const MEM_RELEASE: u32 = 0x8000;
 const MEM_FREE: u32 = 0x10000;
 const MEM_PRIVATE: u32 = 0x20000;
 const MEM_MAPPED: u32 = 0x40000;
+const MEM_IMAGE: u32 = 0x100_0000;
 const MEM_RESET: u32 = 0x80000;
 const MEM_RESET_UNDO: u32 = 0x100_0000;
 
@@ -5542,7 +5820,11 @@ unsafe extern "win64" fn VirtualProtect(
     }
     let start = address & !(PAGE_SIZE - 1);
     let end = round_up(address + size.max(1), PAGE_SIZE);
+    // The lock stays held until both the memory and the record of it have
+    // changed, so VirtualQuery and other threads never see them disagree.
     let mut regions = lock(&REGIONS);
+    // SAFETY: the game is changing its own memory.
+    let change = || unsafe { mac::mprotect(start as *mut c_void, end - start, prot) } == 0;
     let previous = match region_at(&regions, start) {
         Some(base) => {
             let region = regions.get_mut(&base).expect("found above");
@@ -5550,7 +5832,7 @@ unsafe extern "win64" fn VirtualProtect(
                 return fail(ERROR_INVALID_ADDRESS, FALSE);
             }
             let pages = &mut region.pages[(start - base) / PAGE_SIZE..(end - base) / PAGE_SIZE];
-            if pages.contains(&0) {
+            if pages.contains(&0) || !change() {
                 return fail(ERROR_INVALID_ADDRESS, FALSE);
             }
             let previous = pages[0];
@@ -5559,15 +5841,13 @@ unsafe extern "win64" fn VirtualProtect(
         }
         // Memory that something else mapped, such as the game's code.
         None => match mach_region(start) {
-            Some((region, _, prot)) if region <= start => windows_protection(prot),
+            Some((region, _, previous)) if region <= start && change() => {
+                windows_protection(previous)
+            }
             _ => return fail(ERROR_INVALID_ADDRESS, FALSE),
         },
     };
     drop(regions);
-    // SAFETY: the game is changing its own memory.
-    if unsafe { mac::mprotect(start as *mut c_void, end - start, prot) } != 0 {
-        return fail(ERROR_INVALID_ADDRESS, FALSE);
-    }
     unsafe { *old = previous };
     TRUE
 }
@@ -5602,6 +5882,22 @@ unsafe extern "win64" fn VirtualQuery(address: usize, info: usize, length: usize
                 state,
                 protect,
                 MEM_PRIVATE,
+            )
+        } else if let Some((module, module_size)) = loader::module_range(page) {
+            // A module's image: its sections can differ in protection.
+            let (start, size, prot) = mach_region(page)
+                .filter(|&(start, _, _)| start <= page)
+                .unwrap_or((page, PAGE_SIZE, mac::PROT_READ));
+            let protect = windows_protection(prot);
+            let end = (start + size).min(module + module_size);
+            (
+                page,
+                module,
+                PAGE_EXECUTE_WRITECOPY,
+                end.saturating_sub(page).max(PAGE_SIZE),
+                MEM_COMMIT,
+                protect,
+                MEM_IMAGE,
             )
         } else if let Some((start, size)) = view_at(page) {
             (
@@ -7720,7 +8016,19 @@ fn load_library(name: Option<String>) -> usize {
     let Some(name) = name else {
         return fail(ERROR_INVALID_PARAMETER, 0);
     };
-    match loader::load_library(&module_name(&name)) {
+    // A name with a folder, such as `bin\x.dll`, is that file, from the
+    // current folder if it isn't a full path.
+    let wanted = match name.contains(['\\', '/']) {
+        true => {
+            let mut path = mac_path(&name).to_string_lossy().into_owned();
+            if Path::new(&path).extension().is_none() && !path.ends_with('.') {
+                path.push_str(".dll");
+            }
+            path.trim_end_matches('.').to_string()
+        }
+        false => module_name(&name),
+    };
+    match loader::load_library(&wanted) {
         Some(module) => module,
         None => {
             crate::log!("LoadLibrary: no {name}");
@@ -7779,20 +8087,8 @@ unsafe fn image_size(base: usize) -> Option<usize> {
     }
 }
 
-/// The loaded module that has `address`. Modules start on a 64 KB boundary,
-/// so this asks the loader about each one below the address.
-fn module_containing(address: usize) -> Option<usize> {
-    let mut base = address & !(ALLOCATION_GRANULARITY - 1);
-    for _ in 0..0x4000 {
-        if loader::module_path(base).is_some() {
-            let size = unsafe { image_size(base) }?;
-            return (address < base + size).then_some(base);
-        }
-        base = base.checked_sub(ALLOCATION_GRANULARITY)?;
-    }
-    None
-}
-
+const GET_MODULE_HANDLE_EX_FLAG_PIN: u32 = 1;
+const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 2;
 const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 4;
 
 unsafe fn module_handle_ex(flags: u32, name: usize, module: *mut usize, wide_name: bool) -> Bool {
@@ -7800,12 +8096,16 @@ unsafe fn module_handle_ex(flags: u32, name: usize, module: *mut usize, wide_nam
         return fail(ERROR_INVALID_PARAMETER, FALSE);
     }
     let found = if flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS != 0 {
-        module_containing(name).unwrap_or_else(|| fail(ERROR_MOD_NOT_FOUND, 0))
+        loader::module_containing(name).unwrap_or_else(|| fail(ERROR_MOD_NOT_FOUND, 0))
     } else if wide_name {
         module_handle(unsafe { wide(name as *const u16) })
     } else {
         module_handle(unsafe { ansi(name as *const u8) })
     };
+    // Unlike GetModuleHandle, this counts a use, which FreeLibrary ends.
+    if found != 0 && flags & GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT == 0 {
+        loader::add_reference(found, flags & GET_MODULE_HANDLE_EX_FLAG_PIN != 0);
+    }
     unsafe { *module = found };
     (found != 0) as Bool
 }

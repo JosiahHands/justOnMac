@@ -75,6 +75,7 @@ functions! {
     CreateEventW(security: usize, manual: i32, set: i32, name: *const u16) -> Handle;
     OpenEventA(access: u32, inherit: i32, name: *const u8) -> Handle;
     SetEvent(event: Handle) -> i32;
+    PulseEvent(event: Handle) -> i32;
     ResetEvent(event: Handle) -> i32;
     CreateMutexW(security: usize, owned: i32, name: *const u16) -> Handle;
     ReleaseMutex(mutex: Handle) -> i32;
@@ -129,6 +130,7 @@ functions! {
     CreateFileMappingW(file: Handle, security: usize, protect: u32, high: u32, low: u32, name: *const u16) -> Handle;
     OpenFileMappingW(access: u32, inherit: i32, name: *const u16) -> Handle;
     MapViewOfFile(mapping: Handle, access: u32, high: u32, low: u32, size: usize) -> usize;
+    MapViewOfFileEx(mapping: Handle, access: u32, high: u32, low: u32, size: usize, address: usize) -> usize;
     UnmapViewOfFile(address: usize) -> i32;
     VirtualAlloc(address: usize, size: usize, kind: u32, protect: u32) -> usize;
     VirtualFree(address: usize, size: usize, kind: u32) -> i32;
@@ -669,6 +671,36 @@ fn file_mappings_share_memory() {
 }
 
 #[test]
+fn views_only_go_where_nothing_is() {
+    const PAGE_READWRITE: u32 = 4;
+    const FILE_MAP_ALL_ACCESS: u32 = 0xF001F;
+    const MEM_COMMIT_RESERVE: u32 = 0x3000;
+    const MEM_RELEASE: u32 = 0x8000;
+    let mapping = CreateFileMappingW(INVALID, 0, PAGE_READWRITE, 0, 65536, ptr::null());
+    assert_ne!(mapping, 0);
+    // Memory that's in use stays as it is.
+    let used = VirtualAlloc(0, 65536, MEM_COMMIT_RESERVE, PAGE_READWRITE);
+    assert_ne!(used, 0);
+    unsafe { *(used as *mut u32) = 0x600d };
+    assert_eq!(
+        MapViewOfFileEx(mapping, FILE_MAP_ALL_ACCESS, 0, 0, 0, used),
+        0
+    );
+    assert_eq!(unsafe { *(used as *const u32) }, 0x600d);
+    // Only 64 KB boundaries.
+    assert_eq!(VirtualFree(used, 0, MEM_RELEASE), 1);
+    assert_eq!(
+        MapViewOfFileEx(mapping, FILE_MAP_ALL_ACCESS, 0, 0, 0, used + 0x1000),
+        0
+    );
+    // A free place works.
+    let view = MapViewOfFileEx(mapping, FILE_MAP_ALL_ACCESS, 0, 0, 0, used);
+    assert_eq!(view, used);
+    assert_eq!(UnmapViewOfFile(view), 1);
+    CloseHandle(mapping);
+}
+
+#[test]
 fn virtual_memory_is_reserved_and_committed() {
     const MEM_COMMIT: u32 = 0x1000;
     const MEM_RESERVE: u32 = 0x2000;
@@ -806,6 +838,54 @@ fn events_wake_waiters() {
     assert_eq!(WaitForSingleObject(manual, 0), u32::MAX);
     CloseHandle(copy);
     CloseHandle(automatic);
+}
+
+#[test]
+fn pulsing_an_event_wakes_its_waiters_and_leaves_it_reset() {
+    for manual in [1, 0] {
+        let event = CreateEventW(0, manual, 0, ptr::null());
+        // Nobody is waiting, so nothing happens.
+        assert_eq!(PulseEvent(event), 1);
+        assert_eq!(WaitForSingleObject(event, 0), WAIT_TIMEOUT);
+        let waiters: Vec<_> = (0..2)
+            .map(|_| thread::spawn(move || WaitForSingleObject(event, 3000)))
+            .collect();
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(PulseEvent(event), 1);
+        assert_eq!(WaitForSingleObject(event, 0), WAIT_TIMEOUT);
+        let woken = waiters
+            .into_iter()
+            .map(|waiter| waiter.join().unwrap())
+            .filter(|&result| result == 0)
+            .count();
+        // All of them for a manual-reset event, one for an auto-reset one.
+        assert_eq!(woken, if manual == 1 { 2 } else { 1 });
+        CloseHandle(event);
+    }
+}
+
+#[test]
+fn a_mutex_whose_owner_ended_is_abandoned() {
+    const WAIT_ABANDONED: u32 = 0x80;
+    let mutex = CreateMutexW(0, 0, ptr::null());
+    let owner = thread::spawn(move || WaitForSingleObject(mutex, 0));
+    assert_eq!(owner.join().unwrap(), 0);
+    // The next thread gets it, and hears it was abandoned, once.
+    assert_eq!(WaitForSingleObject(mutex, 1000), WAIT_ABANDONED);
+    assert_eq!(ReleaseMutex(mutex), 1);
+    assert_eq!(WaitForSingleObject(mutex, 0), 0);
+    assert_eq!(ReleaseMutex(mutex), 1);
+    // One made owned, too.
+    let made = thread::spawn(|| CreateMutexW(0, 1, ptr::null()));
+    let mutex = made.join().unwrap();
+    assert_eq!(WaitForSingleObject(mutex, 1000), WAIT_ABANDONED);
+    // But not one that was released.
+    let released = thread::spawn(|| {
+        let mutex = CreateMutexW(0, 1, ptr::null());
+        ReleaseMutex(mutex);
+        mutex
+    });
+    assert_eq!(WaitForSingleObject(released.join().unwrap(), 1000), 0);
 }
 
 #[test]
@@ -994,7 +1074,8 @@ unsafe extern "win64" fn run_once(
     context: *mut usize,
 ) -> i32 {
     ONCE_CALLS.fetch_add(1, Ordering::SeqCst);
-    unsafe { *context = parameter * 2 };
+    // Windows keeps the low two bits of the context for itself.
+    unsafe { *context = parameter * 8 };
     1
 }
 
@@ -1012,6 +1093,9 @@ fn once_runs_once_and_lists_stack() {
         ),
         1
     );
+    assert_eq!(context, 168);
+    // Later calls get the context the first one made.
+    context = 0;
     assert_eq!(
         InitOnceExecuteOnce(
             once_pointer,
@@ -1021,7 +1105,7 @@ fn once_runs_once_and_lists_stack() {
         ),
         1
     );
-    assert_eq!((ONCE_CALLS.load(Ordering::SeqCst), context), (1, 42));
+    assert_eq!((ONCE_CALLS.load(Ordering::SeqCst), context), (1, 168));
 
     #[repr(C, align(16))]
     struct Entry([usize; 2]);
