@@ -1768,10 +1768,12 @@ mod tests {
         );
         let alloc: unsafe extern "win64" fn(u32, usize) -> *mut u8 = kernel32("GlobalAlloc");
         let free: unsafe extern "win64" fn(*mut u8) -> usize = kernel32("GlobalFree");
+        let lock: unsafe extern "win64" fn(*mut u8) -> *mut u8 = kernel32("GlobalLock");
+        let size: unsafe extern "win64" fn(*mut u8) -> usize = kernel32("GlobalSize");
         unsafe {
             // GMEM_MOVEABLE.
             let memory = alloc(2, 8);
-            ptr::copy_nonoverlapping(b"abcdefgh".as_ptr(), memory, 8);
+            ptr::copy_nonoverlapping(b"abcdefgh".as_ptr(), lock(memory), 8);
             let mut stream = ptr::null_mut();
             assert_eq!(create(memory as usize, 0, &mut stream), 0);
             let write: Write = method(stream, 4);
@@ -1784,7 +1786,7 @@ mod tests {
             assert_eq!(seek(stream, 0, 0, ptr::null_mut()), 0);
             assert_eq!(write(stream, b"XY".as_ptr(), 2, &mut count), 0);
             assert_eq!(
-                std::slice::from_raw_parts(memory, 8),
+                std::slice::from_raw_parts(lock(memory), 8),
                 b"XYcdefgh",
                 "writes reach the HGLOBAL"
             );
@@ -1795,8 +1797,25 @@ mod tests {
             assert_eq!(read(stream, buffer.as_mut_ptr(), 8, &mut count), 1);
             assert_eq!(&buffer[..count as usize], b"ghij");
             assert_eq!(call_release(stream), 0);
-            // Without fDeleteOnRelease, the HGLOBAL is still the game's.
-            assert_eq!(std::slice::from_raw_parts(memory, 8), b"XYcdefgh");
+            // Without fDeleteOnRelease, the HGLOBAL is still the game's, and
+            // it grew with the stream.
+            assert!(size(memory) >= 10);
+            assert_eq!(std::slice::from_raw_parts(lock(memory), 10), b"XYcdefghij");
+            assert_eq!(free(memory), 0);
+
+            // Fixed memory can't move from under the game's pointer: the
+            // stream grows a copy, and the game's keeps what fit.
+            let memory = alloc(0, 2);
+            ptr::copy_nonoverlapping(b"ab".as_ptr(), memory, 2);
+            assert_eq!(create(memory as usize, 0, &mut stream), 0);
+            let write: Write = method(stream, 4);
+            assert_eq!(seek(stream, 0, 2, ptr::null_mut()), 0);
+            assert_eq!(write(stream, b"cd".as_ptr(), 2, &mut count), 0);
+            assert_eq!(seek(stream, 0, 0, ptr::null_mut()), 0);
+            assert_eq!(read(stream, buffer.as_mut_ptr(), 8, &mut count), 1);
+            assert_eq!(&buffer[..count as usize], b"abcd");
+            assert_eq!(call_release(stream), 0);
+            assert_eq!(std::slice::from_raw_parts(memory, 2), b"ab");
             assert_eq!(free(memory), 0);
 
             // With it, the last Release frees it.

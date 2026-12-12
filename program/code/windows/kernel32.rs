@@ -6124,31 +6124,61 @@ unsafe extern "win64" fn HeapSetInformation(
 
 /// GMEM_ZEROINIT and LMEM_ZEROINIT.
 const ZERO_INIT: u32 = 0x40;
+/// GMEM_MOVEABLE and LMEM_MOVEABLE.
+const MOVEABLE: u32 = 2;
 
-/// Moveable memory is never moved, so handles are the same as pointers.
-unsafe extern "win64" fn GlobalAlloc(flags: u32, size: usize) -> *mut u8 {
-    unsafe {
-        HeapAlloc(
-            0,
-            if flags & ZERO_INIT != 0 {
-                HEAP_ZERO_MEMORY
-            } else {
-                0
-            },
-            size,
-        )
+/// Each moveable block's handle and where its memory is now. A handle keeps
+/// its value when its memory moves, as Windows' does, so a stream from
+/// CreateStreamOnHGlobal can grow the game's memory. Fixed memory's handles
+/// are its pointers.
+static MOVEABLE_BLOCKS: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+fn moveable_blocks() -> MutexGuard<'static, BTreeMap<usize, usize>> {
+    MOVEABLE_BLOCKS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The memory for `handle`: where a moveable block is now, or a fixed block
+/// itself.
+fn global_memory(handle: *const u8) -> *mut u8 {
+    match moveable_blocks().get(&(handle as usize)) {
+        Some(&memory) => memory as *mut u8,
+        None => handle as *mut u8,
     }
 }
 
+fn heap_flags(flags: u32) -> u32 {
+    if flags & ZERO_INIT != 0 {
+        HEAP_ZERO_MEMORY
+    } else {
+        0
+    }
+}
+
+unsafe extern "win64" fn GlobalAlloc(flags: u32, size: usize) -> *mut u8 {
+    let memory = unsafe { HeapAlloc(0, heap_flags(flags), size) };
+    if memory.is_null() || flags & MOVEABLE == 0 {
+        return memory;
+    }
+    // Never 16-byte aligned, so never the same as a fixed block's pointer.
+    static NEXT: AtomicUsize = AtomicUsize::new(0x1000);
+    let handle = NEXT.fetch_add(16, Ordering::Relaxed) | 4;
+    moveable_blocks().insert(handle, memory as usize);
+    handle as *mut u8
+}
+
 unsafe extern "win64" fn GlobalFree(memory: *mut u8) -> *mut u8 {
-    match memory.is_null() || unsafe { heap_free(memory) } {
+    let moveable = moveable_blocks().remove(&(memory as usize));
+    let block = moveable.map_or(memory, |block| block as *mut u8);
+    match block.is_null() || unsafe { heap_free(block) } {
         true => ptr::null_mut(),
         false => fail(ERROR_INVALID_HANDLE, memory),
     }
 }
 
 unsafe extern "win64" fn GlobalLock(memory: *mut u8) -> *mut u8 {
-    memory
+    global_memory(memory)
 }
 
 unsafe extern "win64" fn GlobalUnlock(_memory: *mut u8) -> Bool {
@@ -6156,26 +6186,31 @@ unsafe extern "win64" fn GlobalUnlock(_memory: *mut u8) -> Bool {
 }
 
 unsafe extern "win64" fn GlobalSize(memory: *const u8) -> usize {
-    unsafe { heap_size(memory) }.unwrap_or_else(|| fail(ERROR_INVALID_HANDLE, 0))
+    unsafe { heap_size(global_memory(memory)) }.unwrap_or_else(|| fail(ERROR_INVALID_HANDLE, 0))
 }
 
 unsafe extern "win64" fn GlobalReAlloc(memory: *mut u8, size: usize, flags: u32) -> *mut u8 {
-    unsafe {
-        HeapReAlloc(
-            0,
-            if flags & ZERO_INIT != 0 {
-                HEAP_ZERO_MEMORY
-            } else {
-                0
-            },
-            memory,
-            size,
-        )
+    let mut blocks = moveable_blocks();
+    let Some(&block) = blocks.get(&(memory as usize)) else {
+        drop(blocks);
+        return unsafe { HeapReAlloc(0, heap_flags(flags), memory, size) };
+    };
+    // A moveable block keeps its handle wherever its memory goes.
+    let moved = unsafe { HeapReAlloc(0, heap_flags(flags), block as *mut u8, size) };
+    if moved.is_null() {
+        return ptr::null_mut();
     }
+    blocks.insert(memory as usize, moved as usize);
+    memory
 }
 
+/// The handle for memory that GlobalLock gave.
 unsafe extern "win64" fn GlobalHandle(memory: *mut u8) -> *mut u8 {
-    memory
+    let blocks = moveable_blocks();
+    match blocks.iter().find(|&(_, &block)| block == memory as usize) {
+        Some((&handle, _)) => handle as *mut u8,
+        None => memory,
+    }
 }
 
 unsafe extern "win64" fn LocalAlloc(flags: u32, size: usize) -> *mut u8 {
@@ -6195,7 +6230,7 @@ unsafe extern "win64" fn LocalSize(memory: *const u8) -> usize {
 }
 
 unsafe extern "win64" fn LocalLock(memory: *mut u8) -> *mut u8 {
-    memory
+    unsafe { GlobalLock(memory) }
 }
 
 unsafe extern "win64" fn LocalUnlock(_memory: *mut u8) -> Bool {

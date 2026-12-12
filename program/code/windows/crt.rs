@@ -169,8 +169,29 @@ mod mac {
     }
 }
 
+/// Memory for the game from the Mac's malloc, which hands out 16-byte-aligned
+/// blocks, like Windows'. Every block the runtime gives the game comes from
+/// here or runtime.rs's `calloc` or `realloc`, so its extra bytes are zero;
+/// see `clear_extra`.
 unsafe fn malloc(size: usize) -> *mut c_void {
-    mac::malloc(size)
+    let block = mac::malloc(size);
+    clear_extra(block, size);
+    block
+}
+
+/// Zeroes the bytes of `block` after the first `size`.
+///
+/// A block can be bigger than asked for, and the Mac's malloc_size tells
+/// only that bigger size. So the extra bytes are always zero: `_recalloc`
+/// then needn't know the size asked for, which Windows' remembers, to give
+/// zeros after it.
+unsafe fn clear_extra(block: *mut c_void, size: usize) {
+    if !block.is_null() {
+        let usable = mac::malloc_size(block);
+        if usable > size {
+            std::ptr::write_bytes(block.cast::<u8>().add(size), 0, usable - size);
+        }
+    }
 }
 
 unsafe fn free(block: *mut c_void) {

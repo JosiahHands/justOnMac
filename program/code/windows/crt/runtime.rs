@@ -9,33 +9,19 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime};
 
 use super::{
-    EINVAL, ENOMEM, ERANGE, ERRNO, INVALID_PARAMETER, Lock, Shared, c_bytes, code,
+    EINVAL, ENOMEM, ERANGE, ERRNO, INVALID_PARAMETER, Lock, Shared, c_bytes, clear_extra, code,
     invalid_parameter, mac, malloc_copy, named, set_errno, text, w_text, w_units, wide, windows,
 };
 
-// Memory. The Mac's malloc hands out 16-byte-aligned blocks, like Windows'.
-//
-// A block can be bigger than asked for, and the Mac's malloc_size tells
-// only that bigger size. So the extra bytes are always zero: `_recalloc`
-// then needn't know the size asked for, which Windows' remembers, to give
-// zeros after it.
-
-/// Zeroes the bytes of `block` after the first `size`.
-unsafe fn clear_extra(block: *mut c_void, size: usize) {
-    if !block.is_null() {
-        let usable = mac::malloc_size(block);
-        if usable > size {
-            std::ptr::write_bytes(block.cast::<u8>().add(size), 0, usable - size);
-        }
-    }
-}
+// Memory. Every block the game gets comes from crt.rs's `malloc` (as
+// `_strdup`'s and operator new's do) or from `calloc` or `realloc` here, which
+// all zero the bytes after the size asked for; see `clear_extra`.
 
 unsafe extern "win64" fn malloc(size: usize) -> *mut c_void {
-    let block = mac::malloc(size);
+    let block = super::malloc(size);
     if block.is_null() {
         set_errno(ENOMEM);
     }
-    clear_extra(block, size);
     block
 }
 
@@ -114,7 +100,7 @@ unsafe extern "win64" fn callnewh(size: usize) -> i32 {
 /// operator new should throw std::bad_alloc.
 pub(super) unsafe extern "win64" fn allocate(size: usize) -> *mut c_void {
     loop {
-        let block = mac::malloc(size.max(1));
+        let block = super::malloc(size.max(1));
         if !block.is_null() || callnewh(size) == 0 {
             return block;
         }

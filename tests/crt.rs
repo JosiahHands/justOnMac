@@ -997,6 +997,42 @@ fn recalloc_zeroes_everything_after_the_old_size() {
 }
 
 #[test]
+fn recalloc_zeroes_after_a_strdup_copy() {
+    // The Mac's malloc zeroes memory when it's freed, which would hide old
+    // bytes, so this runs again with MallocScribble, which fills new memory
+    // with 0xaa as Windows' can leave it.
+    if std::env::var_os("MallocScribble").is_none() {
+        let name = "recalloc_zeroes_after_a_strdup_copy";
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--test-threads=1"])
+            .env("MallocScribble", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    unsafe {
+        let strdup: unsafe extern "win64" fn(*const u8) -> *mut u8 = c("_strdup");
+        let recalloc: unsafe extern "win64" fn(*mut u8, usize, usize) -> *mut u8 = c("_recalloc");
+        let free: unsafe extern "win64" fn(*mut u8) = c("free");
+        let text = c"twenty letters long!";
+        let copy = strdup(text.as_ptr().cast());
+        let copied = text.to_bytes_with_nul().len();
+        // Grows into the block's extra bytes, which needn't move it.
+        let grown = recalloc(copy, 1, 32);
+        assert_eq!(
+            std::slice::from_raw_parts(grown, copied),
+            text.to_bytes_with_nul()
+        );
+        assert_eq!(
+            std::slice::from_raw_parts(grown.add(copied), 32 - copied),
+            [0; 11]
+        );
+        free(grown);
+    }
+}
+
+#[test]
 fn only_one_thread_takes_a_facets_last_reference() {
     let decref: unsafe extern "win64" fn(usize) -> usize =
         unsafe { cpp("?_Decref@facet@locale@std@@QEAAPEAV123@XZ") };

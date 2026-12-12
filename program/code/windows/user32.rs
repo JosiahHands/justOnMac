@@ -9276,8 +9276,9 @@ struct Stream {
 
 /// The HGLOBAL under a stream, which its clones share.
 struct Global {
-    /// The memory the stream reads and writes: the game's, until the
-    /// stream outgrows it, or the stream's own.
+    /// The memory the stream reads and writes: the game's, or the
+    /// stream's own if the game gave none or gave fixed memory that the
+    /// stream outgrew.
     handle: usize,
     /// The stream's size, which may be less than the memory's.
     size: usize,
@@ -9318,6 +9319,14 @@ unsafe fn global_alloc(size: usize) -> usize {
     unsafe { alloc(2, size) }
 }
 
+/// Grows or shrinks moveable memory, which keeps its handle. False if
+/// there's no memory for it.
+unsafe fn global_realloc(handle: usize, size: usize) -> bool {
+    let realloc: unsafe extern "win64" fn(usize, usize, u32) -> usize =
+        unsafe { mem::transmute(global_function("GlobalReAlloc")) };
+    unsafe { realloc(handle, size, 2) != 0 }
+}
+
 unsafe fn global_free(handle: usize) {
     let free: unsafe extern "win64" fn(usize) -> usize =
         unsafe { mem::transmute(global_function("GlobalFree")) };
@@ -9338,22 +9347,35 @@ impl Global {
     fn resize(&mut self, size: usize) -> bool {
         let room = unsafe { global_size(self.handle) };
         if size > room {
-            // kernel32's moveable memory is only a pointer, so the game's
-            // HGLOBAL can't grow in place: the stream moves to a copy, and
-            // the game's keeps what fit.
-            let new = unsafe { global_alloc(size.max(room * 2)) };
-            if new == 0 {
-                return false;
-            }
-            unsafe {
-                if self.size > 0 {
-                    ptr::copy_nonoverlapping(global_lock(self.handle), global_lock(new), self.size);
+            let room = size.max(room * 2);
+            // Moveable memory's handle isn't its pointer, and it keeps its
+            // handle when it grows, as on Windows, so the game's HGLOBAL has
+            // everything the stream wrote.
+            if unsafe { global_lock(self.handle) } as usize != self.handle {
+                if !unsafe { global_realloc(self.handle, room) } {
+                    return false;
                 }
-                if self.handle != self.given {
-                    global_free(self.handle);
+            } else {
+                // Fixed memory would move from under the game's pointer, so
+                // the stream moves to a copy, and the game's keeps what fit.
+                let new = unsafe { global_alloc(room) };
+                if new == 0 {
+                    return false;
                 }
+                unsafe {
+                    if self.size > 0 {
+                        ptr::copy_nonoverlapping(
+                            global_lock(self.handle),
+                            global_lock(new),
+                            self.size,
+                        );
+                    }
+                    if self.handle != self.given {
+                        global_free(self.handle);
+                    }
+                }
+                self.handle = new;
             }
-            self.handle = new;
         }
         if size > self.size {
             let old = self.size;

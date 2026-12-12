@@ -144,6 +144,9 @@ functions! {
     GlobalAlloc(flags: u32, size: usize) -> *mut u8;
     GlobalLock(memory: *mut u8) -> *mut u8;
     GlobalFree(memory: *mut u8) -> *mut u8;
+    GlobalSize(memory: *const u8) -> usize;
+    GlobalReAlloc(memory: *mut u8, size: usize, flags: u32) -> *mut u8;
+    GlobalHandle(memory: *mut u8) -> *mut u8;
     GlobalMemoryStatusEx(status: *mut u8) -> i32;
     GetSystemTimeAsFileTime(time: *mut u64) -> ();
     FileTimeToSystemTime(file_time: *const u64, time: *mut u16) -> i32;
@@ -784,8 +787,21 @@ fn heaps_allocate_memory() {
     );
     assert_eq!(HeapFree(heap, 0, grown), 1);
     assert_eq!(HeapFree(heap, 0, ptr::null_mut()), 1);
-    let global = GlobalAlloc(0x42, 10);
+    // GMEM_FIXED: the handle is the memory.
+    let global = GlobalAlloc(0x40, 10);
     assert_eq!(GlobalLock(global), global);
+    assert!(GlobalFree(global).is_null());
+    // GHND: moveable, so the handle keeps its value when the memory moves.
+    let global = GlobalAlloc(0x42, 10);
+    let memory = GlobalLock(global);
+    assert_ne!(memory, global);
+    assert_eq!(GlobalHandle(memory), global);
+    assert_eq!(GlobalSize(global), 10);
+    unsafe { memory.write_bytes(7, 10) };
+    assert_eq!(GlobalReAlloc(global, 1 << 20, 0x42), global);
+    assert_eq!(GlobalSize(global), 1 << 20);
+    let bytes = unsafe { std::slice::from_raw_parts(GlobalLock(global), 1 << 20) };
+    assert!(bytes[..10].iter().all(|&byte| byte == 7) && bytes[10..].iter().all(|&byte| byte == 0));
     assert!(GlobalFree(global).is_null());
     let mut status = [0u8; 64];
     status[0] = 64;
