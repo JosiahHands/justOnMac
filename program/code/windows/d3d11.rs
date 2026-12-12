@@ -89,6 +89,30 @@ pub fn set_layer_provider(provider: LayerProvider) {
         .unwrap_or_else(PoisonError::into_inner) = Some(provider);
 }
 
+/// Makes a window full screen at a size, as DXGI does on Windows, or with
+/// `None` puts it back. user32.rs sets this.
+pub type FullScreenHandler = fn(hwnd: usize, size: Option<(u32, u32)>);
+
+static FULL_SCREEN_HANDLER: RwLock<Option<FullScreenHandler>> = RwLock::new(None);
+
+/// Tells swap chains how to make their windows full screen.
+pub fn set_full_screen_handler(handler: FullScreenHandler) {
+    *FULL_SCREEN_HANDLER
+        .write()
+        .unwrap_or_else(PoisonError::into_inner) = Some(handler);
+}
+
+/// Makes a swap chain's window full screen at its buffers' size, or not.
+fn apply_full_screen(desc: &SwapChainDesc, on: bool) {
+    let handler = *FULL_SCREEN_HANDLER
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(handler) = handler {
+        let size = on.then_some((desc.BufferDesc.Width, desc.BufferDesc.Height));
+        handler(desc.OutputWindow, size);
+    }
+}
+
 /// Turns the game's DXBC into Metal Shading Language.
 pub type Translator = fn(&[u8]) -> Result<Translated, String>;
 
@@ -9898,6 +9922,9 @@ unsafe fn new_swap_chain(
         return Err(E_INVALIDARG);
     }
     let buffer = new_back_buffer(&device, &desc)?;
+    if desc.Windowed == 0 {
+        apply_full_screen(&desc, true);
+    }
     Ok(Ref::new(SwapChain {
         head: Header::new::<SwapChain>(SWAP_CHAIN_VTBL.ptr(), &SWAP_CHAIN_IIDS),
         factory,
@@ -9937,6 +9964,7 @@ unsafe fn setup_layer(chain: &SwapChain, desc: &SwapChainDesc) -> Option<Id> {
         msg!(layer, "setFramebufferOnly:", true => bool; ());
     }
     if *setup != (layer as usize, pixel, width, height) {
+        crate::log!("d3d11: the swap chain shows {width} by {height}");
         msg!(layer, "setPixelFormat:", pixel => u64; ());
         msg!(layer, "setDrawableSize:", CGSize { width: width as f64, height: height as f64 } => CGSize; ());
         *setup = (layer as usize, pixel, width, height);
@@ -10009,8 +10037,16 @@ unsafe extern "win64" fn swap_chain_set_fullscreen_state(
     fullscreen: i32,
     _output: *mut c_void,
 ) -> i32 {
-    (*this).fullscreen.store(fullscreen != 0, Relaxed);
-    lock(&(*this).desc).Windowed = (fullscreen == 0) as i32;
+    let on = fullscreen != 0;
+    let was = (*this).fullscreen.swap(on, Relaxed);
+    let desc = {
+        let mut desc = lock(&(*this).desc);
+        desc.Windowed = (!on) as i32;
+        *desc
+    };
+    if on != was {
+        apply_full_screen(&desc, on);
+    }
     S_OK
 }
 
@@ -10086,9 +10122,19 @@ unsafe extern "win64" fn swap_chain_resize_buffers(
 }
 
 unsafe extern "win64" fn swap_chain_resize_target(
-    _this: *mut SwapChain,
-    _mode: *const ModeDesc,
+    this: *mut SwapChain,
+    mode: *const ModeDesc,
 ) -> i32 {
+    if mode.is_null() {
+        return E_INVALIDARG;
+    }
+    // In full screen, this picks the display mode.
+    if (*this).fullscreen.load(Relaxed) && (*mode).Width != 0 && (*mode).Height != 0 {
+        let mut desc = *lock(&(*this).desc);
+        desc.BufferDesc.Width = (*mode).Width;
+        desc.BufferDesc.Height = (*mode).Height;
+        apply_full_screen(&desc, true);
+    }
     S_OK
 }
 

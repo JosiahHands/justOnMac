@@ -44,7 +44,7 @@
 
 #![allow(non_snake_case, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
@@ -693,6 +693,70 @@ pub fn set_display_mode(width: u32, height: u32) -> bool {
         }
     }
     true
+}
+
+/// Windows that DXGI made full screen, with the style and rectangle each had
+/// before.
+static BEFORE_FULL_SCREEN: Mutex<BTreeMap<usize, (usize, Rect)>> = Mutex::new(BTreeMap::new());
+
+/// DXGI's full screen, for a swap chain's window: with a size, sets that
+/// display mode and makes the window a frameless one that covers the
+/// screen, as Windows does; with none, puts the window back.
+pub fn set_full_screen(hwnd: usize, size: Option<(u32, u32)>) {
+    const FRAME: u32 = WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+    if !state().windows.contains_key(&hwnd) {
+        return;
+    }
+    unsafe {
+        match size {
+            Some((width, height)) => {
+                // A size the display can't show keeps the desktop's mode.
+                set_display_mode(width, height);
+                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                let mut rect = Rect::default();
+                GetWindowRect(hwnd, &mut rect);
+                lock_before_full_screen()
+                    .entry(hwnd)
+                    .or_insert((style, rect));
+                let full = (style as u32 & !FRAME) | WS_POPUP;
+                SetWindowLongPtrW(hwnd, GWL_STYLE, full as usize);
+                let mode = current_mode();
+                SetWindowPos(
+                    hwnd,
+                    0,
+                    0,
+                    0,
+                    mode.width as i32,
+                    mode.height as i32,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+            None => {
+                let Some((style, rect)) = lock_before_full_screen().remove(&hwnd) else {
+                    return;
+                };
+                set_display_mode(0, 0);
+                SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+                SetWindowPos(
+                    hwnd,
+                    0,
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+    }
+    update_presentation();
+}
+
+fn lock_before_full_screen() -> MutexGuard<'static, BTreeMap<usize, (usize, Rect)>> {
+    BEFORE_FULL_SCREEN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
 /// How Windows pixels map to the display's points.
