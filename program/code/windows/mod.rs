@@ -93,7 +93,12 @@ pub fn exports() -> Vec<Export> {
 
 /// Every COM class that our code provides.
 pub fn com_classes() -> Vec<ComClass> {
-    [audio::com_classes(), d3d11::com_classes(), user32::com_classes()].concat()
+    [
+        audio::com_classes(),
+        d3d11::com_classes(),
+        user32::com_classes(),
+    ]
+    .concat()
 }
 
 pub use kernel32::handles;
