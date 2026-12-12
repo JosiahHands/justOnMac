@@ -311,21 +311,33 @@ fn arguments_and_environment(pid: c_int, buffer: &mut [u8]) -> (Vec<OsString>, V
             0,
         )
     };
-    if result != 0 || length < 4 {
+    if result != 0 {
         return (Vec::new(), Vec::new());
     }
-    let data = &buffer[..length];
-    // The number of arguments, the program's path, then the arguments and the
-    // environment, each ending with a NUL. The path can have extra NULs after it.
-    let count = i32::from_ne_bytes([data[0], data[1], data[2], data[3]]);
+    read_arguments_and_environment(&buffer[..length])
+}
+
+/// Reads what KERN_PROCARGS2 gives: the number of arguments, the program's
+/// path, then the arguments and the environment, each ending with a NUL. The
+/// path can have extra NULs after it.
+///
+/// Wine changes its process's arguments to the Windows program's by moving
+/// them along and filling the rest with NULs, so the arguments can also have
+/// extra NULs after them.
+pub fn read_arguments_and_environment(data: &[u8]) -> (Vec<OsString>, Vec<OsString>) {
+    let Some(count) = data.first_chunk::<4>() else {
+        return (Vec::new(), Vec::new());
+    };
+    let count = i32::from_ne_bytes(*count);
     let mut items = data[4..].split(|&byte| byte == 0);
     let _path = items.next();
     let mut items = items.skip_while(|item| item.is_empty());
     let text = |item: &[u8]| OsString::from_vec(item.to_vec());
     let arguments = (&mut items).take(count.max(0) as usize).map(text).collect();
-    // The environment ends at the first empty item. Anything after it isn't
-    // part of it.
+    // The environment ends at the first empty item after it starts. macOS's
+    // own details come after that, and aren't part of it.
     let environment = items
+        .skip_while(|item| item.is_empty())
         .take_while(|item| !item.is_empty())
         .map(text)
         .collect();

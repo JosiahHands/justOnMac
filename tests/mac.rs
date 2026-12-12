@@ -635,3 +635,127 @@ fn starts_an_app_that_is_responsible_for_itself() {
     assert!(mac::spawn_app(&not_app, &["x"], &output, &errors).is_err());
     assert!(mac::spawn_app(&app, &["nul\0"], &output, &errors).is_err());
 }
+
+#[test]
+fn reads_the_environment_after_wine_changes_its_arguments() {
+    let text = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+    let environment = ["WINEPREFIX=/games/pfx", "HOME=/Users/me"];
+    // After the environment, macOS adds its own details.
+    let end = b"\0ptr_munge=1\0executable_file=0x1\0";
+
+    // Wine moves the Windows program's arguments to the start, and fills the
+    // space its own path used with NULs. macOS still counts 3 arguments.
+    let windows = ["C:\\Games\\JustCause3.exe", "/vsync=0"];
+    let mut changed = 3i32.to_ne_bytes().to_vec();
+    changed.extend_from_slice(b"/wine/bin/wine64-preloader\0\0\0");
+    for argument in windows {
+        changed.extend_from_slice(argument.as_bytes());
+        changed.push(0);
+    }
+    changed.extend(std::iter::repeat_n(0, b"wine64-preloader\0".len()));
+    for item in environment {
+        changed.extend_from_slice(item.as_bytes());
+        changed.push(0);
+    }
+    changed.extend_from_slice(end);
+    let (arguments, found) = mac::read_arguments_and_environment(&changed);
+    assert_eq!(arguments[..2], text(&windows)[..]);
+    assert_eq!(found, text(&environment));
+
+    // Without changes, including an empty argument and extra NULs after the
+    // program's path.
+    for padding in [0, 7] {
+        let arguments = ["bash", "", "-c", "sleep 5"];
+        let mut data = (arguments.len() as i32).to_ne_bytes().to_vec();
+        data.extend_from_slice(b"/bin/bash\0");
+        data.extend(std::iter::repeat_n(0, padding));
+        for item in arguments.iter().chain(&environment) {
+            data.extend_from_slice(item.as_bytes());
+            data.push(0);
+        }
+        data.extend_from_slice(end);
+        let (found_arguments, found) = mac::read_arguments_and_environment(&data);
+        assert_eq!(found_arguments, text(&arguments));
+        assert_eq!(found, text(&environment));
+    }
+
+    // Damaged or missing details.
+    for data in [&b""[..], b"\x02\0", b"\x02\0\0\0/bin/bash"] {
+        let (arguments, environment) = mac::read_arguments_and_environment(data);
+        assert!(arguments.is_empty() && environment.is_empty());
+    }
+}
+
+/// Changes its arguments like Wine's `set_process_name` does on Macs, then
+/// waits. With KEEP_ARGUMENTS set, it only waits.
+const LIKE_WINE: &str = r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+int main(int argc, char *argv[]) {
+    if (!getenv("KEEP_ARGUMENTS")) {
+        long offset = argv[1] - argv[0];
+        char *end = argv[argc - 1] + strlen(argv[argc - 1]) + 1;
+        memmove(argv[0], argv[1], end - argv[1]);
+        memset(end - offset, 0, offset);
+    }
+    printf("ready\n");
+    fflush(stdout);
+    sleep(30);
+}
+"#;
+
+#[test]
+fn finds_a_running_program_that_changed_its_arguments_like_wine() {
+    let folder = Folder::new();
+    let source = folder.0.join("like-wine.c");
+    let program = folder.0.join("wine64-preloader");
+    fs::write(&source, LIKE_WINE).unwrap();
+    let built = Command::new("/usr/bin/cc")
+        .arg(&source)
+        .arg("-o")
+        .arg(&program)
+        .status();
+    if !built.is_ok_and(|status| status.success()) {
+        eprintln!("This Mac can't build C programs, so this wasn't checked.");
+        return;
+    }
+    // Returns the process's details while it's running.
+    let run = |keep_arguments: bool| {
+        let mut command = Command::new(&program);
+        command
+            .arg(r"C:\Games\JustCause3.exe")
+            .arg("/vsync=0")
+            .env("WINEPREFIX", "/games/one/pfx")
+            .stdout(Stdio::piped());
+        if keep_arguments {
+            command.env("KEEP_ARGUMENTS", "1");
+        }
+        let mut child = command.spawn().unwrap();
+        let mut ready = [0u8; 6];
+        std::io::Read::read_exact(child.stdout.as_mut().unwrap(), &mut ready).unwrap();
+        let process = mac::process(child.id() as i32);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        process.unwrap()
+    };
+
+    let process = run(false);
+    assert!(just_on_mac::launcher::is_game(
+        process.command_line().as_encoded_bytes()
+    ));
+    // Some Macs, such as GitHub's macOS 15 ones, don't show other programs'
+    // environments. The same program, without changing its arguments, shows
+    // whether this one does.
+    if run(true).environment.is_empty() {
+        eprintln!("This Mac doesn't show other programs' environments, so this wasn't checked.");
+        return;
+    }
+    let wanted = OsString::from("WINEPREFIX=/games/one/pfx");
+    assert!(
+        process.environment.contains(&wanted),
+        "{:?}",
+        process.environment
+    );
+}

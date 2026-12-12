@@ -11,6 +11,6 @@ justOnMac is now one program, written in Rust, that contains only our own code a
 - **Downloads:** uses macOS's own networking, HTTPS only, and continues interrupted downloads.
 - **Checks:** our own SHA-256 and Ed25519 code checks Bridgeplay and Apple's graphics, and macOS's Security library checks their signatures.
 - **Unzipping:** our own zip reader gives the same files as `ditto`, refuses anything that would write outside its folder, and is faster.
-- **Terminal install:** the install script is gone. The README's command downloads the program and runs it.
+- **Terminal install:** the install script is gone, so the old command no longer works. Use the new command in the README, which downloads the program and runs it.
 
 Bridgeplay and Wine still run the game. They aren't part of justOnMac, and setup downloads them as before.
