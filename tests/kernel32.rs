@@ -865,6 +865,45 @@ fn pulsing_an_event_wakes_its_waiters_and_leaves_it_reset() {
 }
 
 #[test]
+fn a_pulse_only_ends_waits_for_all_whose_other_objects_are_ready() {
+    const WAIT_ABANDONED: u32 = 0x80;
+    let event = CreateEventW(0, 1, 0, ptr::null());
+    let mutex = CreateMutexW(0, 0, ptr::null());
+    // Another thread has the mutex when the event is pulsed.
+    let (held, holding) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let holder = thread::spawn(move || {
+        assert_eq!(WaitForSingleObject(mutex, 0), 0);
+        held.send(()).unwrap();
+        released.recv().unwrap();
+        ReleaseMutex(mutex)
+    });
+    holding.recv().unwrap();
+    let both = move || {
+        let both = [event, mutex];
+        WaitForMultipleObjects(2, both.as_ptr(), 1, 1000)
+    };
+    let waiter = thread::spawn(both);
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(PulseEvent(event), 1);
+    // The mutex is free after the pulse, which is too late.
+    release.send(()).unwrap();
+    assert_eq!(holder.join().unwrap(), 1);
+    assert_eq!(waiter.join().unwrap(), WAIT_TIMEOUT);
+    // With the mutex free, a pulse ends the wait, which takes the mutex.
+    let waiter = thread::spawn(both);
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(PulseEvent(event), 1);
+    assert_eq!(waiter.join().unwrap(), 0);
+    assert_eq!(WaitForSingleObject(event, 0), WAIT_TIMEOUT);
+    // That thread ended owning it.
+    assert_eq!(WaitForSingleObject(mutex, 0), WAIT_ABANDONED);
+    ReleaseMutex(mutex);
+    CloseHandle(event);
+    CloseHandle(mutex);
+}
+
+#[test]
 fn a_mutex_whose_owner_ended_is_abandoned() {
     const WAIT_ABANDONED: u32 = 0x80;
     let mutex = CreateMutexW(0, 0, ptr::null());

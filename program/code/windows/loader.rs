@@ -412,27 +412,32 @@ pub fn module_range(address: usize) -> Option<(usize, usize)> {
     module_at(address).map(|module| (module.base, module.size))
 }
 
-/// Counts another use of a module, like `GetModuleHandleEx` does, so it
-/// needs one more `free_library`. `pin` keeps it loaded for good instead.
-pub fn add_reference(module: usize, pin: bool) -> bool {
-    let Some(module) = module_by_base(module) else {
-        return false;
-    };
-    match pin {
-        true => module.pinned.store(true, Relaxed),
-        false => {
-            module.refs.fetch_add(1, Relaxed);
-        }
+/// Finds a module with `find`, which gives its handle, and counts another
+/// use of it, like `GetModuleHandleEx` does, so it needs one more
+/// `free_library`. `pin` keeps it loaded for good instead, and `count` false
+/// only finds it. The loader lock is held throughout, so `free_library` can't
+/// unload it in between.
+pub fn reference_module(
+    find: impl FnOnce() -> Option<usize>,
+    count: bool,
+    pin: bool,
+) -> Option<usize> {
+    let _lock = loader_lock();
+    let module = module_by_base(find()?)?;
+    if pin {
+        module.pinned.store(true, Relaxed);
+    } else if count {
+        module.refs.fetch_add(1, Relaxed);
     }
-    true
+    Some(module.base)
 }
 
 /// Frees a module loaded with `load_library`.
 pub fn free_library(module: usize) -> bool {
+    let _lock = loader_lock();
     let Some(module) = module_by_base(module) else {
         return false;
     };
-    let _lock = loader_lock();
     free_module(&module);
     true
 }
@@ -1010,6 +1015,21 @@ fn module_by_name(name: &str) -> Option<Arc<Module>> {
     modules.iter().find(|module| module.name == name).cloned()
 }
 
+/// The loaded module from this file, however its path is spelled.
+fn module_by_file(path: &Path) -> Option<Arc<Module>> {
+    use std::os::unix::fs::MetadataExt;
+    let wanted = fs::metadata(path).ok()?;
+    let modules = MODULES.read().unwrap_or_else(|error| error.into_inner());
+    modules
+        .iter()
+        .filter(|module| !module.builtin)
+        .find(|module| {
+            fs::metadata(&module.path)
+                .is_ok_and(|found| (found.dev(), found.ino()) == (wanted.dev(), wanted.ino()))
+        })
+        .cloned()
+}
+
 fn module_at(address: usize) -> Option<Arc<Module>> {
     let modules = MODULES.read().unwrap_or_else(|error| error.into_inner());
     modules
@@ -1071,11 +1091,15 @@ fn register(module: Module) -> Arc<Module> {
 /// everything imported from it is missing.
 fn load_dependency(name: &str, for_import: bool) -> Result<Arc<Module>, String> {
     let key = dll_key(name);
-    if let Some(module) = module_by_name(&key) {
+    let has_path = name.contains(['\\', '/']);
+    // A name alone means the loaded module with that name. So does a path,
+    // if it's one of ours, which replace Windows' own.
+    if let Some(module) = module_by_name(&key)
+        && (!has_path || module.builtin)
+    {
         module.refs.fetch_add(1, Relaxed);
         return Ok(module);
     }
-    let has_path = name.contains(['\\', '/']);
     if !has_path && let Some(module) = builtin_module(&key) {
         return Ok(module);
     }
@@ -1086,6 +1110,12 @@ fn load_dependency(name: &str, for_import: bool) -> Result<Arc<Module>, String> 
         if file.is_none()
             && let Some(module) = builtin_module(&key)
         {
+            return Ok(module);
+        }
+        // A path loads that file, even if another file with its name is
+        // loaded, but only once.
+        if let Some(module) = file.as_deref().and_then(module_by_file) {
+            module.refs.fetch_add(1, Relaxed);
             return Ok(module);
         }
         file
@@ -1443,11 +1473,13 @@ fn map_pe(path: &Path, is_exe: bool) -> Result<Arc<Module>, String> {
         add_code_range(base, base + size, 0, 0, RANGE_WINDOWS);
     }
     // SAFETY: the module is mapped and its headers were checked.
-    unsafe {
-        link_imports(&module);
-        link_delay_imports(&module);
-        protect(base, &image);
+    let linked = unsafe { link_imports(&module).and_then(|()| link_delay_imports(&module)) };
+    if let Err(error) = linked {
+        free_module(&module);
+        return Err(format!("{name}: {error}"));
     }
+    // SAFETY: the module is mapped, and its sections were checked.
+    unsafe { protect(base, &image) };
     lock(&PENDING).push(module.clone());
     Ok(module)
 }
@@ -1554,51 +1586,111 @@ fn import_dependency(module: &Module, dll: &str) -> Arc<Module> {
     dependency
 }
 
+/// A mapped module's image, which everything its import tables point to
+/// must be inside: a broken file can't make the loader touch other memory.
+#[derive(Clone, Copy)]
+struct ImageBounds {
+    base: usize,
+    size: usize,
+}
+
+impl ImageBounds {
+    fn of(module: &Module) -> Self {
+        ImageBounds {
+            base: module.base,
+            size: module.size,
+        }
+    }
+
+    /// `address`, if the `count` bytes there are inside the image.
+    fn check(self, address: usize, count: usize) -> Result<usize, String> {
+        match address
+            .checked_sub(self.base)
+            .and_then(|offset| offset.checked_add(count))
+        {
+            Some(end) if end <= self.size => Ok(address),
+            _ => Err(format!(
+                "an import table at {address:#x} is outside the image"
+            )),
+        }
+    }
+
+    /// The address of an RVA, if the `count` bytes there are inside.
+    fn rva(self, rva: usize, count: usize) -> Result<usize, String> {
+        self.check(self.base.saturating_add(rva), count)
+    }
+
+    /// The NUL-terminated text at `address`, which must end in the image.
+    ///
+    /// # Safety
+    /// The image must be mapped.
+    unsafe fn text(self, address: usize) -> Result<String, String> {
+        let start = self.check(address, 1)?;
+        let room = self.base + self.size - start;
+        // SAFETY: the bytes are inside the mapped image.
+        let bytes = unsafe { std::slice::from_raw_parts(start as *const u8, room) };
+        let end = bytes
+            .iter()
+            .position(|&byte| byte == 0)
+            .ok_or_else(|| format!("a name at {address:#x} goes past the image"))?;
+        Ok(String::from_utf8_lossy(&bytes[..end]).into_owned())
+    }
+}
+
 /// Fills in one table of imported addresses.
 ///
 /// # Safety
-/// Both tables must be inside the mapped module.
-unsafe fn link_table(module: &Module, dll: &str, dependency: &Module, names: usize, slots: usize) {
-    // SAFETY: the caller checks the tables.
+/// The module must be mapped and writable.
+unsafe fn link_table(
+    module: &Module,
+    dll: &str,
+    dependency: &Module,
+    names: usize,
+    slots: usize,
+) -> Result<(), String> {
+    let bounds = ImageBounds::of(module);
+    // SAFETY: every address is checked against the mapped image.
     unsafe {
-        let mut index = 0;
-        loop {
-            let thunk = read::<u64>(names + index * 8);
+        for index in 0.. {
+            let thunk = read::<u64>(bounds.check(names.saturating_add(index * 8), 8)?);
             if thunk == 0 {
                 break;
             }
             let name = if thunk & (1 << 63) != 0 {
                 format!("#{}", thunk & 0xffff)
             } else {
-                c_string(module.base + (thunk as u32 as usize) + 2)
+                bounds.text(bounds.rva(thunk as u32 as usize + 2, 1)?)?
             };
+            let slot = bounds.check(slots.saturating_add(index * 8), 8)?;
             let address = resolve(dependency, &name).unwrap_or_else(|| {
                 crate::log!("{}: {dll}!{name} is missing", module.name);
                 missing_stub(dll, &name)
             });
-            write::<u64>(slots + index * 8, address as u64);
-            index += 1;
+            write::<u64>(slot, address as u64);
         }
     }
+    Ok(())
 }
 
 /// # Safety
 /// The module must be mapped and writable.
-unsafe fn link_imports(module: &Module) {
-    // SAFETY: the caller checks the module.
+unsafe fn link_imports(module: &Module) -> Result<(), String> {
+    let bounds = ImageBounds::of(module);
+    // SAFETY: every address is checked against the mapped image.
     unsafe {
         let (mut descriptor, _) = data_dir(module.base, 1);
         if descriptor == 0 {
-            return;
+            return Ok(());
         }
         loop {
+            bounds.check(descriptor, 20)?;
             let lookup = read::<u32>(descriptor) as usize;
             let name = read::<u32>(descriptor + 12) as usize;
             let slots = read::<u32>(descriptor + 16) as usize;
             if name == 0 || slots == 0 {
                 break;
             }
-            let dll = c_string(module.base + name);
+            let dll = bounds.text(bounds.rva(name, 1)?)?;
             let dependency = import_dependency(module, &dll);
             let names = if lookup == 0 { slots } else { lookup };
             link_table(
@@ -1607,10 +1699,11 @@ unsafe fn link_imports(module: &Module) {
                 &dependency,
                 module.base + names,
                 module.base + slots,
-            );
+            )?;
             descriptor += 20;
         }
     }
+    Ok(())
 }
 
 /// Delay-loaded imports are linked straight away, so the module's own
@@ -1618,15 +1711,18 @@ unsafe fn link_imports(module: &Module) {
 ///
 /// # Safety
 /// The module must be mapped and writable.
-unsafe fn link_delay_imports(module: &Module) {
-    // SAFETY: the caller checks the module.
+unsafe fn link_delay_imports(module: &Module) -> Result<(), String> {
+    let bounds = ImageBounds::of(module);
+    // SAFETY: every address is checked against the mapped image.
     unsafe {
         let (mut descriptor, _) = data_dir(module.base, 13);
         if descriptor == 0 {
-            return;
+            return Ok(());
         }
         loop {
+            bounds.check(descriptor, 32)?;
             let attributes = read::<u32>(descriptor);
+            // Old ones have addresses rather than RVAs.
             let address = |field: usize| {
                 let value = read::<u32>(descriptor + field) as usize;
                 if value == 0 || attributes & 1 == 0 {
@@ -1639,17 +1735,18 @@ unsafe fn link_delay_imports(module: &Module) {
             if name == 0 {
                 break;
             }
-            let dll = c_string(name);
+            let dll = bounds.text(name)?;
             let dependency = import_dependency(module, &dll);
             if handle != 0 {
-                write(handle, dependency.base);
+                write(bounds.check(handle, 8)?, dependency.base);
             }
             if slots != 0 && names != 0 {
-                link_table(module, &dll, &dependency, names, slots);
+                link_table(module, &dll, &dependency, names, slots)?;
             }
             descriptor += 32;
         }
     }
+    Ok(())
 }
 
 /// Gives each section the access that its flags ask for.
