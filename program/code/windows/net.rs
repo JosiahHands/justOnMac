@@ -1087,8 +1087,14 @@ pub unsafe extern "win64" fn shutdown(socket: usize, how: i32) -> i32 {
 
 pub unsafe extern "win64" fn closesocket(socket: usize) -> i32 {
     int_result(fd(socket).and_then(|fd| {
+        // Taking it out of the set is what makes it this call's to close, so
+        // the last WSACleanup, which takes them all, can't close it as well.
+        // A socket that isn't the game's may be a file this program opened
+        // since, with the same number.
+        if !lock(&GAME_SOCKETS).remove(&fd) {
+            return Err(WSAENOTSOCK);
+        }
         forget(fd);
-        lock(&GAME_SOCKETS).remove(&fd);
         check(unsafe { sys::close(fd) })
     }))
 }
@@ -3331,6 +3337,9 @@ struct Delegated {
     follow_redirects: bool,
     /// SECURITY_FLAG_*, as in [`Outgoing`].
     ignore: u32,
+    /// Whether the request has no body, so NSURLSession won't say when it's
+    /// gone.
+    bodyless: bool,
 }
 
 /// Starts an NSURLSession task for the request.
@@ -3383,6 +3392,7 @@ unsafe fn start_task(request: &Outgoing, exchange: &Arc<Exchange>) -> Result<(),
             exchange: Arc::clone(exchange),
             follow_redirects: request.follow_redirects,
             ignore: request.ignore,
+            bodyless: request.body.is_empty(),
         }));
         let queue = send!(class("NSOperationQueue"), "new");
         send!(queue, "setMaxConcurrentOperationCount:", 1 => isize; ());
@@ -3482,16 +3492,27 @@ extern "C" fn received_challenge(delegate: Id, _: Id, _: Id, challenge: Id, hand
     unsafe {
         let space = send!(challenge, "protectionSpace");
         let method = to_string(send!(space, "authenticationMethod"));
-        let ignore = delegated(delegate).map_or(0, |delegated| delegated.ignore);
+        let delegated = delegated(delegate);
+        let ignore = delegated.map_or(0, |delegated| delegated.ignore);
         let trust = send!(space, "serverTrust");
+        let server_trust =
+            method.as_deref() == Some("NSURLAuthenticationMethodServerTrust") && !trust.is_null();
         let accepted = ignore != 0
-            && method.as_deref() == Some("NSURLAuthenticationMethodServerTrust")
-            && !trust.is_null()
+            && server_trust
             && accepts_server(
                 ignore,
                 &to_string(send!(space, "host")).unwrap_or_default(),
                 &trust_chain(trust),
             );
+        // Once the server is trusted, NSURLSession sends the request, which
+        // is as near as it says to a request without a body having gone.
+        if let Some(delegated) = delegated
+            && delegated.bodyless
+            && server_trust
+            && (accepted || SecTrustEvaluateWithError(trust, null_mut()))
+        {
+            delegated.exchange.mark_sent();
+        }
         if accepted {
             let credential = send!(class("NSURLCredential"), "credentialForTrust:", trust => Id);
             // NSURLSessionAuthChallengeUseCredential
@@ -3545,8 +3566,8 @@ extern "C" fn received_response(delegate: Id, _: Id, _: Id, _: Id, response: Id,
     }
 }
 
-/// NSURLSession tells when a body has gone. Without a body, the request has
-/// gone by the time the response comes.
+/// NSURLSession tells when a body has gone. A request without one has gone
+/// once the server is trusted, or by the time the response comes.
 extern "C" fn sent_body(delegate: Id, _: Id, _: Id, _: Id, _: i64, sent: i64, expected: i64) {
     unsafe {
         if let Some(delegated) = delegated(delegate)
@@ -3801,11 +3822,13 @@ impl Internet {
     }
 
     /// Runs an asynchronous call's work on the request's Windows thread, after
-    /// the calls before it.
-    fn later(self: &Arc<Self>, job: impl FnOnce() + Send + 'static) {
+    /// the calls before it. Fails once the handle is closed: the call came too
+    /// late, as its job wouldn't run. Closing takes the same lock, so a job
+    /// that's queued runs before HANDLE_CLOSING.
+    fn later(self: &Arc<Self>, job: impl FnOnce() + Send + 'static) -> Result<(), u32> {
         let mut state = self.lock();
         if state.closed {
-            return;
+            return Err(ERROR_INVALID_HANDLE);
         }
         let worker = state.worker.get_or_insert_with(|| {
             let (jobs, receive) = channel::<Job>();
@@ -3817,6 +3840,7 @@ impl Internet {
             jobs
         });
         let _ = worker.send(Box::new(job));
+        Ok(())
     }
 
     /// The request to send, from what the game set.
@@ -3867,6 +3891,10 @@ impl Internet {
         let mut state = self.lock();
         if let Some(old) = state.request.exchange.replace(Arc::clone(&exchange)) {
             old.cancel();
+        }
+        // Closing cancelled the one before, if it closed while this started.
+        if state.closed {
+            exchange.cancel();
         }
         state.request.response = None;
         exchange
@@ -4425,8 +4453,7 @@ pub unsafe extern "win64" fn WinHttpSendRequest(
         request.later(move || match exchange.sent() {
             Ok(()) => handle.notify(STATUS_SENDREQUEST_COMPLETE, null_mut(), 0),
             Err(failure) => handle.fail_async(API_SEND_REQUEST, failure),
-        });
-        Ok(())
+        })
     })())
 }
 
@@ -4448,8 +4475,7 @@ pub unsafe extern "win64" fn WinHttpReceiveResponse(request: usize, _reserved: *
                 handle.notify(STATUS_HEADERS_AVAILABLE, null_mut(), 0);
             }
             Err(failure) => handle.fail_async(API_RECEIVE_RESPONSE, failure),
-        });
-        Ok(())
+        })
     })())
 }
 
@@ -4478,8 +4504,7 @@ pub unsafe extern "win64" fn WinHttpQueryDataAvailable(request: usize, available
                 handle.notify(STATUS_DATA_AVAILABLE, (&raw mut count).cast(), 4);
             }
             Err(failure) => handle.fail_async(API_QUERY_DATA_AVAILABLE, failure),
-        });
-        Ok(())
+        })
     })())
 }
 
@@ -4516,8 +4541,7 @@ pub unsafe extern "win64" fn WinHttpReadData(
         request.later(move || match read_into() {
             Ok(count) => handle.notify(STATUS_READ_COMPLETE, buffer as *mut c_void, count),
             Err(failure) => handle.fail_async(API_READ_DATA, failure),
-        });
-        Ok(())
+        })
     })())
 }
 
@@ -5099,10 +5123,12 @@ unsafe extern "C" {
     fn SecCertificateCreateWithData(allocator: Id, data: Id) -> Id;
     fn SecCertificateCopyData(certificate: Id) -> Id;
     fn SecPolicyCreateBasicX509() -> Id;
+    fn SecPolicyCreateSSL(server: bool, hostname: Id) -> Id;
     fn SecTrustCreateWithCertificates(certificates: Id, policies: Id, trust: *mut Id) -> i32;
     fn SecTrustSetVerifyDate(trust: Id, date: Id) -> i32;
     fn SecTrustEvaluateWithError(trust: Id, error: *mut Id) -> bool;
     fn SecTrustCopyCertificateChain(trust: Id) -> Id;
+    fn SecTrustCopyResult(trust: Id) -> Id;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -5119,7 +5145,6 @@ unsafe extern "C" {
     fn CFArrayGetCount(array: Id) -> isize;
     fn CFArrayGetValueAtIndex(array: Id, index: isize) -> Id;
     fn CFDateCreate(allocator: Id, seconds_since_2001: f64) -> Id;
-    fn CFErrorGetCode(error: Id) -> isize;
     static kCFTypeArrayCallBacks: c_void;
 }
 
@@ -5130,13 +5155,21 @@ pub const CERT_E_EXPIRED: u32 = 0x800b_0101;
 pub const CERT_E_UNTRUSTEDROOT: u32 = 0x800b_0109;
 pub const CERT_E_CHAINING: u32 = 0x800b_010a;
 pub const CERT_E_CN_NO_MATCH: u32 = 0x800b_010f;
+pub const CERT_E_WRONG_USAGE: u32 = 0x800b_0110;
+pub const CERT_E_INVALID_POLICY: u32 = 0x800b_0113;
+pub const CERT_E_INVALID_NAME: u32 = 0x800b_0114;
+pub const TRUST_E_BASIC_CONSTRAINTS: u32 = 0x8009_6019;
 pub const CRYPT_E_REVOKED: u32 = 0x8009_2010;
 pub const TRUST_E_CERT_SIGNATURE: u32 = 0x8009_6004;
 
 pub const CERT_TRUST_IS_NOT_TIME_VALID: u32 = 0x1;
 pub const CERT_TRUST_IS_REVOKED: u32 = 0x4;
 pub const CERT_TRUST_IS_NOT_SIGNATURE_VALID: u32 = 0x8;
+pub const CERT_TRUST_IS_NOT_VALID_FOR_USAGE: u32 = 0x10;
 pub const CERT_TRUST_IS_UNTRUSTED_ROOT: u32 = 0x20;
+pub const CERT_TRUST_INVALID_EXTENSION: u32 = 0x100;
+pub const CERT_TRUST_INVALID_BASIC_CONSTRAINTS: u32 = 0x400;
+pub const CERT_TRUST_INVALID_NAME_CONSTRAINTS: u32 = 0x800;
 pub const CERT_TRUST_IS_PARTIAL_CHAIN: u32 = 0x1_0000;
 const CERT_TRUST_HAS_NAME_MATCH_ISSUER: u32 = 0x4;
 const CERT_TRUST_IS_SELF_SIGNED: u32 = 0x8;
@@ -5874,21 +5907,56 @@ struct Chain {
 
 static CHAINS: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
 
-const ERR_SEC_CERTIFICATE_EXPIRED: i32 = -67818;
-const ERR_SEC_CERTIFICATE_NOT_VALID_YET: i32 = -67819;
-const ERR_SEC_CERTIFICATE_REVOKED: i32 = -67820;
-const ERR_SEC_NOT_TRUSTED: i32 = -67843;
+/// What macOS said was wrong with one certificate of a chain, as
+/// CERT_TRUST_* bits. [`UNKNOWN_CA`] stands for the chain not reaching a
+/// root this Mac trusts, which [`get_chain`] puts on the right certificate.
+type Problems = u32;
+
+const UNKNOWN_CA: Problems = 0x8000_0000;
+
+/// The problem one of macOS's reasons for not trusting a certificate is.
+/// They're the keys of SecTrustCopyResult's TrustResultDetails. A reason this
+/// doesn't know is one nothing waives.
+fn problem(reason: &str) -> Problems {
+    match reason {
+        "StatusCodes" => 0,
+        "TemporalValidity" | "ValidLeaf" | "ValidIntermediates" | "ValidRoot" => {
+            CERT_TRUST_IS_NOT_TIME_VALID
+        }
+        // OtherTrustValidityPeriod is macOS's limit on how long certificates
+        // from roots that aren't Apple's can last, which Windows doesn't have.
+        "AnchorTrusted" | "MissingIntermediate" | "OtherTrustValidityPeriod" => UNKNOWN_CA,
+        "Revocation" | "BlackListedLeaf" | "GrayListedLeaf" | "BlackListedKey"
+        | "GrayListedKey" => CERT_TRUST_IS_REVOKED,
+        "ExtendedKeyUsage" | "ServerAuthEKU" | "KeyUsage" => CERT_TRUST_IS_NOT_VALID_FOR_USAGE,
+        "BasicConstraints" | "BasicConstraintsCA" | "BasicConstraintsPathLen" => {
+            CERT_TRUST_INVALID_BASIC_CONSTRAINTS
+        }
+        "NameConstraints" => CERT_TRUST_INVALID_NAME_CONSTRAINTS,
+        "SignatureHashAlgorithms" | "WeakKeySize" | "WeakSignature" | "KeySize" => {
+            CERT_TRUST_IS_NOT_SIGNATURE_VALID
+        }
+        _ => CERT_TRUST_INVALID_EXTENSION,
+    }
+}
 
 /// Asks macOS to build and check a chain for `leaf`, from `others` and the
-/// certificates this Mac has, at `when`. Returns the chain's DER, leaf first,
-/// and macOS's error, if it didn't trust it.
+/// certificates this Mac has, at `when`. With `ssl` it's checked as a TLS
+/// server's, as NSURLSession would, but for its name, which Windows' rules
+/// check. Returns the chain's DER, leaf first, and each one's problems. A
+/// chain macOS couldn't build is just the leaf, which nothing can fix.
 unsafe fn evaluate(
     leaf: &Certificate,
     others: &[*mut Certificate],
     when: i64,
-) -> (Vec<Vec<u8>>, Option<i32>) {
+    ssl: bool,
+) -> (Vec<Vec<u8>>, Vec<Problems>) {
+    let unreadable = (
+        vec![leaf.der.clone()],
+        vec![CERT_TRUST_IS_NOT_SIGNATURE_VALID],
+    );
     if leaf.sec == 0 {
-        return (Vec::new(), Some(ERR_SEC_NOT_TRUSTED));
+        return unreadable;
     }
     autoreleasepool(|| unsafe {
         let mut certificates = vec![leaf.sec as Id];
@@ -5904,13 +5972,16 @@ unsafe fn evaluate(
             certificates.len() as isize,
             &raw const kCFTypeArrayCallBacks,
         );
-        let policy = SecPolicyCreateBasicX509();
+        let policy = match ssl {
+            true => SecPolicyCreateSSL(true, null_mut()),
+            false => SecPolicyCreateBasicX509(),
+        };
         let mut trust = null_mut();
         let status = SecTrustCreateWithCertificates(array, policy, &mut trust);
         CFRelease(array);
         CFRelease(policy);
         if status != 0 || trust.is_null() {
-            return (Vec::new(), Some(status));
+            return unreadable;
         }
         // CFDate counts from 2001.
         let date = CFDateCreate(null_mut(), (when - 978_307_200) as f64);
@@ -5918,35 +5989,48 @@ unsafe fn evaluate(
         CFRelease(date);
         let mut error = null_mut();
         let trusted = SecTrustEvaluateWithError(trust, &mut error);
-        let code = match (trusted, error.is_null()) {
-            (true, _) => None,
-            (false, true) => Some(ERR_SEC_NOT_TRUSTED),
-            (false, false) => Some(CFErrorGetCode(error) as i32),
-        };
         if !error.is_null() {
             CFRelease(error);
         }
-        let mut chain = Vec::new();
-        let list = SecTrustCopyCertificateChain(trust);
-        if !list.is_null() {
-            for index in 0..CFArrayGetCount(list) {
-                let data = SecCertificateCopyData(CFArrayGetValueAtIndex(list, index));
-                if data.is_null() {
-                    continue;
+        let chain = trust_chain(trust);
+        let mut problems = vec![0; chain.len().max(1)];
+        if !trusted {
+            // Every reason for every certificate, where the error is only
+            // the first.
+            let result = SecTrustCopyResult(trust);
+            let details = match result.is_null() {
+                true => null_mut(),
+                false => send!(result, "objectForKey:", string("TrustResultDetails") => Id),
+            };
+            if !details.is_null() {
+                let count = send!(details, "count"; usize).min(problems.len());
+                for (index, found) in problems.iter_mut().enumerate().take(count) {
+                    let reasons = send!(details, "objectAtIndex:", index => usize);
+                    let names = send!(reasons, "allKeys");
+                    for name in 0..send!(names, "count"; usize) {
+                        let name = to_string(send!(names, "objectAtIndex:", name => usize));
+                        *found |= problem(name.as_deref().unwrap_or(""));
+                    }
                 }
-                let bytes =
-                    slice::from_raw_parts(CFDataGetBytePtr(data), CFDataGetLength(data) as usize);
-                chain.push(bytes.to_vec());
-                CFRelease(data);
             }
-            CFRelease(list);
+            if !result.is_null() {
+                CFRelease(result);
+            }
+            // Untrusted, but not saying why, is something nothing waives.
+            if problems.iter().all(|&found| found == 0) {
+                problems[0] = CERT_TRUST_INVALID_EXTENSION;
+            }
         }
         CFRelease(trust);
-        (chain, code)
+        match chain.is_empty() {
+            true => (vec![leaf.der.clone()], problems),
+            false => (chain, problems),
+        }
     })
 }
 
-/// The certificates a server sent, leaf first, as DER.
+/// A trust's certificates, leaf first, as DER: the chain, once it's been
+/// evaluated.
 unsafe fn trust_chain(trust: Id) -> Vec<Vec<u8>> {
     let mut chain = Vec::new();
     unsafe {
@@ -5969,10 +6053,11 @@ unsafe fn trust_chain(trust: Id) -> Vec<Vec<u8>> {
     chain
 }
 
-/// Whether a server's certificates, leaf first, are good for `host` apart
-/// from the problems `ignore` covers: SECURITY_FLAG_IGNORE_UNKNOWN_CA,
-/// _CERT_CN_INVALID and _CERT_DATE_INVALID, as WinHTTP and WinINet take
-/// them. It's the check Windows makes with CertVerifyCertificateChainPolicy.
+/// Whether a server's certificates, leaf first, are good for a TLS server
+/// called `host` apart from the problems `ignore` covers:
+/// SECURITY_FLAG_IGNORE_UNKNOWN_CA, _WRONG_USAGE, _CERT_CN_INVALID and
+/// _CERT_DATE_INVALID, as WinHTTP and WinINet take them. It's the check
+/// Windows makes with CertVerifyCertificateChainPolicy.
 pub fn accepts_server(ignore: u32, host: &str, chain: &[Vec<u8>]) -> bool {
     const AUTHTYPE_SERVER: u32 = 2;
     let Some((leaf, rest)) = chain.split_first() else {
@@ -5993,7 +6078,7 @@ pub fn accepts_server(ignore: u32, host: &str, chain: &[Vec<u8>]) -> bool {
         let leaf = CertCreateCertificateContext(1, leaf.as_ptr(), leaf.len() as u32);
         let mut accepted = false;
         let mut chain = null();
-        if !leaf.is_null() && get_chain(leaf, null(), store, &mut chain).is_ok() {
+        if !leaf.is_null() && get_chain(leaf, null(), store, &mut chain, true).is_ok() {
             let name: Vec<u16> = host.encode_utf16().chain([0]).collect();
             let extra = SslPolicyPara {
                 size: size_of::<SslPolicyPara>() as u32,
@@ -6039,14 +6124,17 @@ pub unsafe extern "win64" fn CertGetCertificateChain(
     _reserved: *mut c_void,
     out: *mut *const ChainContext,
 ) -> i32 {
-    bool_result(unsafe { get_chain(context, time, additional_store, out) })
+    bool_result(unsafe { get_chain(context, time, additional_store, out, false) })
 }
 
+/// Builds a chain for CertGetCertificateChain, or with `ssl` for a TLS
+/// server, which macOS has more rules for.
 unsafe fn get_chain(
     context: *const CertContext,
     time: *const FileTime,
     additional_store: usize,
     out: *mut *const ChainContext,
+    ssl: bool,
 ) -> Result<(), u32> {
     if context.is_null() || out.is_null() {
         return Err(E_INVALIDARG);
@@ -6069,71 +6157,60 @@ unsafe fn get_chain(
         Some(&time) => unix_time(time),
         None => now(),
     };
-    let (der_chain, mut code) = unsafe { evaluate(&*leaf, &others, when) };
+    let (der_chain, problems) = unsafe { evaluate(&*leaf, &others, when, ssl) };
     let mut members = vec![leaf];
-    for der in der_chain.iter().skip(1) {
+    let mut errors = vec![problems[0]];
+    for (index, der) in der_chain.iter().enumerate().skip(1) {
         let known = others
             .iter()
             .copied()
             .find(|&other| unsafe { (*other).der == *der });
-        match known {
-            Some(other) => members.push(retain(other)),
-            None => {
-                if let Ok(certificate) = new_certificate(der, 0) {
-                    members.push(certificate);
+        let member = match known {
+            Some(other) => retain(other),
+            None => match new_certificate(der, 0) {
+                Ok(certificate) => certificate,
+                // The chain ends here, with the problems of the rest.
+                Err(_) => {
+                    let rest = problems[index..].iter().fold(0, |all, found| all | found);
+                    *errors.last_mut().unwrap() |= rest | CERT_TRUST_INVALID_EXTENSION;
+                    break;
                 }
-            }
-        }
-    }
-    for other in others {
-        release(other);
+            },
+        };
+        members.push(member);
+        errors.push(problems[index]);
     }
     let certificates: Vec<&Certificate> =
         members.iter().map(|&member| unsafe { &*member }).collect();
-    let mut errors: Vec<u32> = certificates
-        .iter()
-        .map(|certificate| {
-            let parsed = &certificate.parsed;
-            match when < parsed.not_before || when > parsed.not_after {
-                true => CERT_TRUST_IS_NOT_TIME_VALID,
-                false => 0,
-            }
-        })
-        .collect();
-    // macOS reports one problem. When it's the time, this checks again at a
-    // time when every certificate is valid, to see if there's another.
-    if matches!(
-        code,
-        Some(ERR_SEC_CERTIFICATE_EXPIRED | ERR_SEC_CERTIFICATE_NOT_VALID_YET)
-    ) {
-        let start = certificates
-            .iter()
-            .map(|c| c.parsed.not_before)
-            .max()
-            .unwrap_or(0)
-            + 1;
-        let end = certificates
-            .iter()
-            .map(|c| c.parsed.not_after)
-            .min()
-            .unwrap_or(0);
-        code = match start <= end {
-            true => unsafe { evaluate(certificates[0], &members[1..], start) }.1,
-            false => None,
-        };
-        if matches!(
-            code,
-            Some(ERR_SEC_CERTIFICATE_EXPIRED | ERR_SEC_CERTIFICATE_NOT_VALID_YET)
-        ) {
-            code = None;
+    for (error, certificate) in errors.iter_mut().zip(&certificates) {
+        let parsed = &certificate.parsed;
+        if when < parsed.not_before || when > parsed.not_after {
+            *error |= CERT_TRUST_IS_NOT_TIME_VALID;
         }
     }
-    let last = certificates.len() - 1;
-    match code {
-        None => {}
-        Some(ERR_SEC_CERTIFICATE_REVOKED) => errors[0] |= CERT_TRUST_IS_REVOKED,
-        Some(_) if self_signed(certificates[last]) => errors[last] |= CERT_TRUST_IS_UNTRUSTED_ROOT,
-        Some(_) => errors[last] |= CERT_TRUST_IS_PARTIAL_CHAIN,
+    // Not reaching a trusted root is the last certificate's problem: its
+    // root isn't trusted, or its issuer is missing. If the issuer was there,
+    // its signature on this one is what was wrong.
+    if errors.iter().any(|error| error & UNKNOWN_CA != 0) {
+        for error in &mut errors {
+            *error &= !UNKNOWN_CA;
+        }
+        let last = certificates.len() - 1;
+        let top = certificates[last];
+        let issuer = &top.der[top.parsed.issuer.clone()];
+        let issuer_given = others.iter().any(|&other| unsafe {
+            let other = &*other;
+            other.der[other.parsed.subject.clone()] == *issuer
+                && !certificates.iter().any(|member| member.der == other.der)
+        });
+        errors[last] |= match (self_signed(top), issuer_given) {
+            (true, _) => CERT_TRUST_IS_UNTRUSTED_ROOT,
+            (false, true) => CERT_TRUST_IS_NOT_SIGNATURE_VALID,
+            (false, false) => CERT_TRUST_IS_PARTIAL_CHAIN,
+        };
+    }
+    for other in others {
+        release(other);
     }
     let elements: Vec<ChainElement> = certificates
         .iter()
@@ -6253,9 +6330,10 @@ unsafe fn verify_policy(
     // CERT_CHAIN_POLICY_ALLOW_UNKNOWN_CA_FLAG
     const IGNORE_TIME: u32 = 0x7;
     const ALLOW_UNKNOWN_CA: u32 = 0x10;
-    // SECURITY_FLAG_IGNORE_UNKNOWN_CA, _CERT_CN_INVALID and
+    // SECURITY_FLAG_IGNORE_UNKNOWN_CA, _WRONG_USAGE, _CERT_CN_INVALID and
     // _CERT_DATE_INVALID
     const SSL_IGNORE_UNKNOWN_CA: u32 = 0x100;
+    const SSL_IGNORE_USAGE: u32 = 0x200;
     const SSL_IGNORE_NAME: u32 = 0x1000;
     const SSL_IGNORE_DATE: u32 = 0x2000;
     if status.is_null() || !lock(&CHAINS).contains(&(chain as usize)) {
@@ -6278,6 +6356,9 @@ unsafe fn verify_policy(
             if extra.checks & SSL_IGNORE_UNKNOWN_CA != 0 {
                 ignore |= CERT_TRUST_IS_UNTRUSTED_ROOT | CERT_TRUST_IS_PARTIAL_CHAIN;
             }
+            if extra.checks & SSL_IGNORE_USAGE != 0 {
+                ignore |= CERT_TRUST_IS_NOT_VALID_FOR_USAGE;
+            }
             if extra.checks & SSL_IGNORE_DATE != 0 {
                 ignore |= CERT_TRUST_IS_NOT_TIME_VALID;
             }
@@ -6292,6 +6373,13 @@ unsafe fn verify_policy(
         (CERT_TRUST_IS_PARTIAL_CHAIN, CERT_E_CHAINING),
         (CERT_TRUST_IS_NOT_TIME_VALID, CERT_E_EXPIRED),
         (CERT_TRUST_IS_REVOKED, CRYPT_E_REVOKED),
+        (CERT_TRUST_IS_NOT_VALID_FOR_USAGE, CERT_E_WRONG_USAGE),
+        (
+            CERT_TRUST_INVALID_BASIC_CONSTRAINTS,
+            TRUST_E_BASIC_CONSTRAINTS,
+        ),
+        (CERT_TRUST_INVALID_NAME_CONSTRAINTS, CERT_E_INVALID_NAME),
+        (CERT_TRUST_INVALID_EXTENSION, CERT_E_INVALID_POLICY),
     ];
     let mut result = (0, -1, -1);
     for (bit, error) in checks {
