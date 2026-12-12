@@ -25,7 +25,7 @@
 //!   per track with volume, pan and frequency controls, and polls its play
 //!   cursor. It also imports waveOut, for `BinkOpenWaveOut`.
 //! - **The game** uses winmm's `timeGetTime`, `timeBeginPeriod` and
-//!   `timeEndPeriod`.
+//!   `timeEndPeriod`, which user32.rs provides with the other timers.
 //!
 //! # How it works
 //!
@@ -65,7 +65,6 @@ pub fn exports() -> Vec<Export> {
     }
     list! {
         "winmm.dll": [
-            timeGetTime, timeBeginPeriod, timeEndPeriod, timeGetDevCaps,
             waveOutGetNumDevs, waveOutGetDevCapsW, waveOutGetDevCapsA, waveOutOpen,
             waveOutClose, waveOutPrepareHeader, waveOutUnprepareHeader, waveOutWrite,
             waveOutPause, waveOutRestart, waveOutReset, waveOutGetPosition,
@@ -166,11 +165,11 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 
 unsafe extern "C" {
     fn malloc(size: usize) -> *mut c_void;
-    fn clock_gettime_nsec_np(clock: u32) -> u64;
+    fn clock_gettime_nsec_np(clock: i32) -> u64;
     fn pthread_set_qos_class_self_np(class: u32, priority: i32) -> i32;
 }
 
-const CLOCK_MONOTONIC: u32 = 6;
+const CLOCK_MONOTONIC: i32 = 6;
 const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
 
 fn now_ns() -> u64 {
@@ -3522,8 +3521,6 @@ const MMSYSERR_INVALPARAM: u32 = 11;
 const WAVERR_BADFORMAT: u32 = 32;
 const WAVERR_STILLPLAYING: u32 = 33;
 const WAVERR_UNPREPARED: u32 = 34;
-const TIMERR_NOERROR: u32 = 0;
-const TIMERR_NOCANDO: u32 = 97;
 
 const WAVE_MAPPER: u32 = u32::MAX;
 const WAVE_FORMAT_QUERY: u32 = 1;
@@ -3550,36 +3547,6 @@ const WHDR_INQUEUE: u32 = 0x10;
 const TIME_MS: u32 = 1;
 const TIME_SAMPLES: u32 = 2;
 const TIME_BYTES: u32 = 4;
-
-unsafe extern "win64" fn timeGetTime() -> u32 {
-    (now_ns() / 1_000_000) as u32
-}
-
-/// The timers are always as precise as they can be.
-unsafe extern "win64" fn timeBeginPeriod(period: u32) -> u32 {
-    if period == 0 {
-        TIMERR_NOCANDO
-    } else {
-        TIMERR_NOERROR
-    }
-}
-
-unsafe extern "win64" fn timeEndPeriod(period: u32) -> u32 {
-    if period == 0 {
-        TIMERR_NOCANDO
-    } else {
-        TIMERR_NOERROR
-    }
-}
-
-unsafe extern "win64" fn timeGetDevCaps(caps: *mut u32, size: u32) -> u32 {
-    if caps.is_null() || size < 8 {
-        return TIMERR_NOCANDO;
-    }
-    *caps = 1;
-    *caps.add(1) = 1_000_000;
-    TIMERR_NOERROR
-}
 
 #[derive(Clone, Copy)]
 enum Callback {

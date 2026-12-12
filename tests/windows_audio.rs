@@ -10,7 +10,8 @@ use std::ptr::{null, null_mut};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use just_on_mac::windows::audio::{com_classes, exports, testing};
+use just_on_mac::windows::audio::{com_classes, testing};
+use just_on_mac::windows::exports;
 
 unsafe extern "C" {
     fn free(memory: *mut c_void);

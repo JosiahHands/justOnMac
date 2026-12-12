@@ -65,5 +65,9 @@ name = "user32"
 path = "../tests/user32.rs"
 harness = false
 
+[[test]]
+name = "windows"
+path = "../tests/windows.rs"
+
 [profile.release]
 strip = true

@@ -99,7 +99,7 @@ pub fn exports() -> Vec<Export> {
             FlushInstructionCache, SetThreadExecutionState, CreateToolhelp32Snapshot,
             Process32First, Process32Next, Process32FirstW, Process32NextW, Thread32First,
             Thread32Next, GetStartupInfoA, GetStartupInfoW, GetCommandLineA, GetCommandLineW,
-            UnhandledExceptionFilter, IsDebuggerPresent, DebugBreak, OutputDebugStringA,
+            IsDebuggerPresent, DebugBreak, OutputDebugStringA,
             OutputDebugStringW, SetErrorMode, GetErrorMode,
             // Files
             CreateFileA, CreateFileW, ReadFile, WriteFile, GetOverlappedResult, SetFilePointer,
@@ -159,7 +159,7 @@ pub fn exports() -> Vec<Export> {
             // Modules
             LoadLibraryA, LoadLibraryW, LoadLibraryExA, LoadLibraryExW, FreeLibrary,
             GetModuleHandleA, GetModuleHandleW, GetModuleHandleExA, GetModuleHandleExW,
-            GetModuleFileNameA, GetModuleFileNameW, GetProcAddress, DisableThreadLibraryCalls,
+            GetModuleFileNameA, GetModuleFileNameW, GetProcAddress,
             SetDllDirectoryW, SetDefaultDllDirectories, FindResourceA, FindResourceW,
             FindResourceExW, LoadResource, LockResource, SizeofResource, FreeResource,
         ],
@@ -3224,21 +3224,6 @@ unsafe extern "win64" fn GetCommandLineA() -> *const u8 {
     static LINE: OnceLock<Vec<u8>> = OnceLock::new();
     LINE.get_or_init(|| to_ansi(&format!("{}\0", command_line())))
         .as_ptr()
-}
-
-/// Called when nothing handled an exception. The loader runs the game's own
-/// filter, so by now the game is going to stop, and this just says why.
-unsafe extern "win64" fn UnhandledExceptionFilter(pointers: *const usize) -> i32 {
-    const EXCEPTION_EXECUTE_HANDLER: i32 = 1;
-    if !pointers.is_null() {
-        let record = unsafe { *pointers };
-        if record != 0 {
-            let (code, address) =
-                unsafe { (read_at::<u32>(record, 0), read_at::<usize>(record, 16)) };
-            crate::log!("unhandled exception {code:#x} at {address:#x}");
-        }
-    }
-    EXCEPTION_EXECUTE_HANDLER
 }
 
 unsafe extern "win64" fn IsDebuggerPresent() -> Bool {
@@ -7866,10 +7851,6 @@ unsafe extern "win64" fn GetProcAddress(module: usize, name: *const u8) -> usize
         _ => unsafe { ansi(name) }.unwrap_or_default(),
     };
     loader::proc_address(module, &name).unwrap_or_else(|| fail(ERROR_PROC_NOT_FOUND, 0))
-}
-
-unsafe extern "win64" fn DisableThreadLibraryCalls(_module: usize) -> Bool {
-    TRUE
 }
 
 unsafe extern "win64" fn SetDllDirectoryW(_folder: *const u16) -> Bool {
