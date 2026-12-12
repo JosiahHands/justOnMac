@@ -1275,6 +1275,99 @@ fn indexed_draws_depth_test_blend_and_scissor() {
     }
 }
 
+/// Scaleform clips with the stencil: it zeroes the stencil under the clip's
+/// bounds, adds one where the clip's shape is, then draws where the stencil
+/// is at least one, all without clearing the stencil first.
+#[test]
+fn stencil_masks_clip_drawing() {
+    let gfx = Gfx::new();
+    unsafe {
+        let (texture, view) = gfx.target(16, 16, RGBA8);
+        let depth = gfx.texture(
+            tex_desc(16, 16, D24_UNORM_S8_UINT, BIND_DEPTH_STENCIL, USAGE_DEFAULT, 0),
+            &[],
+        );
+        let mut dsv = null_mut();
+        assert_eq!(
+            call!(gfx.device, DEV_CREATE_DSV, depth => P, null::<c_void>() => *const c_void, &mut dsv => *mut P; i32),
+            0
+        );
+        let red = [1.0, 0.0, 0.0, 1.0];
+        let vertices: Vec<Vertex> = [
+            quad(-1.0, 1.0, 1.0, -1.0, 0.0, red),
+            quad(-1.0, 1.0, 0.0, -1.0, 0.0, red),
+        ]
+        .concat();
+        let objects = gfx.geometry(gfx.context, &vertices);
+        let ps = gfx.shader(DEV_CREATE_PIXEL_SHADER, &color_shader());
+        call!(gfx.context, CTX_PS_SET_SHADER, ps => P, null::<P>() => *const P, 0u32 => u32; ());
+        call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &view => *const P, dsv => P; ());
+        gfx.viewport(gfx.context, 16, 16);
+        let blue = [0.0f32, 0.0, 1.0, 1.0];
+        call!(gfx.context, CTX_CLEAR_RENDER_TARGET_VIEW, view => P, &blue => *const [f32; 4]; ());
+        // Leftovers in the stencil, which the masks must not depend on.
+        call!(gfx.context, CTX_CLEAR_DEPTH_STENCIL_VIEW, dsv => P, 3u32 => u32, 1.0f32 => f32, 0x55u8 => u8; ());
+        let state = |func: u32, pass: u32| {
+            let face = StencilOpDesc {
+                StencilFailOp: 1,
+                StencilDepthFailOp: 1,
+                StencilPassOp: pass,
+                StencilFunc: func,
+            };
+            let desc = DepthStencilDesc {
+                DepthEnable: 0,
+                DepthWriteMask: 0,
+                DepthFunc: 8,
+                StencilEnable: 1,
+                StencilReadMask: 0xff,
+                StencilWriteMask: 0xff,
+                FrontFace: face,
+                BackFace: face,
+            };
+            let mut ds = null_mut();
+            assert_eq!(
+                call!(gfx.device, DEV_CREATE_DEPTH_STENCIL_STATE, &desc => *const DepthStencilDesc, &mut ds => *mut P; i32),
+                0
+            );
+            ds
+        };
+        // Masks write no color.
+        let mut blend_desc = BlendDesc::default();
+        blend_desc.RenderTarget[0] = RenderTargetBlendDesc {
+            SrcBlend: 2,
+            DestBlend: 1,
+            BlendOp: 1,
+            SrcBlendAlpha: 2,
+            DestBlendAlpha: 1,
+            BlendOpAlpha: 1,
+            ..RenderTargetBlendDesc::default()
+        };
+        let mut no_color = null_mut();
+        assert_eq!(
+            call!(gfx.device, DEV_CREATE_BLEND_STATE, &blend_desc => *const BlendDesc, &mut no_color => *mut P; i32),
+            0
+        );
+        let (zero, increment, inside) = (state(8, 3), state(3, 7), state(4, 1));
+        call!(gfx.context, CTX_OM_SET_BLEND_STATE, no_color => P, null::<[f32; 4]>() => *const [f32; 4], u32::MAX => u32; ());
+        call!(gfx.context, CTX_OM_SET_DEPTH_STENCIL_STATE, zero => P, 0u32 => u32; ());
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        call!(gfx.context, CTX_OM_SET_DEPTH_STENCIL_STATE, increment => P, 0u32 => u32; ());
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 6u32 => u32; ());
+        call!(gfx.context, CTX_OM_SET_BLEND_STATE, null_mut::<c_void>() => P, null::<[f32; 4]>() => *const [f32; 4], u32::MAX => u32; ());
+        call!(gfx.context, CTX_OM_SET_DEPTH_STENCIL_STATE, inside => P, 1u32 => u32; ());
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        let pixels = gfx.read(texture, 16, 16, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 16, 4, 8), [255, 0, 0, 255], "inside the mask");
+        assert_eq!(pixel(&pixels, 16, 12, 8), [0, 0, 255, 255], "outside the mask");
+        for object in objects
+            .into_iter()
+            .chain([ps, no_color, zero, increment, inside, dsv, depth, view, texture])
+        {
+            release(object);
+        }
+    }
+}
+
 #[test]
 fn samples_textures_and_makes_mipmaps() {
     let gfx = Gfx::new();
