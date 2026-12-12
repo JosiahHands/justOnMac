@@ -1056,17 +1056,17 @@ fn install_download(target: &Path, get: impl FnOnce(&Path) -> Result<PathBuf>) -
         fs::rename(&old, target).map_err(|error| failed("restore", target, error))?;
     }
     let work = target.with_file_name("download");
-    let _ = fs::remove_dir_all(&work);
+    remove_folder(&work);
     fs::create_dir_all(&work).map_err(|error| failed("create", &work, error))?;
     let result = get(&work).and_then(|downloaded| {
         let had_old = target.exists();
         if had_old {
-            let _ = fs::remove_dir_all(&old);
+            remove_folder(&old);
             fs::rename(target, &old).map_err(|error| failed("replace", target, error))?;
         }
         match fs::rename(&downloaded, target) {
             Ok(()) => {
-                let _ = fs::remove_dir_all(&old);
+                remove_folder(&old);
                 Ok(())
             }
             Err(error) => {
@@ -1077,8 +1077,32 @@ fn install_download(target: &Path, get: impl FnOnce(&Path) -> Result<PathBuf>) -
             }
         }
     });
-    let _ = fs::remove_dir_all(&work);
+    remove_folder(&work);
     result
+}
+
+/// Deletes a folder and everything in it, if it's there. A download can have
+/// read-only folders, which can't be emptied until they can be changed.
+fn remove_folder(path: &Path) {
+    if fs::remove_dir_all(path).is_err() && fs::symlink_metadata(path).is_ok() {
+        make_changeable(path);
+        let _ = fs::remove_dir_all(path);
+    }
+}
+
+/// Lets the owner change a folder and every folder inside it. Doesn't follow
+/// symlinks.
+fn make_changeable(path: &Path) {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if metadata.is_dir() {
+        let mode = metadata.permissions().mode() | 0o700;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+            make_changeable(&entry.path());
+        }
+    }
 }
 
 fn unzip(zip: &Path, folder: &Path) -> Result<()> {

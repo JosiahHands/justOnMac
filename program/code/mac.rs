@@ -107,8 +107,8 @@ unsafe extern "C" {
         errors: *mut Id,
     ) -> i32;
     fn SecCopyErrorMessageString(status: i32, reserved: *mut c_void) -> Id;
-    fn SecAssessmentCreate(path: Id, flags: u32, context: Id, errors: *mut Id) -> Id;
-    fn SecAssessmentCopyResult(assessment: Id, flags: u32, errors: *mut Id) -> Id;
+    fn SecAssessmentCreate(path: Id, flags: u64, context: Id, errors: *mut Id) -> Id;
+    fn SecAssessmentCopyResult(assessment: Id, flags: u64, errors: *mut Id) -> Id;
     static kSecAssessmentContextKeyOperation: Id;
     static kSecAssessmentOperationTypeExecute: Id;
     static kSecAssessmentAssessmentVerdict: Id;

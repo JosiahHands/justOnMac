@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr, c_char, c_int, c_long, c_void};
 use std::fs::{self, File, FileTimes, OpenOptions, Permissions};
 use std::io::{ErrorKind, Write};
+use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
@@ -368,6 +369,7 @@ struct Tm {
 
 unsafe extern "C" {
     fn localtime_r(time: *const i64, result: *mut Tm) -> *mut Tm;
+    fn fchmodat(fd: c_int, path: *const c_char, mode: u16, flags: c_int) -> c_int;
     fn fsetxattr(
         fd: c_int,
         name: *const c_char,
@@ -452,6 +454,10 @@ impl Plan {
 
         for (index, entry) in entries.iter().enumerate() {
             let (path, ends_in_slash) = clean_path(entry)?;
+            if path.is_empty() {
+                unused.push(index);
+                continue;
+            }
             let kind = match entry.mode & TYPE {
                 _ if ends_in_slash => Kind::Folder,
                 DIRECTORY => Kind::Folder,
@@ -520,8 +526,17 @@ impl Plan {
         );
         let mut parents = HashSet::new();
         for (path, entry) in paths {
-            for (slash, _) in path.iter().enumerate().filter(|(_, byte)| **byte == b'/') {
+            // From the deepest. Once one is known, so are those it's inside.
+            for (slash, _) in path
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|(_, byte)| **byte == b'/')
+            {
                 let parent = &path[..slash];
+                if parents.contains(parent) {
+                    break;
+                }
                 match kinds.get(parent) {
                     Some(Kind::File) => {
                         return Err(format!(
@@ -613,13 +628,34 @@ fn clean_path(entry: &Entry) -> Result<(Vec<u8>, bool), String> {
             path.extend_from_slice(part);
         }
     }
-    if path.is_empty() || name.contains(&0) {
+    let is_folder = name.ends_with(b"/");
+    // A folder such as "./" is the folder being unzipped into.
+    if (path.is_empty() && !is_folder) || name.contains(&0) {
         return Err(format!(
             "{} in it has a name that can't be used",
             entry.shown()
         ));
     }
-    Ok((path, name.ends_with(b"/")))
+    // The longest that macOS allows.
+    if path.len() > 1024
+        || path
+            .split(|&byte| byte == b'/')
+            .any(|part| part.len() > 255)
+    {
+        return Err(format!(
+            "{} in it has a name that's too long",
+            entry.shown()
+        ));
+    }
+    // macOS needs names in UTF-8. ditto guesses other encodings, but setup's
+    // downloads only use UTF-8.
+    if std::str::from_utf8(name).is_err() {
+        return Err(format!(
+            "{} in it has a name that isn't UTF-8 text",
+            entry.shown()
+        ));
+    }
+    Ok((path, is_folder))
 }
 
 // ---------------------------------------------------------------------------
@@ -627,6 +663,8 @@ fn clean_path(entry: &Entry) -> Result<(Vec<u8>, bool), String> {
 
 const NO_FOLLOW: c_int = 0x0100;
 const ONLY_FOLDER: c_int = 0x0010_0000;
+const AT_FDCWD: c_int = -2;
+const SYMLINK_NO_FOLLOW: c_int = 0x0020;
 
 struct Archive<'a> {
     zip: &'a Path,
@@ -653,7 +691,9 @@ impl Archive<'_> {
     /// Creates folders first, so that files can be written at the same time,
     /// on all of the Mac's cores. Then creates symlinks, so that nothing is
     /// ever written through one. Then sets the folders' details, from the
-    /// deepest up, because a folder may not allow changes inside it.
+    /// deepest up. Their permissions come last, once nothing else can fail,
+    /// because a folder may not allow changes inside it, and then the caller
+    /// couldn't delete what's inside.
     fn extract(&self, plan: &Plan) -> Result<(), String> {
         for (path, _) in &plan.folders {
             self.create_folder(path)?;
@@ -685,6 +725,22 @@ impl Archive<'_> {
         }
         for (path, folder) in plan.folders.iter().rev() {
             self.finish_folder(path, folder, &mut inflater)?;
+        }
+        let modes = plan.folders.iter().rev().filter_map(|(path, folder)| {
+            let mode = self.entries[folder.entry?].permissions()?;
+            Some((self.path(path), mode))
+        });
+        let mut changed: Vec<(PathBuf, u32)> = Vec::new();
+        for (path, mode) in modes {
+            if let Err(error) = set_folder_mode(&path, mode) {
+                // Leave every folder so that the caller can delete it, from
+                // the top down, so that each can be reached.
+                for (done, mode) in changed.iter().rev() {
+                    let _ = set_folder_mode(done, mode | 0o700);
+                }
+                return Err(format!("Could not change {}: {error}", path.display()));
+            }
+            changed.push((path, mode));
         }
         Ok(())
     }
@@ -818,17 +874,12 @@ impl Archive<'_> {
             .open(&full)
             .map_err(failed)?;
         set_attributes(&handle, &attributes).map_err(failed)?;
-        if let Some(entry) = folder.entry.map(|index| &self.entries[index]) {
-            if !folder.has_symlink {
-                handle
-                    .set_times(FileTimes::new().set_modified(entry.modified()))
-                    .map_err(failed)?;
-            }
-            if let Some(mode) = entry.permissions() {
-                handle
-                    .set_permissions(Permissions::from_mode(mode))
-                    .map_err(failed)?;
-            }
+        if let Some(entry) = folder.entry.map(|index| &self.entries[index])
+            && !folder.has_symlink
+        {
+            handle
+                .set_times(FileTimes::new().set_modified(entry.modified()))
+                .map_err(failed)?;
         }
         Ok(())
     }
@@ -842,7 +893,7 @@ impl Archive<'_> {
         let Some(index) = index else {
             return Ok(Vec::new());
         };
-        let data = self.read_small(index, 64 << 20, inflater)?;
+        let data = self.read_small(index, ATTRIBUTES_LIMIT as u64, inflater)?;
         apple_double(&data).ok_or_else(|| self.bad(self.entries[index].damaged()))
     }
 
@@ -909,6 +960,17 @@ impl Archive<'_> {
     }
 }
 
+/// Sets a folder's permissions, without following a symlink.
+fn set_folder_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: The path is a C string.
+    let result = unsafe { fchmodat(AT_FDCWD, path.as_ptr(), mode as u16, SYMLINK_NO_FOLLOW) };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn set_attributes(file: &File, attributes: &[(CString, Vec<u8>)]) -> std::io::Result<()> {
     for (name, value) in attributes {
         // SAFETY: The name is a C string, and the value is valid for its length.
@@ -932,8 +994,14 @@ fn set_attributes(file: &File, attributes: &[(CString, Vec<u8>)]) -> std::io::Re
 // ---------------------------------------------------------------------------
 // Extended attributes
 
+/// The most that one `._` file can hold.
+const ATTRIBUTES_LIMIT: usize = 64 << 20;
+
 /// Reads the extended attributes from an AppleDouble file, the format of
 /// `._` files. Returns None if it's damaged.
+///
+/// Its parts and its attributes are copied, so none may be listed twice or
+/// share bytes with another. Otherwise a small file could fill the memory.
 fn apple_double(data: &[u8]) -> Option<Vec<(CString, Vec<u8>)>> {
     let big_u16 = |at: usize| Some(u16::from_be_bytes(data.get(at..at + 2)?.try_into().ok()?));
     let big_u32 = |at: usize| {
@@ -941,41 +1009,80 @@ fn apple_double(data: &[u8]) -> Option<Vec<(CString, Vec<u8>)>> {
             data.get(at..at.checked_add(4)?)?.try_into().ok()?,
         ))
     };
-    let part =
-        |at: u32, length: u32| data.get(at as usize..(at as usize).checked_add(length as usize)?);
     if big_u32(0)? != 0x0005_1607 || !matches!(big_u32(4)?, 0x0001_0000 | 0x0002_0000) {
         return None;
     }
 
-    let mut attributes = Vec::new();
+    let mut parts = Vec::new();
+    let mut ids = HashSet::new();
     for number in 0..usize::from(big_u16(24)?) {
         let at = 26 + number * 12;
         let (id, offset, length) = (big_u32(at)?, big_u32(at + 4)?, big_u32(at + 8)?);
-        let entry = part(offset, length)?;
+        let range = offset as usize..(offset as usize).checked_add(length as usize)?;
+        data.get(range.clone())?;
+        if !ids.insert(id) {
+            return None;
+        }
+        parts.push((id, range));
+    }
+    let mut ranges: Vec<_> = parts.iter().map(|(_, range)| range.clone()).collect();
+    check_separate(&mut ranges)?;
+
+    // What to copy. It's all checked before any is copied.
+    let mut copies: Vec<(CString, Range<usize>)> = Vec::new();
+    for (id, range) in parts {
         match id {
             // The resource fork, which old Mac apps used.
-            2 if length > 0 => attributes.push((c"com.apple.ResourceFork".into(), entry.to_vec())),
+            2 if !range.is_empty() => copies.push((c"com.apple.ResourceFork".into(), range)),
             // Finder's details, then macOS adds the other extended attributes.
             9 => {
-                let finder = entry.get(..32)?;
-                if finder.iter().any(|&byte| byte != 0) {
-                    attributes.push((c"com.apple.FinderInfo".into(), finder.to_vec()));
+                let finder = range.start..range.start + 32;
+                if finder.end > range.end {
+                    return None;
                 }
-                let header = offset as usize + 34;
-                if length > 34 && data.get(header..header + 4) == Some(b"ATTR") {
-                    read_attributes(data, header, &mut attributes)?;
+                if data[finder.clone()].iter().any(|&byte| byte != 0) {
+                    copies.push((c"com.apple.FinderInfo".into(), finder));
+                }
+                let header = range.start + 34;
+                if range.len() > 34 && data.get(header..header + 4) == Some(b"ATTR") {
+                    read_attributes(data, range, &mut copies)?;
                 }
             }
             _ => {}
         }
     }
-    Some(attributes)
+    let total: usize = copies.iter().map(|(_, range)| range.len()).sum();
+    if total > ATTRIBUTES_LIMIT {
+        return None;
+    }
+    Some(
+        copies
+            .into_iter()
+            .map(|(name, range)| (name, data[range].to_vec()))
+            .collect(),
+    )
 }
 
+/// Checks that no two of the ranges share any bytes.
+fn check_separate(ranges: &mut [Range<usize>]) -> Option<()> {
+    ranges.sort_unstable_by_key(|range| range.start);
+    let mut end = 0;
+    for range in ranges.iter().filter(|range| !range.is_empty()) {
+        if range.start < end {
+            return None;
+        }
+        end = range.end;
+    }
+    Some(())
+}
+
+/// Reads the extended attributes that macOS adds after Finder's details, in
+/// `finder`, the part of the file that holds them. Each must have its own
+/// name, and its value must be inside that part.
 fn read_attributes(
     data: &[u8],
-    header: usize,
-    attributes: &mut Vec<(CString, Vec<u8>)>,
+    finder: Range<usize>,
+    copies: &mut Vec<(CString, Range<usize>)>,
 ) -> Option<()> {
     let big_u16 = |at: usize| {
         Some(u16::from_be_bytes(
@@ -987,23 +1094,30 @@ fn read_attributes(
             data.get(at..at.checked_add(4)?)?.try_into().ok()?,
         ))
     };
+    let header = finder.start + 34;
+    let mut names = HashSet::new();
+    let mut values = Vec::new();
     let mut at = header + 36;
     for _ in 0..big_u16(header + 34)? {
         let (offset, length) = (big_u32(at)? as usize, big_u32(at + 4)? as usize);
         let name_length = usize::from(*data.get(at + 10)?);
         let name = data.get(at + 11..at + 11 + name_length)?;
         let name = name.strip_suffix(&[0]).unwrap_or(name);
-        let value = data.get(offset..offset.checked_add(length)?)?;
+        let value = offset..offset.checked_add(length)?;
+        if value.start < finder.start || value.end > finder.end || !names.insert(name) {
+            return None;
+        }
+        values.push(value.clone());
         // macOS sets this one itself, for every file an app creates.
         if name != b"com.apple.provenance" {
-            attributes.push((
+            copies.push((
                 CString::new(name).ok().filter(|name| !name.is_empty())?,
-                value.to_vec(),
+                value,
             ));
         }
         at = (at + 11 + name_length + 3) & !3;
     }
-    Some(())
+    check_separate(&mut values)
 }
 
 // ---------------------------------------------------------------------------
@@ -1169,19 +1283,23 @@ fn code_length_entry(symbol: usize) -> u32 {
 
 /// Builds a table for decoding Huffman codes of the given lengths, so one
 /// lookup of the next `bits` bits finds a code.
+///
+/// Every possible code must mean something. Like zlib, the only exception
+/// is for the codes of lengths and distances: there can be just one code, of
+/// one bit, or none. The unused codes are invalid.
 fn build_table(
     table: &mut Vec<u32>,
     lengths: &[u8],
     bits: u32,
     entry: fn(usize) -> u32,
+    may_be_incomplete: bool,
 ) -> Result<(), Stop> {
     let mut count = [0u32; 16];
     for &length in lengths {
         count[usize::from(length)] += 1;
     }
     count[0] = 0;
-    // Too many short codes can't all be told apart. Too few is allowed,
-    // and the unused codes are invalid.
+    // Too many short codes can't all be told apart.
     let mut left = 1i64;
     for &number in &count[1..] {
         left = (left << 1) - i64::from(number);
@@ -1190,6 +1308,9 @@ fn build_table(
         }
     }
     let longest = (1..16).rev().find(|&length| count[length] > 0).unwrap_or(0) as u32;
+    if left > 0 && !(may_be_incomplete && longest <= 1) {
+        return Err(Stop::Damaged);
+    }
     let mut next = [0u32; 16];
     let mut code = 0;
     for length in 1..16 {
@@ -1381,8 +1502,20 @@ impl Inflater {
                     lengths[144..256].fill(9);
                     lengths[256..280].fill(7);
                     lengths[280..].fill(8);
-                    build_table(&mut self.literals, &lengths, LITERAL_BITS, literal_entry)?;
-                    build_table(&mut self.distances, &[5; 32], DISTANCE_BITS, distance_entry)?;
+                    build_table(
+                        &mut self.literals,
+                        &lengths,
+                        LITERAL_BITS,
+                        literal_entry,
+                        false,
+                    )?;
+                    build_table(
+                        &mut self.distances,
+                        &[5; 32],
+                        DISTANCE_BITS,
+                        distance_entry,
+                        false,
+                    )?;
                     decode(&mut bits, &mut output, &self.literals, &self.distances)?;
                 }
                 2 => {
@@ -1446,7 +1579,7 @@ fn read_tables(
         bits.refill();
         lengths[symbol] = bits.take(3) as u8;
     }
-    build_table(code_lengths, &lengths, 7, code_length_entry)?;
+    build_table(code_lengths, &lengths, 7, code_length_entry, false)?;
 
     let total = literal_count + distance_count;
     let mut lengths = [0u8; 286 + 30];
@@ -1479,12 +1612,14 @@ fn read_tables(
         &lengths[..literal_count],
         LITERAL_BITS,
         literal_entry,
+        true,
     )?;
     build_table(
         distances,
         &lengths[literal_count..total],
         DISTANCE_BITS,
         distance_entry,
+        true,
     )
 }
 
@@ -1509,6 +1644,11 @@ fn decode(
 ) -> Result<(), Stop> {
     loop {
         if output.at >= WINDOW + CHUNK {
+            // Past the end, the data reads as zeros, which can keep copying.
+            // So stop before saving anything made from them.
+            if bits.used_past_end() {
+                return Err(Stop::Damaged);
+            }
             output.save()?;
         }
         // The longest code, with its distance, is 48 bits.

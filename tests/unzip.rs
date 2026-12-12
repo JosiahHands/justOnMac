@@ -580,14 +580,25 @@ fn make_zip(entries: &[Entry]) -> Vec<u8> {
     zip
 }
 
-/// Unzips a zip made by hand into a new folder, and returns the result.
+/// Unzips a zip made by hand into a new folder, and returns the result. If
+/// it fails, checks that what it left can be deleted, then deletes it.
 fn try_unzip(temp: &Temp, zip: &[u8]) -> Result<PathBuf, String> {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let path = temp.join(&format!("{id}.zip"));
     fs::write(&path, zip).unwrap();
     let folder = temp.join(&format!("{id}"));
-    unzip(&path, &folder).map(|()| folder)
+    let result = unzip(&path, &folder);
+    if let Err(error) = &result
+        && folder.exists()
+    {
+        assert!(
+            fs::remove_dir_all(&folder).is_ok(),
+            "After \"{error}\", {} can't be deleted",
+            folder.display()
+        );
+    }
+    result.map(|()| folder)
 }
 
 fn assert_refused(entries: &[Entry], expected: &str) {
@@ -699,9 +710,51 @@ fn refuses_paths_outside_the_folder() {
 
 #[test]
 fn refuses_unusable_names() {
-    for name in ["", "./", ".//.", "a\0b"] {
+    for name in ["", ".", ".//.", "a\0b"] {
         assert_refused(&[file(name, "x")], "name that can't be used");
     }
+}
+
+#[test]
+fn unzips_the_folder_itself_like_ditto() {
+    // "./" is the folder being unzipped into.
+    assert_like_ditto(&[folder("./"), file("./a", "in it"), folder("././b/")]);
+}
+
+#[test]
+fn refuses_names_that_arent_utf8() {
+    let latin = Entry {
+        name: b"caf\xe9".to_vec(),
+        ..file("", "x")
+    };
+    assert_refused(
+        &[latin],
+        "\"caf\u{fffd}\" in it has a name that isn't UTF-8 text",
+    );
+    let hidden = Entry {
+        name: b"__MACOSX/\x82".to_vec(),
+        ..file("", "x")
+    };
+    assert_refused(&[hidden], "isn't UTF-8 text");
+}
+
+#[test]
+fn refuses_names_that_are_too_long() {
+    // Each part of a path can be up to 255 bytes, and all of it 1024.
+    let deep = "a/".repeat(8000);
+    assert_refused(
+        &[folder(&deep), file(&format!("{deep}x"), "x")],
+        "has a name that's too long",
+    );
+    assert_refused(&[file(&"n".repeat(256), "x")], "too long");
+    assert_refused(
+        &[file(&format!("{}x", "abcd/".repeat(205)), "x")],
+        "too long",
+    );
+    let temp = Temp::new();
+    let name = "\u{e9}".repeat(127);
+    let folder = try_unzip(&temp, &make_zip(&[file(&name, "x")])).unwrap();
+    assert_eq!(fs::read_to_string(folder.join(name)).unwrap(), "x");
 }
 
 #[test]
@@ -828,6 +881,72 @@ fn refuses_damaged_apple_double_files() {
         &[file("x", "x"), entry("._x", FILE, &apple_double)],
         "damaged",
     );
+}
+
+#[test]
+fn leaves_no_read_only_folders_when_it_fails() {
+    // "z" is finished first, and "a"'s attributes are damaged. try_unzip
+    // checks that the folder can still be deleted.
+    assert_refused(
+        &[
+            entry("z/", 0o040_555, b""),
+            file("z/file", "x"),
+            entry("y/", 0o040_000, b""),
+            folder("a/"),
+            file("__MACOSX/._a", "not AppleDouble"),
+        ],
+        "\"__MACOSX/._a\" in it is damaged",
+    );
+}
+
+#[test]
+fn refuses_apple_double_files_that_reuse_their_data() {
+    let good = apple_double(&[("user.a", b"value"), ("user.b", b"other")]);
+    let refused = |data: Vec<u8>| {
+        assert_refused(
+            &[file("x", "x"), entry("._x", FILE, &data)],
+            "\"._x\" in it is damaged",
+        );
+    };
+    let change = |at: usize, value: u32| {
+        let mut data = good.clone();
+        data[at..at + 4].copy_from_slice(&value.to_be_bytes());
+        data
+    };
+    // Where the details of the attributes are.
+    let first = 0x78;
+    let second = (first + 11 + "user.a".len() + 1 + 3) & !3;
+    let offset = |at: usize| u32::from_be_bytes(good[at..at + 4].try_into().unwrap());
+
+    // Two attributes with the same value, or ones that overlap.
+    refused(change(second, offset(first)));
+    refused(change(second, offset(first) + 1));
+    // The same attribute twice.
+    let mut twice = good.clone();
+    twice[second + 11..second + 17].copy_from_slice(b"user.a");
+    refused(twice);
+    // An attribute outside the part that holds them.
+    refused(change(26 + 8, 0x40));
+    // Two parts with the same ID, or that overlap.
+    refused(change(38, 9));
+    let mut overlap = change(42, 0x40);
+    overlap[46..50].copy_from_slice(&16u32.to_be_bytes());
+    refused(overlap);
+
+    // Many attributes with one value, which would use 100 MB.
+    let names: Vec<String> = (0..1000)
+        .map(|number| format!("user.{number:03}"))
+        .collect();
+    let big = vec![7; 100_000];
+    let mut attributes: Vec<(&str, &[u8])> =
+        names.iter().map(|name| (&name[..], &b""[..])).collect();
+    attributes[0].1 = &big;
+    let mut data = apple_double(&attributes);
+    let size = (11 + "user.000".len() + 1 + 3) & !3;
+    for number in 1..names.len() {
+        data.copy_within(first..first + 8, first + number * size);
+    }
+    refused(data);
 }
 
 #[test]
@@ -1157,6 +1276,81 @@ fn stored_blocks(blocks: &[&[u8]]) -> Vec<u8> {
     data
 }
 
+#[derive(Clone, Copy)]
+enum Code {
+    /// A literal, the end of the block, or a length.
+    Literal(u32),
+    Distance(u32),
+}
+
+/// Lengths for the codes of the code lengths 0-15.
+const CODE_LENGTHS: [u8; 19] = [4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 0, 0, 0];
+
+/// The Huffman codes that DEFLATE gives to symbols with these lengths.
+fn huffman_codes(lengths: &[u8]) -> Vec<u32> {
+    let mut count = [0u32; 16];
+    for &length in lengths {
+        count[usize::from(length)] += 1;
+    }
+    count[0] = 0;
+    let mut next = [0u32; 16];
+    let mut code = 0;
+    for length in 1..16 {
+        code = (code + count[length - 1]) << 1;
+        next[length] = code;
+    }
+    lengths
+        .iter()
+        .map(|&length| {
+            let code = next[usize::from(length)];
+            next[usize::from(length)] += 1;
+            code
+        })
+        .collect()
+}
+
+/// One final block with its own Huffman codes, of the given lengths. Each
+/// length is written with its code from `code_lengths`, without repeats.
+fn dynamic_block(
+    code_lengths: [u8; 19],
+    literals: &[u8],
+    distances: &[u8],
+    codes: &[Code],
+) -> Vec<u8> {
+    const ORDER: [usize; 19] = [
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ];
+    let mut writer = BitWriter::default();
+    writer.bits(1, 1);
+    writer.bits(2, 2);
+    writer.bits(literals.len() as u32 - 257, 5);
+    writer.bits(distances.len() as u32 - 1, 5);
+    let used = ORDER
+        .iter()
+        .rposition(|&symbol| code_lengths[symbol] > 0)
+        .map_or(4, |last| (last + 1).max(4));
+    writer.bits(used as u32 - 4, 4);
+    for &symbol in &ORDER[..used] {
+        writer.bits(code_lengths[symbol].into(), 3);
+    }
+    let length_codes = huffman_codes(&code_lengths);
+    for &length in literals.iter().chain(distances) {
+        let length = usize::from(length);
+        assert!(code_lengths[length] > 0, "No code for length {length}");
+        writer.code(length_codes[length], code_lengths[length].into());
+    }
+    let literal_codes = huffman_codes(literals);
+    let distance_codes = huffman_codes(distances);
+    for &code in codes {
+        let (codes, lengths, symbol) = match code {
+            Code::Literal(symbol) => (&literal_codes, literals, symbol as usize),
+            Code::Distance(symbol) => (&distance_codes, distances, symbol as usize),
+        };
+        writer.code(codes[symbol], lengths[symbol].into());
+    }
+    writer.finish()
+}
+
 fn assert_inflates(compressed: Vec<u8>, original: &[u8]) {
     let temp = Temp::new();
     let folder = try_unzip(&temp, &make_zip(&[deflated("file", compressed, original)])).unwrap();
@@ -1263,6 +1457,83 @@ fn refuses_damaged_deflate_data() {
     writer.bits(0, 14);
     writer.bits(0, 12);
     assert_damaged(writer.finish(), b"");
+}
+
+#[test]
+fn stops_at_the_end_of_damaged_deflate_data() {
+    // The data ends after one byte. The zeros read after it copy 258 bytes
+    // at a time, forever, so would write as much as the zip says.
+    let mut literals = vec![0; 286];
+    literals[0] = 2;
+    literals[256] = 2;
+    literals[285] = 1;
+    let data = dynamic_block(CODE_LENGTHS, &literals, &[1], &[Code::Literal(0)]);
+    let size = 300 << 20;
+    let temp = Temp::new();
+    let zip = make_zip(&[Entry {
+        size,
+        ..deflated("file", data, b"")
+    }]);
+    let path = temp.join("test.zip");
+    fs::write(&path, zip).unwrap();
+    let error = unzip(&path, &temp.join("out")).unwrap_err();
+    assert!(error.contains("\"file\" in it is damaged"), "{error}");
+    let written = fs::metadata(temp.join("out/file")).unwrap().len();
+    assert!(written <= 1 << 20, "Wrote {written} bytes");
+}
+
+#[test]
+fn refuses_incomplete_huffman_codes() {
+    let lengths = |codes: &[(usize, u8)], count: usize| {
+        let mut lengths = vec![0; count];
+        for &(symbol, length) in codes {
+            lengths[symbol] = length;
+        }
+        lengths
+    };
+    let a = Code::Literal(b'a'.into());
+    let end = Code::Literal(256);
+    // Codes for "a" and the end, with room for another.
+    let literals = lengths(&[(97, 2), (256, 2)], 257);
+    assert_damaged(
+        dynamic_block(CODE_LENGTHS, &literals, &[0], &[a, end]),
+        b"a",
+    );
+    // Distance codes with room for another.
+    let literals = lengths(&[(97, 1), (256, 1)], 257);
+    for distances in [&[2, 2][..], &[2]] {
+        assert_damaged(
+            dynamic_block(CODE_LENGTHS, &literals, distances, &[a, end]),
+            b"a",
+        );
+    }
+    // Codes for the code lengths with room for another.
+    let mut code_lengths = [0; 19];
+    code_lengths[0] = 1;
+    code_lengths[1] = 2;
+    assert_damaged(
+        dynamic_block(code_lengths, &literals, &[0], &[a, end]),
+        b"a",
+    );
+
+    // But one distance code, of one bit, or none, is allowed.
+    assert_inflates(
+        dynamic_block(CODE_LENGTHS, &literals, &[0], &[a, end]),
+        b"a",
+    );
+    let literals = lengths(&[(97, 2), (256, 2), (257, 1)], 258);
+    assert_inflates(
+        dynamic_block(
+            CODE_LENGTHS,
+            &literals,
+            &[1],
+            &[a, Code::Literal(257), Code::Distance(0), end],
+        ),
+        b"aaaa",
+    );
+    // So is a block with only the end, like zlib.
+    let literals = lengths(&[(256, 1)], 257);
+    assert_inflates(dynamic_block(CODE_LENGTHS, &literals, &[0], &[end]), b"");
 }
 
 // ---------------------------------------------------------------------------
