@@ -6251,8 +6251,14 @@ fn topology_class(state: &State, mode: u8, vs: &Compiled, hs: Option<&Arc<Compil
         return 0;
     }
     match mode {
-        PIPE_GEOMETRY => vs.shader.geometry.map_or(3, |g| g.output_primitive.min(3) as u8),
-        PIPE_DOMAIN => match hs.and_then(|hs| hs.shader.tessellation).map(|t| t.output_primitive) {
+        PIPE_GEOMETRY => vs
+            .shader
+            .geometry
+            .map_or(3, |g| g.output_primitive.min(3) as u8),
+        PIPE_DOMAIN => match hs
+            .and_then(|hs| hs.shader.tessellation)
+            .map(|t| t.output_primitive)
+        {
             Some(1) => 1,
             Some(2) => 2,
             _ => 3,
@@ -7223,7 +7229,12 @@ impl Exec {
     /// Reads an indirect draw's arguments, for the stages Metal draws in
     /// steps, which need them on the CPU. Waits if the GPU may be writing
     /// them.
-    unsafe fn read_indirect(&mut self, args: &Resource, offset: u32, indexed: bool) -> Option<Draw> {
+    unsafe fn read_indirect(
+        &mut self,
+        args: &Resource,
+        offset: u32,
+        indexed: bool,
+    ) -> Option<Draw> {
         let Kind::Buffer(memory) = &args.kind else {
             return None;
         };

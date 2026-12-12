@@ -110,7 +110,10 @@ mod tests {
             ("controllers_are_optional", controllers_are_optional),
             ("gdi_draws_in_memory", gdi_draws_in_memory),
             ("display_modes_change", display_modes_change),
-            ("dxgi_full_screen_covers_the_screen", dxgi_full_screen_covers_the_screen),
+            (
+                "dxgi_full_screen_covers_the_screen",
+                dxgi_full_screen_covers_the_screen,
+            ),
             ("system_settings", system_settings),
             ("time_counts_milliseconds", time_counts_milliseconds),
             ("cursor_counts", cursor_counts),
