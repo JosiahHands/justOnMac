@@ -13,7 +13,6 @@ on:
   push:
     branches: [main]
     paths:
-      - ".cargo/**"
       - ".github/workflows/release.yml"
       - "program/**"
       - "rust-toolchain.toml"
@@ -21,7 +20,6 @@ on:
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
   pull_request:
     paths:
-      - ".cargo/**"
       - ".github/workflows/release.yml"
       - "program/**"
       - "rust-toolchain.toml"

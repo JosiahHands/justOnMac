@@ -1,7 +1,7 @@
 #!/bin/bash
 # Creates program/licenses.html, which is built into the program. It has the
-# licenses for all the code in the program. Run this after changing LICENSE,
-# Rust or a library. With --check, only checks that the file is up to date.
+# licenses for all the code in the program. Run this after changing LICENSE
+# or Rust. With --check, only checks that the file is up to date.
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 
@@ -20,9 +20,6 @@ licenses() {
     echo '<html lang="en"><head><meta charset="utf-8"><title>justOnMac licenses</title></head><body>'
     echo '<h1>justOnMac licenses</h1>'
     section "justOnMac" LICENSE
-    for library in program/libs/rust/*/; do
-        section "$(basename "$library")" "$library/LICENSE"
-    done
     # The licenses that Rust's own notices, below, mention by name.
     for license in Apache-2.0 LLVM-exception MIT BSD-2-Clause Unicode-3.0; do
         section "Rust standard library: $license" "$rust/licenses/$license.txt"

@@ -20,11 +20,11 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::str::Chars;
-use std::time::Duration;
-use std::{env, fs, thread};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-use ct_codecs::{Base64, Decoder};
-use ed25519_compact::{PublicKey, Signature};
+use download::Failure;
+use std::{env, fs, thread};
 
 /// Errors are messages to show the user.
 pub type Result<T> = std::result::Result<T, String>;
@@ -135,7 +135,30 @@ impl Paths {
             None => println!("{message}"),
         }
     }
+
+    /// Shows how far along something is. Each one replaces the last, until
+    /// `end_progress`.
+    fn progress(&self, text: &str) {
+        match self.window {
+            Some(show) => show(Message::Progress(text)),
+            None => {
+                print!("\r\x1b[2K      {text}");
+                let _ = io::stdout().flush();
+                PROGRESS_SHOWN.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Moves Terminal's next message below the progress.
+    fn end_progress(&self) {
+        if PROGRESS_SHOWN.swap(false, Ordering::Relaxed) {
+            println!();
+        }
+    }
 }
+
+/// Whether Terminal's last line is progress that hasn't ended.
+static PROGRESS_SHOWN: AtomicBool = AtomicBool::new(false);
 
 /// Chooses where this program saves files. In the project, that's the program
 /// folder next to run/. Otherwise, it's a program folder next to this program
@@ -891,10 +914,8 @@ pub fn install_bridgeplay(paths: &Paths) -> Result<()> {
     install_download(&paths.bridgeplay_app(), |work| {
         let zip = work.join("Bridgeplay.zip");
         download(paths, BRIDGEPLAY_URL, &zip)?;
-        let checksum = run(Command::new("/usr/bin/shasum")
-            .args(["-a", "256"])
-            .arg(&zip))?;
-        if checksum.split_whitespace().next() != Some(BRIDGEPLAY_SHA256) {
+        let data = fs::read(&zip).map_err(|error| failed("read", &zip, error))?;
+        if crypto::sha256_hex(&data) != BRIDGEPLAY_SHA256 {
             return Err(
                 "The Bridgeplay download is damaged or has been changed, so it \
                         was not installed. Run this again to retry."
@@ -970,11 +991,9 @@ pub fn check_download(data: &[u8], signature: &str) -> Result<()> {
         if parts.next().is_some() || size.parse() != Ok(data.len()) {
             return None;
         }
-        let key = Base64::decode_to_vec(BRIDGEPLAY_PUBLIC_KEY, None).ok()?;
-        let key = PublicKey::from_slice(&key).ok()?;
-        let signature = Base64::decode_to_vec(signature, None).ok()?;
-        let signature = Signature::from_slice(&signature).ok()?;
-        key.verify(data, &signature).ok()
+        let key = crypto::base64_decode(BRIDGEPLAY_PUBLIC_KEY)?;
+        let signature = crypto::base64_decode(signature)?;
+        crypto::ed25519_verify(&key, data, &signature).then_some(())
     };
     check().ok_or_else(|| {
         "The download of Apple's graphics is damaged or has been changed, so it was \
@@ -1045,35 +1064,49 @@ fn unzip(zip: &Path, folder: &Path) -> Result<()> {
 }
 
 fn download(paths: &Paths, url: &str, file: &Path) -> Result<()> {
+    let mut last_error = String::new();
     for attempt in 1..=5 {
         if attempt > 1 {
             paths.show("      The download was interrupted. Trying again...");
             thread::sleep(Duration::from_secs(2));
         }
-        // "--continue-at -" resumes from what the last attempt downloaded.
-        let status = Command::new("/usr/bin/curl")
-            .args(["--disable", "--fail", "--location", "--progress-bar"])
-            .args(["--proto", "=https", "--proto-redir", "=https", "--http1.1"])
-            .args(["--connect-timeout", "20"])
-            .args(["--speed-limit", "1024", "--speed-time", "60"])
-            .args(["--continue-at", "-", "--output"])
-            .arg(file)
-            .arg(url)
-            .status()
-            .map_err(|error| format!("Could not start the download: {error}"))?;
-        if status.success() {
-            return Ok(());
-        }
-        // 22, 33 and 36 can mean the server won't resume, so start again.
-        if matches!(status.code(), Some(22 | 33 | 36)) {
-            let _ = fs::remove_file(file);
+        let mut shown = Instant::now() - Duration::from_secs(1);
+        let mut progress = |done: u64, total: Option<u64>| {
+            // Updating more often than this would only slow the download.
+            if shown.elapsed() >= Duration::from_millis(200) || total == Some(done) {
+                shown = Instant::now();
+                paths.progress(&download_progress(done, total));
+            }
+        };
+        let result = download::download(url, file, &mut progress);
+        paths.end_progress();
+        match result {
+            Ok(()) => return Ok(()),
+            // Each try continues from what the last one saved, unless the
+            // server can't continue it.
+            Err(Failure::Retry(error)) => last_error = error,
+            Err(Failure::StartOver(error)) => {
+                let _ = fs::remove_file(file);
+                last_error = error;
+            }
+            Err(Failure::GiveUp(error)) => {
+                return Err(format!("The download could not be finished. {error}"));
+            }
         }
     }
-    Err(
+    Err(format!(
         "The download could not be finished. Check your internet connection, \
-         then run this again."
-            .into(),
-    )
+         then run this again. {last_error}"
+    ))
+}
+
+/// Such as "12.3 of 31.4 MB".
+pub fn download_progress(done: u64, total: Option<u64>) -> String {
+    let megabytes = |bytes: u64| bytes as f64 / 1_000_000.0;
+    match total {
+        Some(total) => format!("{:.1} of {:.1} MB", megabytes(done), megabytes(total)),
+        None => format!("{:.1} MB", megabytes(done)),
+    }
 }
 
 /// Checks that the app is unmodified, comes from Bridgeplay's developer and is

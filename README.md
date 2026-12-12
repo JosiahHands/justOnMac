@@ -124,7 +124,7 @@ You need an Apple Silicon Mac with Xcode or its Command Line Tools.
 tools/setup.sh      # install Rust in tools/rust
 tools/check.sh      # run checks and tests (--ignored runs the download tests)
 tools/build.sh      # build the program and app in run/
-tools/licenses.sh   # run after changing LICENSE, Rust or a library
+tools/licenses.sh   # run after changing LICENSE or Rust
 tools/load-times.py # measure how long the game takes to start and close
 tools/fps.py        # measure the game's 1% low FPS (--help explains both)
 ```
