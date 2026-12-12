@@ -3781,6 +3781,7 @@ impl Internet {
         if callback == 0 || callback == usize::MAX || notifications & status == 0 {
             return;
         }
+        log!("net: status callback {status:#x}");
         // SAFETY: the game gave a WINHTTP_STATUS_CALLBACK.
         unsafe {
             let callback: StatusCallback = std::mem::transmute(callback);
@@ -3789,6 +3790,7 @@ impl Internet {
     }
 
     fn fail_async(&self, api: usize, failure: Failure) {
+        log!("net: asynchronous call {api} failed: {failure:?}");
         if let Failure::Secure(mut flags) = failure {
             self.notify(STATUS_SECURE_FAILURE, (&raw mut flags).cast(), 4);
         }
@@ -3863,6 +3865,7 @@ impl Internet {
 
     fn start(&self) -> Arc<Exchange> {
         let outgoing = self.outgoing();
+        log!("net: {} {}", outgoing.method, outgoing.url);
         let exchange = start_exchange(outgoing);
         let mut state = self.lock();
         if let Some(old) = state.request.exchange.replace(Arc::clone(&exchange)) {
