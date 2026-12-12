@@ -3889,7 +3889,9 @@ impl Internet {
 
     fn start(&self) -> Arc<Exchange> {
         let outgoing = self.outgoing();
-        log!("net: {} {}", outgoing.method, outgoing.url);
+        // Without the query, which can carry keys or tokens.
+        let url = outgoing.url.split(['?', '#']).next().unwrap_or_default();
+        log!("net: {} {url}", outgoing.method);
         let exchange = start_exchange(outgoing);
         let mut state = self.lock();
         if let Some(old) = state.request.exchange.replace(Arc::clone(&exchange)) {
