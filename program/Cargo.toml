@@ -38,5 +38,9 @@ path = "../tests/mac.rs"
 name = "download"
 path = "../tests/download.rs"
 
+[[test]]
+name = "shaders"
+path = "../tests/shaders.rs"
+
 [profile.release]
 strip = true
