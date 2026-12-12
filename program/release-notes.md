@@ -5,7 +5,7 @@ justOnMac is now one program, written in Rust, that contains only our own code a
 | | v0.4.0 | v0.5.0 |
 |---|---|---|
 | Other people's Rust libraries | 2 (signature checking) | **0** |
-| Command-line programs setup runs | 14, such as curl, ditto, codesign and open | **1**: Apple's installer, only to add Rosetta |
+| Command-line programs setup runs | 13, such as curl, ditto, codesign and open | **1**: Apple's installer, only to add Rosetta |
 | Files to download | program, app and install script | **program or app** |
 
 - **Downloads:** uses macOS's own networking, HTTPS only, and continues interrupted downloads.

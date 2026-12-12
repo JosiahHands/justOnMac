@@ -5,7 +5,7 @@ macOS 26 or later. Then just press **Play** in Steam.
 
 **New in v0.5.0:** justOnMac is one program that contains only our own code.
 It no longer uses other people's libraries or runs other programs, except
-Bridgeplay and Wine, which run the game. v0.4.0 made the game start in about
+Bridgeplay and Wine, which run the game, and Apple's installer for Rosetta. v0.4.0 made the game start in about
 3.6 seconds instead of 10 and raised its 1% low FPS in a big battle to over
 100. See the [release notes](https://github.com/JosiahHands/justOnMac/releases/latest).
 
