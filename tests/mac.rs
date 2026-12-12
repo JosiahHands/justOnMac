@@ -185,7 +185,8 @@ fn reads_a_programs_arguments_and_environment() {
     let pid = child.id() as i32;
     let mut found = None;
     let named = |process: &mac::Process| process.name == "jom-test-shell";
-    wait_until(5, || {
+    // GitHub's Macs can take several seconds to start it when busy.
+    wait_until(20, || {
         found = mac::process(pid).filter(named);
         found.is_some()
     });
