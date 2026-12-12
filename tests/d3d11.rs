@@ -39,6 +39,7 @@ const RELEASE: usize = 2;
 const CHILD_GET_DEVICE: usize = 3;
 const CHILD_GET_PRIVATE_DATA: usize = 4;
 const CHILD_SET_PRIVATE_DATA: usize = 5;
+const CHILD_SET_PRIVATE_DATA_INTERFACE: usize = 6;
 const RESOURCE_GET_TYPE: usize = 7;
 const RESOURCE_GET_DESC: usize = 10;
 const VIEW_GET_RESOURCE: usize = 7;
@@ -107,7 +108,9 @@ const CTX_CS_SET_SHADER_RESOURCES: usize = 67;
 const CTX_CS_SET_UAVS: usize = 68;
 const CTX_CS_SET_SHADER: usize = 69;
 const CTX_VS_GET_CONSTANT_BUFFERS: usize = 72;
+const CTX_PS_GET_SHADER_RESOURCES: usize = 73;
 const CTX_PS_GET_SHADER: usize = 74;
+const CTX_CS_GET_SHADER_RESOURCES: usize = 105;
 const CTX_OM_GET_RENDER_TARGETS: usize = 89;
 const CTX_RS_GET_VIEWPORTS: usize = 95;
 const CTX_CLEAR_STATE: usize = 110;
@@ -141,6 +144,11 @@ const BGRA8: u32 = 87;
 const R32G32B32A32_FLOAT: u32 = 2;
 const D32_FLOAT: u32 = 40;
 const D24_UNORM_S8_UINT: u32 = 45;
+const R32G8X24_TYPELESS: u32 = 19;
+const D32_FLOAT_S8X24_UINT: u32 = 20;
+const R24G8_TYPELESS: u32 = 44;
+const R32_TYPELESS: u32 = 39;
+const R32_FLOAT: u32 = 41;
 const R16_UINT: u32 = 57;
 
 const BIND_VERTEX_BUFFER: u32 = 0x1;
@@ -161,6 +169,7 @@ const TRIANGLE_LIST: u32 = 4;
 const PATCH_LIST_3: u32 = 35;
 const MISC_BUFFER_STRUCTURED: u32 = 0x40;
 const UAV_FLAG_COUNTER: u32 = 4;
+const MISC_GENERATE_MIPS: u32 = 1;
 
 /// Turns the tests' shaders into what d3d11.rs expects from the DXBC
 /// translator. Each is a header, then `---`, then Metal source. The header's
@@ -2018,4 +2027,496 @@ fn staged_shaders_draw_from_their_kept_translations() {
     let staged = staged_vertex_shader();
     assert!(translations(&staged) >= 1);
     assert!(!cached_files_with(b"vs_buffer").is_empty());
+}
+
+fn srv_of(gfx: &Gfx, resource: P, desc: Option<&[u32; 6]>) -> P {
+    let mut view = null_mut();
+    let desc = desc.map_or(null(), |d| d as *const [u32; 6]);
+    let result = unsafe {
+        call!(gfx.device, DEV_CREATE_SRV, resource => P, desc => *const [u32; 6], &mut view => *mut P; i32)
+    };
+    assert_eq!(result, 0, "CreateShaderResourceView");
+    view
+}
+
+#[test]
+fn empty_and_inverted_boxes_change_nothing() {
+    let gfx = Gfx::new();
+    unsafe {
+        let red = [[255u8, 0, 0, 255]; 16];
+        let blue = [[0u8, 0, 255, 255]; 16];
+        let init = |data: &[[u8; 4]; 16]| SubresourceData {
+            pSysMem: data.as_ptr().cast(),
+            SysMemPitch: 16,
+            SysMemSlicePitch: 0,
+        };
+        let texture = gfx.texture(
+            tex_desc(4, 4, RGBA8, BIND_SHADER_RESOURCE, USAGE_DEFAULT, 0),
+            &[init(&red)],
+        );
+        let staging = gfx.texture(
+            tex_desc(4, 4, RGBA8, 0, USAGE_STAGING, CPU_READ | CPU_WRITE),
+            &[init(&red)],
+        );
+        let boxes = [
+            // Empty in depth only: Direct3D writes nothing, not one slice.
+            Box3 {
+                left: 0,
+                top: 0,
+                front: 0,
+                right: 4,
+                bottom: 4,
+                back: 0,
+            },
+            Box3 {
+                left: 3,
+                top: 0,
+                front: 0,
+                right: 1,
+                bottom: 4,
+                back: 1,
+            },
+            Box3 {
+                left: 0,
+                top: 3,
+                front: 0,
+                right: 4,
+                bottom: 1,
+                back: 1,
+            },
+        ];
+        let mut deferred = null_mut();
+        assert_eq!(
+            call!(gfx.device, DEV_CREATE_DEFERRED_CONTEXT, 0u32 => u32, &mut deferred => *mut P; i32),
+            0
+        );
+        for region in &boxes {
+            for target in [texture, staging] {
+                for context in [gfx.context, deferred] {
+                    call!(context, CTX_UPDATE_SUBRESOURCE, target => P, 0u32 => u32, region => *const Box3,
+                        blue.as_ptr() => *const [u8; 4], 16u32 => u32, 64u32 => u32; ());
+                }
+            }
+            call!(gfx.context, CTX_COPY_SUBRESOURCE_REGION, texture => P, 0u32 => u32, 0u32 => u32, 0u32 => u32, 0u32 => u32,
+                staging => P, 0u32 => u32, region => *const Box3; ());
+            call!(gfx.context, CTX_COPY_SUBRESOURCE_REGION, staging => P, 0u32 => u32, 0u32 => u32, 0u32 => u32, 0u32 => u32,
+                texture => P, 0u32 => u32, region => *const Box3; ());
+        }
+        let mut list = null_mut();
+        assert_eq!(
+            call!(deferred, CTX_FINISH_COMMAND_LIST, 0i32 => i32, &mut list => *mut P; i32),
+            0
+        );
+        call!(gfx.context, CTX_EXECUTE_COMMAND_LIST, list => P, 0i32 => i32; ());
+        for target in [texture, staging] {
+            let pixels = gfx.read(target, 4, 4, RGBA8, 4);
+            assert!(
+                pixels.chunks(4).all(|p| p == [255, 0, 0, 255]),
+                "{pixels:?}"
+            );
+        }
+        // A copy that runs past the destination's edge is cut there.
+        let source = gfx.texture(
+            tex_desc(4, 4, RGBA8, BIND_SHADER_RESOURCE, USAGE_DEFAULT, 0),
+            &[init(&blue)],
+        );
+        call!(gfx.context, CTX_COPY_SUBRESOURCE_REGION, texture => P, 0u32 => u32, 2u32 => u32, 3u32 => u32, 0u32 => u32,
+            source => P, 0u32 => u32, null::<Box3>() => *const Box3; ());
+        call!(gfx.context, CTX_COPY_SUBRESOURCE_REGION, staging => P, 0u32 => u32, 3u32 => u32, 2u32 => u32, 0u32 => u32,
+            source => P, 0u32 => u32, null::<Box3>() => *const Box3; ());
+        let pixels = gfx.read(texture, 4, 4, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 4, 3, 3), [0, 0, 255, 255]);
+        assert_eq!(pixel(&pixels, 4, 1, 3), [255, 0, 0, 255]);
+        assert_eq!(pixel(&pixels, 4, 3, 2), [255, 0, 0, 255]);
+        let pixels = gfx.read(staging, 4, 4, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 4, 3, 3), [0, 0, 255, 255]);
+        assert_eq!(pixel(&pixels, 4, 2, 3), [255, 0, 0, 255]);
+        for object in [list, deferred, source, staging, texture] {
+            release(object);
+        }
+    }
+}
+
+/// A COM object that, when released, sets private data on the object
+/// holding it, as an object that keeps a name on its owner might.
+#[repr(C)]
+struct Renamer {
+    vtbl: *const [usize; 3],
+    holder: P,
+    refs: std::sync::atomic::AtomicU32,
+}
+
+const FREED_GUID: &str = "1b6b5cf0-31c2-4c5b-9b69-7f1d0f6d0a01";
+
+unsafe extern "win64" fn renamer_query(_this: P, _iid: *const c_void, out: *mut P) -> i32 {
+    unsafe { *out = null_mut() };
+    0x80004002u32 as i32
+}
+
+unsafe extern "win64" fn renamer_add_ref(this: *mut Renamer) -> u32 {
+    unsafe {
+        (*this)
+            .refs
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1
+    }
+}
+
+unsafe extern "win64" fn renamer_release(this: *mut Renamer) -> u32 {
+    unsafe {
+        let left = (*this)
+            .refs
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed)
+            - 1;
+        let guid = guid_of(FREED_GUID);
+        let name = b"freed";
+        let result = call!((*this).holder, CHILD_SET_PRIVATE_DATA, &guid => *const [u8; 16], 5u32 => u32, name.as_ptr() => *const u8; i32);
+        assert_eq!(result, 0);
+        left
+    }
+}
+
+#[test]
+fn released_private_interfaces_can_set_private_data() {
+    let gfx = Gfx::new();
+    let buffer = gfx.buffer(&[0u8; 16], BIND_VERTEX_BUFFER, USAGE_DEFAULT, 0) as usize;
+    let (done, finished) = std::sync::mpsc::channel();
+    // Locking the private data again from Release used to hang or crash,
+    // so this runs on a thread of its own.
+    std::thread::spawn(move || unsafe {
+        let buffer = buffer as P;
+        let vtbl: &'static [usize; 3] = Box::leak(Box::new([
+            renamer_query as *const () as usize,
+            renamer_add_ref as *const () as usize,
+            renamer_release as *const () as usize,
+        ]));
+        let renamer: &'static Renamer = Box::leak(Box::new(Renamer {
+            vtbl,
+            holder: buffer,
+            refs: 1.into(),
+        }));
+        let object = renamer as *const Renamer as P;
+        let guid = guid_of("6a3b9e3e-4f86-4a4e-9a4b-0b7b6c0b1e02");
+        call!(buffer, CHILD_SET_PRIVATE_DATA_INTERFACE, &guid => *const [u8; 16], object => P; i32);
+        call!(buffer, CHILD_SET_PRIVATE_DATA_INTERFACE, &guid => *const [u8; 16], null_mut::<c_void>() => P; i32);
+        let mut name = [0u8; 5];
+        let mut size = 5u32;
+        let freed = guid_of(FREED_GUID);
+        let result = call!(buffer, CHILD_GET_PRIVATE_DATA, &freed => *const [u8; 16], &mut size => *mut u32, name.as_mut_ptr() => *mut u8; i32);
+        done.send((
+            result,
+            name,
+            renamer.refs.load(std::sync::atomic::Ordering::Relaxed),
+        ))
+        .unwrap();
+    });
+    let (result, name, refs) = finished
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("SetPrivateData from Release didn't finish");
+    assert_eq!((result, &name, refs), (0, b"freed", 1));
+    release(buffer as P);
+}
+
+#[test]
+fn draws_read_textures_cleared_while_another_pass_is_open() {
+    let gfx = Gfx::new();
+    unsafe {
+        let (a, a_rtv) = gfx.target(8, 8, RGBA8);
+        let (b, b_rtv) = gfx.target(8, 8, RGBA8);
+        let b_srv = srv_of(&gfx, b, None);
+        let blue = [0.0f32, 0.0, 1.0, 1.0];
+        call!(gfx.context, CTX_CLEAR_RENDER_TARGET_VIEW, b_rtv => P, &blue => *const [f32; 4]; ());
+        // The vertex color is where texture_shader samples.
+        let vertices = quad(-1.0, 1.0, 1.0, -1.0, 0.5, [0.5, 0.5, 0.0, 1.0]);
+        let objects = gfx.geometry(gfx.context, &vertices);
+        let color = gfx.shader(DEV_CREATE_PIXEL_SHADER, &color_shader());
+        let sample = gfx.shader(DEV_CREATE_PIXEL_SHADER, &texture_shader());
+        call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &a_rtv => *const P, null_mut::<c_void>() => P; ());
+        gfx.viewport(gfx.context, 8, 8);
+        call!(gfx.context, CTX_PS_SET_SHADER, color => P, null::<P>() => *const P, 0u32 => u32; ());
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        // A's pass is open, and B's clear waits for a pass of B's.
+        let red = [1.0f32, 0.0, 0.0, 1.0];
+        call!(gfx.context, CTX_CLEAR_RENDER_TARGET_VIEW, b_rtv => P, &red => *const [f32; 4]; ());
+        call!(gfx.context, CTX_PS_SET_SHADER, sample => P, null::<P>() => *const P, 0u32 => u32; ());
+        call!(gfx.context, CTX_PS_SET_SHADER_RESOURCES, 0u32 => u32, 1u32 => u32, &b_srv => *const P; ());
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        let pixels = gfx.read(a, 8, 8, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 8, 4, 4), [255, 0, 0, 255]);
+        for object in objects
+            .into_iter()
+            .chain([sample, color, b_srv, b_rtv, b, a_rtv, a])
+        {
+            release(object);
+        }
+    }
+}
+
+#[test]
+fn binding_a_view_for_writing_unbinds_it_for_reading() {
+    let gfx = Gfx::new();
+    unsafe {
+        let ps_srv = |context: P| {
+            let mut out = null_mut();
+            call!(context, CTX_PS_GET_SHADER_RESOURCES, 0u32 => u32, 1u32 => u32, &mut out => *mut P; ());
+            if !out.is_null() {
+                release(out);
+            }
+            out
+        };
+        let (texture, rtv) = gfx.target(4, 4, RGBA8);
+        let srv = srv_of(&gfx, texture, None);
+        call!(gfx.context, CTX_PS_SET_SHADER_RESOURCES, 0u32 => u32, 1u32 => u32, &srv => *const P; ());
+        assert_eq!(ps_srv(gfx.context), srv);
+        call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &rtv => *const P, null_mut::<c_void>() => P; ());
+        assert!(
+            ps_srv(gfx.context).is_null(),
+            "binding the target unbinds its view"
+        );
+        call!(gfx.context, CTX_PS_SET_SHADER_RESOURCES, 0u32 => u32, 1u32 => u32, &srv => *const P; ());
+        assert!(
+            ps_srv(gfx.context).is_null(),
+            "a bound target can't be read"
+        );
+        call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 0u32 => u32, null::<P>() => *const P, null_mut::<c_void>() => P; ());
+        call!(gfx.context, CTX_PS_SET_SHADER_RESOURCES, 0u32 => u32, 1u32 => u32, &srv => *const P; ());
+        assert_eq!(ps_srv(gfx.context), srv);
+
+        // Read-only depth can be read while it's bound.
+        let bind = BIND_DEPTH_STENCIL | BIND_SHADER_RESOURCE;
+        let depth = gfx.texture(tex_desc(4, 4, R24G8_TYPELESS, bind, USAGE_DEFAULT, 0), &[]);
+        let depth_srv = srv_of(&gfx, depth, Some(&[46, 4, 0, 1, 0, 0]));
+        let mut read_only = null_mut();
+        let dsv_desc: [u32; 6] = [D24_UNORM_S8_UINT, 3, 1, 0, 0, 0];
+        assert_eq!(
+            call!(gfx.device, DEV_CREATE_DSV, depth => P, &dsv_desc => *const [u32; 6], &mut read_only => *mut P; i32),
+            0
+        );
+        call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 0u32 => u32, null::<P>() => *const P, read_only => P; ());
+        call!(gfx.context, CTX_PS_SET_SHADER_RESOURCES, 0u32 => u32, 1u32 => u32, &depth_srv => *const P; ());
+        assert_eq!(ps_srv(gfx.context), depth_srv);
+        call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 0u32 => u32, null::<P>() => *const P, null_mut::<c_void>() => P; ());
+
+        // The same for compute shaders and their UAVs.
+        let storage = gfx.texture(
+            tex_desc(
+                4,
+                4,
+                RGBA8,
+                BIND_UNORDERED_ACCESS | BIND_SHADER_RESOURCE,
+                USAGE_DEFAULT,
+                0,
+            ),
+            &[],
+        );
+        let storage_srv = srv_of(&gfx, storage, None);
+        let mut uav = null_mut();
+        assert_eq!(
+            call!(gfx.device, DEV_CREATE_UAV, storage => P, null::<c_void>() => *const c_void, &mut uav => *mut P; i32),
+            0
+        );
+        call!(gfx.context, CTX_CS_SET_SHADER_RESOURCES, 0u32 => u32, 1u32 => u32, &storage_srv => *const P; ());
+        call!(gfx.context, CTX_CS_SET_UAVS, 0u32 => u32, 1u32 => u32, &uav => *const P, null::<u32>() => *const u32; ());
+        let mut out = null_mut();
+        call!(gfx.context, CTX_CS_GET_SHADER_RESOURCES, 0u32 => u32, 1u32 => u32, &mut out => *mut P; ());
+        assert!(
+            out.is_null(),
+            "binding the UAV unbinds the compute shader's view"
+        );
+        let none: P = null_mut();
+        call!(gfx.context, CTX_CS_SET_UAVS, 0u32 => u32, 1u32 => u32, &none => *const P, null::<u32>() => *const u32; ());
+        call!(gfx.context, CTX_PS_SET_SHADER_RESOURCES, 0u32 => u32, 1u32 => u32, &none => *const P; ());
+        for object in [
+            uav,
+            storage_srv,
+            storage,
+            read_only,
+            depth_srv,
+            depth,
+            srv,
+            rtv,
+            texture,
+        ] {
+            release(object);
+        }
+    }
+}
+
+#[test]
+fn typed_buffer_views_start_where_metal_cant() {
+    let gfx = Gfx::new();
+    unsafe {
+        let values: Vec<f32> = (0..16).map(|i| i as f32).collect();
+        let input = gfx.buffer(bytes_of(&values), BIND_SHADER_RESOURCE, USAGE_DEFAULT, 0);
+        let output = gfx.buffer_desc(
+            BufferDesc {
+                ByteWidth: 16,
+                Usage: USAGE_DEFAULT,
+                BindFlags: BIND_UNORDERED_ACCESS,
+                CPUAccessFlags: 0,
+                MiscFlags: MISC_BUFFER_STRUCTURED,
+                StructureByteStride: 4,
+            },
+            &[0; 16],
+        );
+        // Element 5 is 20 bytes in, which Metal can't start a texture at.
+        let srv = srv_of(&gfx, input, Some(&[R32_FLOAT, 1, 5, 3, 0, 0]));
+        let uav_desc: [u32; 5] = [0, 1, 0, 4, 0];
+        let mut uav = null_mut();
+        assert_eq!(
+            call!(gfx.device, DEV_CREATE_UAV, output => P, &uav_desc => *const [u32; 5], &mut uav => *mut P; i32),
+            0
+        );
+        // As shaders.rs translates `ld` and `bufinfo` on a typed buffer.
+        let code = "compute cs_main 1 1 1\nbuffer Uav 0 29\nbuffer Sizes 28\n---\n\
+            #include <metal_stdlib>\nusing namespace metal;\n\
+            kernel void cs_main(texture_buffer<float> t0 [[texture(0)]], device uint* u0 [[buffer(29)]],\n\
+                constant uint* sizes [[buffer(28)]]) {\n\
+                u0[0] = uint(t0.read(0u + sizes[0]).x);\n\
+                u0[1] = uint(t0.read(2u + sizes[0]).x);\n\
+                u0[2] = t0.get_width() - sizes[0];\n\
+                u0[3] = 99u;\n\
+            }\n";
+        let cs = gfx.shader(DEV_CREATE_COMPUTE_SHADER, code.as_bytes());
+        call!(gfx.context, CTX_CS_SET_SHADER, cs => P, null::<P>() => *const P, 0u32 => u32; ());
+        call!(gfx.context, CTX_CS_SET_SHADER_RESOURCES, 0u32 => u32, 1u32 => u32, &srv => *const P; ());
+        call!(gfx.context, CTX_CS_SET_UAVS, 0u32 => u32, 1u32 => u32, &uav => *const P, null::<u32>() => *const u32; ());
+        call!(gfx.context, CTX_DISPATCH, 1u32 => u32, 1u32 => u32, 1u32 => u32; ());
+        assert_eq!(gfx.read_buffer(output, 16), [5, 7, 3, 99]);
+        for object in [cs, uav, srv, output, input] {
+            release(object);
+        }
+    }
+}
+
+#[test]
+fn the_immediate_context_lives_as_long_as_its_device() {
+    let gfx = Gfx::new();
+    unsafe {
+        let mut context = null_mut();
+        call!(gfx.device, DEV_GET_IMMEDIATE_CONTEXT, &mut context => *mut P; ());
+        let mut same = null_mut();
+        assert_eq!(
+            call!(context, QUERY_INTERFACE, &IID_IUNKNOWN => *const [u8; 16], &mut same => *mut P; i32),
+            0
+        );
+        assert_eq!(same, context);
+        release(same);
+        release(context);
+        // The game lets go of the device first, and the context keeps it.
+        assert_eq!(release(gfx.device), 1);
+        let mut device = null_mut();
+        call!(gfx.context, CHILD_GET_DEVICE, &mut device => *mut P; ());
+        assert_eq!(device, gfx.device);
+        release(device);
+        assert_eq!(release(gfx.context), 0, "the device is freed");
+    }
+}
+
+#[test]
+fn generate_mips_makes_only_the_views_mips() {
+    let gfx = Gfx::new();
+    unsafe {
+        let colors = [[255u8, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
+        let mips: Vec<Vec<[u8; 4]>> = (0..3).map(|i| vec![colors[i]; 16 >> (2 * i)]).collect();
+        let init: Vec<SubresourceData> = mips
+            .iter()
+            .enumerate()
+            .map(|(i, data)| SubresourceData {
+                pSysMem: data.as_ptr().cast(),
+                SysMemPitch: (16 >> i) as u32,
+                SysMemSlicePitch: 0,
+            })
+            .collect();
+        let mut desc = tex_desc(
+            4,
+            4,
+            RGBA8,
+            BIND_RENDER_TARGET | BIND_SHADER_RESOURCE,
+            USAGE_DEFAULT,
+            0,
+        );
+        desc.MipLevels = 3;
+        desc.MiscFlags = MISC_GENERATE_MIPS;
+        let texture = gfx.texture(desc, &init);
+        // Mips 1 and 2: mip 2 comes from mip 1, and mip 0 stays red.
+        let srv = srv_of(&gfx, texture, Some(&[RGBA8, 4, 1, 2, 0, 0]));
+        call!(gfx.context, CTX_GENERATE_MIPS, srv => P; ());
+        let read = |sub: u32, size: u32| gfx.read_sub(texture, sub, size, size, RGBA8, 4, 1);
+        assert_eq!(pixel(&read(0, 4), 4, 1, 1), colors[0]);
+        assert_eq!(pixel(&read(1, 2), 2, 1, 1), colors[1]);
+        assert_eq!(pixel(&read(2, 1), 1, 0, 0), colors[1]);
+        release(srv);
+        release(texture);
+    }
+}
+
+#[test]
+fn depth_copies_into_color_textures_as_direct3d_lays_them_out() {
+    let gfx = Gfx::new();
+    unsafe {
+        let cases = [
+            (R24G8_TYPELESS, D24_UNORM_S8_UINT, 4),
+            (R32G8X24_TYPELESS, D32_FLOAT_S8X24_UINT, 8),
+            (R32_TYPELESS, D32_FLOAT, 4),
+        ];
+        for (typeless, depth_format, bytes) in cases {
+            let depth = gfx.texture(
+                tex_desc(
+                    4,
+                    4,
+                    typeless,
+                    BIND_DEPTH_STENCIL | BIND_SHADER_RESOURCE,
+                    USAGE_DEFAULT,
+                    0,
+                ),
+                &[],
+            );
+            let dsv_desc: [u32; 6] = [depth_format, 3, 0, 0, 0, 0];
+            let mut dsv = null_mut();
+            assert_eq!(
+                call!(gfx.device, DEV_CREATE_DSV, depth => P, &dsv_desc => *const [u32; 6], &mut dsv => *mut P; i32),
+                0
+            );
+            call!(gfx.context, CTX_CLEAR_DEPTH_STENCIL_VIEW, dsv => P, 3u32 => u32, 0.25f32 => f32, 9u8 => u8; ());
+            // A plain texture of the same typeless format, which isn't depth.
+            let color = gfx.texture(
+                tex_desc(4, 4, typeless, BIND_SHADER_RESOURCE, USAGE_DEFAULT, 0),
+                &[],
+            );
+            call!(gfx.context, CTX_COPY_RESOURCE, color => P, depth => P; ());
+            let pixels = gfx.read(color, 4, 4, typeless, bytes);
+            let word = |i: usize| {
+                let at = 5 * bytes + i * 4;
+                u32::from_le_bytes([pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]])
+            };
+            match typeless {
+                R24G8_TYPELESS => {
+                    assert_eq!(word(0) >> 24, 9, "stencil {:x}", word(0));
+                    let unorm = word(0) & 0xffffff;
+                    assert!((unorm as f32 / 16777215.0 - 0.25).abs() < 1e-6, "{unorm:x}");
+                }
+                R32G8X24_TYPELESS => assert_eq!((f32::from_bits(word(0)), word(1)), (0.25, 9)),
+                _ => assert_eq!(f32::from_bits(word(0)), 0.25),
+            }
+            for object in [color, dsv, depth] {
+                release(object);
+            }
+        }
+    }
+}
+
+#[test]
+fn vertex_buffers_move_out_of_the_way_of_shader_buffers() {
+    // A shader whose own buffers take the slot vertex buffer 0 usually
+    // gets, as one with many raw and structured buffers would.
+    let code = format!(
+        "vertex vs_busy\nPOSITION 0 0\nCOLOR 0 1\nbuffer Resource 0 16\nbuffer Resource 1 17\n---\n{COMMON}\
+         struct In {{ float4 position [[attribute(0)]]; float4 color [[attribute(1)]]; }};\n\
+         vertex Out vs_busy(In input [[stage_in]]) {{ Out o; o.position = input.position; o.color = input.color; return o; }}\n"
+    )
+    .into_bytes();
+    let gfx = Gfx::new();
+    let drawn = draw_quad(&gfx, &code, [c"POSITION", c"COLOR"], &color_shader());
+    assert_eq!(drawn, GREEN);
 }

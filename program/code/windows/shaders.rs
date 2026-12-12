@@ -73,13 +73,13 @@ pub enum Stage {
 /// Constant buffer `bN` is Metal buffer `CONSTANT_BUFFERS + N`, texture or
 /// typed buffer `tN` is Metal texture `N`, sampler `sN` is Metal sampler `N`,
 /// and UAV `uN` is Metal texture or buffer `UAVS + N`. Vertex buffer slot `N`
-/// is Metal buffer `VERTEX_BUFFERS + N`.
+/// is usually Metal buffer `VERTEX_BUFFERS + N`.
 ///
 /// Metal has only 31 buffer slots, so `UAVS + N` is only for UAV textures and
 /// typed buffers. Raw and structured buffers (`ByteAddressBuffer`,
 /// `StructuredBuffer` and their RW versions) are Metal buffers, and
 /// [`Translated::buffers`] says which slot each one uses. Those slots count
-/// down from 30, so vertex buffers must stay below them.
+/// down from 30, and d3d11.rs moves vertex buffers out of their way.
 pub const CONSTANT_BUFFERS: u32 = 0;
 pub const VERTEX_BUFFERS: u32 = 16;
 pub const UAVS: u32 = 64;
@@ -161,6 +161,11 @@ pub enum Buffer {
     /// The size in bytes of each raw and structured buffer, as 256 `uint`s:
     /// `tN`'s at N and `uN`'s at 128 + N. Reads past the end give 0 and
     /// writes past it do nothing, as in Direct3D.
+    ///
+    /// For typed buffers, which are Metal textures, the same place has how
+    /// many elements the texture starts before the view's first one, as
+    /// Metal can only start them at aligned offsets. Shaders add it to
+    /// each element they read or write.
     Sizes,
     /// A [`StageParams`].
     Params,
@@ -1529,8 +1534,8 @@ impl<'a> Generator<'a> {
         for &buffer in stage_buffers {
             self.allocate(buffer)?;
         }
-        let untyped = |r: &Resource| r.kind != Kind::Typed;
-        if self.resources.values().any(untyped) || self.uavs.values().any(untyped) {
+        let needs_sizes = |r: &Resource| r.kind != Kind::Typed || r.dimension == 1;
+        if self.resources.values().any(needs_sizes) || self.uavs.values().any(needs_sizes) {
             self.allocate(Buffer::Sizes)?;
         }
         let mut params = Vec::new();
@@ -3062,6 +3067,21 @@ impl Generator<'_> {
                 // Metal can only wait for the whole group, in kernels.
                 if ins.controls & 1 != 0 && self.stage == Stage::Compute {
                     self.line(format!("threadgroup_barrier({});", flags.join(" | ")));
+                } else if ins.controls & 14 != 0 {
+                    // Only a fence, which Metal has from version 3.2 (macOS
+                    // 15), in every kind of function. Older versions have
+                    // nothing to order memory outside a barrier.
+                    let group = self.stage == Stage::Compute && ins.controls & 8 == 0;
+                    let scope = match group {
+                        true => "thread_scope_threadgroup",
+                        false => "thread_scope_device",
+                    };
+                    self.line("#if __METAL_VERSION__ >= 320");
+                    self.line(format!(
+                        "atomic_thread_fence({}, memory_order_seq_cst, {scope});",
+                        flags.join(" | ")
+                    ));
+                    self.line("#endif");
                 }
                 Ok(())
             }
@@ -3113,6 +3133,17 @@ impl Generator<'_> {
             .get(&o.index(0))
             .cloned()
             .ok_or_else(|| format!("{:?} {} isn't declared", o.file, o.index(0)))
+    }
+
+    /// For a typed buffer, how many elements its Metal texture starts
+    /// before the view does, from [`Buffer::Sizes`].
+    fn buffer_skip(&self, o: &Operand) -> Result<Option<String>, String> {
+        let texture = self.texture(o)?;
+        if texture.kind != Kind::Typed || texture.dimension != 1 {
+            return Ok(None);
+        }
+        let at = if o.file == File::Uav { 128 } else { 0 } + o.index(0);
+        Ok(Some(format!("sizes[{at}]")))
     }
 
     fn texture_name(o: &Operand) -> String {
@@ -3267,6 +3298,9 @@ impl Generator<'_> {
         }
         let name = Self::texture_name(&o[2]);
         let (mut coordinates, array) = self.coordinates(texture.dimension, &o[1], Ty::U)?;
+        if let Some(skip) = self.buffer_skip(&o[2])? {
+            coordinates = format!("({coordinates} + {skip})");
+        }
         let mut arguments = Vec::new();
         if let Some(offset) = self.offset(ins, texture.dimension) {
             let n = if texture.dimension == 5 { 3 } else { 2 };
@@ -3412,7 +3446,10 @@ impl Generator<'_> {
         let o = &ins.operands;
         let buffer = self.texture(&o[1])?;
         let value = match buffer.kind {
-            Kind::Typed => format!("{}.get_width()", Self::texture_name(&o[1])),
+            Kind::Typed => {
+                let skip = self.buffer_skip(&o[1])?.unwrap_or_else(|| "0u".into());
+                format!("({}.get_width() - {skip})", Self::texture_name(&o[1]))
+            }
             kind => {
                 let at = if o[1].file == File::Uav { 128 } else { 0 } + o[1].index(0);
                 match kind {
@@ -3539,9 +3576,14 @@ impl Generator<'_> {
         Ok(())
     }
 
-    /// Coordinates and array index of a typed UAV, as Metal's arguments.
-    fn uav_coordinates(&mut self, uav: &Resource, o: &Operand) -> Result<String, String> {
-        let (coordinates, array) = self.coordinates(uav.dimension, o, Ty::U)?;
+    /// Coordinates and array index in `target`, a typed UAV, from the
+    /// address operand `o`, as Metal's arguments.
+    fn uav_coordinates(&mut self, target: &Operand, o: &Operand) -> Result<String, String> {
+        let uav = self.texture(target)?;
+        let (mut coordinates, array) = self.coordinates(uav.dimension, o, Ty::U)?;
+        if let Some(skip) = self.buffer_skip(target)? {
+            coordinates = format!("({coordinates} + {skip})");
+        }
         Ok(match array {
             Some(array) => format!("{coordinates}, {array}"),
             None => coordinates,
@@ -3551,7 +3593,7 @@ impl Generator<'_> {
     fn load_uav(&mut self, ins: &Instruction) -> Result<(), String> {
         let o = &ins.operands;
         let uav = self.texture(&o[2])?;
-        let coordinates = self.uav_coordinates(&uav, &o[1])?;
+        let coordinates = self.uav_coordinates(&o[2], &o[1])?;
         let call = format!("{}.read({coordinates})", Self::texture_name(&o[2]));
         let value = self.texel(&call, &o[2], &o[0]);
         self.store(&o[0], &value, uav.ty, false)
@@ -3560,7 +3602,7 @@ impl Generator<'_> {
     fn store_uav(&mut self, ins: &Instruction) -> Result<(), String> {
         let o = &ins.operands;
         let uav = self.texture(&o[0])?;
-        let coordinates = self.uav_coordinates(&uav, &o[1])?;
+        let coordinates = self.uav_coordinates(&o[0], &o[1])?;
         let value = self.src(&o[2], &[0, 1, 2, 3], uav.ty)?;
         self.line(format!(
             "{}.write({value}, {coordinates});",
@@ -3613,7 +3655,7 @@ impl Generator<'_> {
         if typed {
             // Texture atomics need Metal Shading Language 3.1.
             let uav = self.texture(target)?;
-            let coordinates = self.uav_coordinates(&uav, &o[address_at])?;
+            let coordinates = self.uav_coordinates(target, &o[address_at])?;
             let name = Self::texture_name(target);
             let call = match operation {
                 "exchange" => format!("{name}.atomic_exchange({coordinates}, {})", values[0]),
@@ -3647,7 +3689,16 @@ impl Generator<'_> {
                 _ => self.texture(target)?.kind == Kind::Structured,
             };
             let (name, length, stride) = self.buffer_of(target)?;
-            let address = self.address(ins, address_at, structured, stride)?;
+            // An atomic's address is one operand: the byte, or for
+            // structured buffers the structure in x and the byte in y.
+            let address = match structured {
+                false => format!("({} >> 2u)", self.src(&o[address_at], &[0], Ty::U)?),
+                true => format!(
+                    "(({} * {stride}u + {}) >> 2u)",
+                    self.src(&o[address_at], &[0], Ty::U)?,
+                    self.src(&o[address_at], &[1], Ty::U)?
+                ),
+            };
             let space = if target.file == File::GroupShared {
                 "threadgroup"
             } else {
