@@ -11,13 +11,14 @@ pub mod objc;
 pub mod windows;
 
 use std::fmt::Display;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, Write};
 use std::iter::Peekable;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{self, Command};
 use std::str::Chars;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 use std::{env, fs, thread};
 
@@ -267,14 +268,16 @@ fn set_up(
 
     paths.show("[3/3] Setting up Steam...");
     quit_steam(paths)?;
-    // Only what's in the list the user approved.
-    if needs_windows_setting {
-        force_windows(paths)?;
-        paths.show("      Set Steam to act like it's on Windows");
-    }
+    // Only what's in the list the user approved. The Windows setting changes
+    // all of Steam, so it's last: if anything before it fails, Steam is left
+    // acting like it's on a Mac.
     if needs_launcher {
         set_up_launcher(paths)?;
         paths.show("      Set Just Cause 3 to start with justOnMac");
+    }
+    if needs_windows_setting {
+        force_windows(paths)?;
+        paths.show("      Set Steam to act like it's on Windows");
     }
     if shortcut_opens_game(&paths.shortcut) {
         paths.show("      The shortcut in Applications starts the game too");
@@ -297,10 +300,10 @@ fn changes(
 - Set Steam to act like it's on Windows, so it can download and update
   Just Cause 3, which only has a Windows version. Steam then treats all your
   games as Windows games, so Mac games may not update, and Steam may not
-  update itself, until you remove the setting. If the setting file exists, it
-  will be backed up here first:
+  update itself, until you remove the setting. The setting file is backed up
+  here first:
   {}",
-            paths.backups().join("steam_dev.cfg").display()
+            windows_backup(paths).display()
         );
     }
     if needs_rosetta {
@@ -312,8 +315,13 @@ fn changes(
     if needs_launcher {
         changes += "
 - Add a copy of justOnMac to Steam, or update it, and set Just Cause 3's
-  launch options to start the game with it. Any launch options you've added
-  are kept.";
+  launch options to start the game with it, for every Steam account on this
+  Mac. Any launch options you've added are kept.";
+        if has_old_tools(paths) {
+            changes += "
+- Stop Steam from starting games with Bridgeplay or with justOnMac as a
+  compatibility tool, as older versions of justOnMac set it up to.";
+        }
     }
     changes
 }
@@ -364,26 +372,40 @@ pub fn start_game(paths: &Paths) -> Result<()> {
 }
 
 /// Keeps other copies of this program from making changes until it's dropped.
-pub struct Lock(File);
+pub struct Lock(Vec<File>);
 
 impl Drop for Lock {
     fn drop(&mut self) {
         // Closing the file isn't always enough. Another program that's just
         // starting can briefly share it, which would keep it locked.
-        let _ = self.0.unlock();
+        for file in &self.0 {
+            let _ = file.unlock();
+        }
     }
 }
 
 /// Stops two copies of this program from making changes at the same time.
+/// Copies in different folders, such as a download and one built in the
+/// project, have different program folders but change the same Steam, so
+/// Steam's folder is locked too. Locking the folder itself adds nothing to
+/// it.
 pub fn lock(paths: &Paths) -> Result<Lock> {
     let path = paths.program_dir.join(".lock");
     // A downloaded copy doesn't have a program folder until its first run.
     let file = fs::create_dir_all(&paths.program_dir)
         .and_then(|()| File::create(&path))
         .map_err(|error| failed("create", &path, error))?;
-    file.try_lock()
-        .map_err(|_| "justOnMac is already running. Let it finish first.")?;
-    Ok(Lock(file))
+    let mut files = vec![file];
+    if paths.steam_dir.is_dir() {
+        let steam = File::open(&paths.steam_dir)
+            .map_err(|error| failed("open", &paths.steam_dir, error))?;
+        files.push(steam);
+    }
+    for file in &files {
+        file.try_lock()
+            .map_err(|_| "justOnMac is already running. Let it finish first.")?;
+    }
+    Ok(Lock(files))
 }
 
 /// The user accepts Rosetta's license when they approve the setup.
@@ -565,10 +587,19 @@ pub fn local_configs(paths: &Paths) -> Vec<PathBuf> {
     found
 }
 
+/// Steam's own settings, which include the compatibility tool each game
+/// uses.
+fn steam_config(paths: &Paths) -> PathBuf {
+    paths.steam_dir.join("config/config.vdf")
+}
+
+/// The start of the names of Bridgeplay's compatibility tools.
+const BRIDGEPLAY_TOOLS: &str = "bridgeplay-proton-";
+
 /// The launcher is a copy of this program, so it needs replacing after an
 /// update. This compares their versions because the app and the Terminal
 /// version are signed differently. Every account's launch options must
-/// start the game with it.
+/// start the game with it, and Steam mustn't start it with an old tool.
 pub fn launcher_is_set_up(paths: &Paths) -> bool {
     let run = paths.launcher();
     let Some(folder) = run.parent() else {
@@ -577,18 +608,56 @@ pub fn launcher_is_set_up(paths: &Paths) -> bool {
     let same = |name: &str, text: &str| {
         fs::read_to_string(folder.join(name)).is_ok_and(|saved| saved == text)
     };
-    let configs = local_configs(paths);
     same("toolmanifest.vdf", LAUNCHER_MANIFEST)
         && same("compatibilitytool.vdf", &launcher_description())
         && same("version", env!("CARGO_PKG_VERSION"))
         && run.is_file()
-        && !configs.is_empty()
-        && configs.iter().all(|path| {
-            read_file(path)
-                .ok()
-                .flatten()
-                .is_some_and(|config| with_launch_option(&config, &run) == Ok(None))
-        })
+        && !local_configs(paths).is_empty()
+        && settings_changes(paths, &run).is_ok_and(|changes| changes.is_empty())
+}
+
+/// Whether Steam is set to start games with a tool that older versions set
+/// up.
+fn has_old_tools(paths: &Paths) -> bool {
+    read_file(&steam_config(paths))
+        .ok()
+        .flatten()
+        .is_some_and(|config| without_old_tools(&config).is_ok_and(|changed| changed.is_some()))
+}
+
+/// A change to one of Steam's settings files, checked but not saved yet.
+struct SettingsChange {
+    path: PathBuf,
+    before: String,
+    after: String,
+}
+
+/// Every change the launcher needs in Steam's settings. Checks all of them
+/// before any is saved, so a file that can't be read or understood stops
+/// setup before it changes anything.
+fn settings_changes(paths: &Paths, run: &Path) -> Result<Vec<SettingsChange>> {
+    let mut changes = Vec::new();
+    for path in local_configs(paths) {
+        let before = read_file(&path)?.ok_or_else(|| bad_file(&path, "it is missing"))?;
+        if let Some(after) = with_launch_option(&before, run).map_err(|why| bad_file(&path, why))? {
+            changes.push(SettingsChange {
+                path,
+                before,
+                after,
+            });
+        }
+    }
+    let path = steam_config(paths);
+    if let Some(before) = read_file(&path)?
+        && let Some(after) = without_old_tools(&before).map_err(|why| bad_file(&path, why))?
+    {
+        changes.push(SettingsChange {
+            path,
+            before,
+            after,
+        });
+    }
+    Ok(changes)
 }
 
 fn launcher_description() -> String {
@@ -611,23 +680,29 @@ fn launcher_description() -> String {
 }
 
 /// Adds the launcher to Steam, then sets every account's launch options to
-/// start the game with it. Steam must be closed, because it replaces its
-/// settings when it closes.
+/// start the game with it, and stops Steam from starting it with the
+/// compatibility tools that older versions set up. Steam must be closed,
+/// because it replaces its settings when it closes.
 pub fn set_up_launcher(paths: &Paths) -> Result<()> {
     if steam_is_running(paths)? {
         return Err("Steam was opened during setup. Quit it, then run this again.".into());
     }
     let run = paths.launcher();
+    let changes = settings_changes(paths, &run)?;
     let folder = run.parent().unwrap_or(&paths.steam_dir).to_path_buf();
     // Write a new file instead of copying this one, so it doesn't keep the
     // download's details. Use another name first, in case this is interrupted.
     let install = || {
         let program = fs::read(env::current_exe()?)?;
         fs::create_dir_all(&folder)?;
-        let partial = folder.join("run.partial");
-        fs::write(&partial, program)?;
-        fs::set_permissions(&partial, fs::Permissions::from_mode(0o755))?;
-        fs::rename(&partial, &run)?;
+        let partial = partial_path(&run);
+        let saved = fs::write(&partial, program)
+            .and_then(|()| fs::set_permissions(&partial, fs::Permissions::from_mode(0o755)))
+            .and_then(|()| fs::rename(&partial, &run));
+        if saved.is_err() {
+            let _ = fs::remove_file(&partial);
+        }
+        saved?;
         write_file(&folder.join("version"), env!("CARGO_PKG_VERSION"))?;
         write_file(&folder.join("toolmanifest.vdf"), LAUNCHER_MANIFEST)?;
         write_file(
@@ -641,31 +716,41 @@ pub fn set_up_launcher(paths: &Paths) -> Result<()> {
         let _ = fs::remove_file(folder.join(old));
     }
 
-    for path in local_configs(paths) {
-        set_launch_option(paths, &path, &run)?;
+    for change in &changes {
+        save_settings(paths, change)?;
     }
     Ok(())
 }
 
-/// Changes one account's launch options. This file has the account's
-/// settings, so it's never copied anywhere else.
-fn set_launch_option(paths: &Paths, path: &Path, run: &Path) -> Result<()> {
-    let config = read_file(path)?.ok_or_else(|| bad_file(path, "it is missing"))?;
-    let Some(changed) =
-        with_launch_option(&config, run).map_err(|reason| bad_file(path, reason))?
-    else {
-        return Ok(());
-    };
+/// Saves one of Steam's settings files. These have the accounts' settings,
+/// and config.vdf can include sign-in details, so they're never copied
+/// anywhere else.
+fn save_settings(paths: &Paths, change: &SettingsChange) -> Result<()> {
+    let SettingsChange {
+        path,
+        before,
+        after,
+    } = change;
     let mode = fs::metadata(path).map(|file| file.permissions());
-    let partial = path.with_extension("partial");
+    // A name of its own, so another program can't change it.
+    let partial = partial_path(path);
     let save = || {
-        fs::write(&partial, "")?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&partial)?;
         fs::set_permissions(&partial, mode?)?;
-        fs::write(&partial, &changed)?;
+        file.write_all(after.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        if fs::read_to_string(&partial)? != *after {
+            return Err(io::Error::other("it changed while it was being saved"));
+        }
         // Check again just before replacing it. If Steam changed its
         // settings, keep them.
         if steam_is_running(paths).unwrap_or(true)
-            || read_file(path).ok().flatten() != Some(config.clone())
+            || read_file(path).ok().flatten() != Some(before.clone())
         {
             return Err(io::Error::other(
                 "Steam was opened during setup. Quit it, then run this again.",
@@ -683,10 +768,20 @@ fn set_launch_option(paths: &Paths, path: &Path, run: &Path) -> Result<()> {
 /// own options. `%command%` is the game, which Steam replaces.
 pub fn launch_option(old: &str, run: &Path) -> String {
     let ours = shell_quote(&run.to_string_lossy());
-    if old.contains(&ours) {
-        return old.to_owned();
+    let mut kept = without_old_option(old);
+    // Ours must come just before the game, or Steam doesn't start the game
+    // with it. If it's anywhere else, such as after `%command%` was removed,
+    // it's moved there.
+    if kept.contains(&format!("{ours} %command%")) {
+        return kept;
     }
-    let kept = without_old_option(old);
+    while let Some(at) = kept.find(&ours) {
+        let end = at + ours.len();
+        let end = kept[end..]
+            .find(|c: char| !c.is_whitespace())
+            .map_or(kept.len(), |next| end + next);
+        kept.replace_range(at..end, "");
+    }
     let kept = kept.trim();
     match kept.find("%command%") {
         Some(at) => format!("{}{ours} {}", &kept[..at], &kept[at..]),
@@ -829,6 +924,104 @@ fn with_value(vdf: Vdf, keys: &[&str], value: &str) -> Vdf {
     Vdf::Block(entries)
 }
 
+// ---- Compatibility tools that older versions set up ----
+
+/// Where Steam keeps the compatibility tool for each game, in config.vdf.
+const TOOL_MAPPING: [&str; 5] = [
+    "InstallConfigStore",
+    "Software",
+    "Valve",
+    "Steam",
+    "CompatToolMapping",
+];
+
+/// Whether Steam must stop starting `game` with `tool`. Older versions of
+/// justOnMac set up Bridgeplay's tools, which Bridgeplay used as the default
+/// for every Windows game ("0"), and the launcher as this game's tool. The
+/// launch option starts the game now, and the README says to delete those
+/// tools, so Steam mustn't look for them.
+fn is_old_tool(game: &str, tool: &str) -> bool {
+    tool.starts_with(BRIDGEPLAY_TOOLS) || (game == GAME_ID && tool == LAUNCHER_TOOL)
+}
+
+fn is_old_entry((game, tool): &(String, Vdf)) -> bool {
+    tool.text("name")
+        .is_some_and(|name| is_old_tool(game, name))
+}
+
+/// Removes only the entries in Steam's settings that start games with the
+/// tools that older versions set up, and leaves the rest exactly the same.
+/// Checks the result before returning it. Returns `None` if there are none.
+pub fn without_old_tools(config: &str) -> Result<Option<String>> {
+    // Most Steams have never had them, so their settings needn't be read.
+    if !config.contains(BRIDGEPLAY_TOOLS) && !config.contains(LAUNCHER_TOOL) {
+        return Ok(None);
+    }
+    let before = parse_vdf(config)?;
+    let mut found = Some(&before);
+    for key in TOOL_MAPPING {
+        found = found.and_then(|block| block.get(key));
+    }
+    match found {
+        Some(Vdf::Block(entries)) if entries.iter().any(is_old_entry) => {}
+        Some(Vdf::Text(_)) => return Err("\"CompatToolMapping\" is not a block".into()),
+        _ => return Ok(None),
+    }
+
+    let tokens = vdf_tokens(config)?;
+    let mut at = 0;
+    for key in TOOL_MAPPING {
+        match find_entry(&tokens, at, key) {
+            Some(value) if matches!(tokens[value], Token::Open(_)) => at = value + 1,
+            _ => return Err(format!("{key:?} is not where Steam keeps it")),
+        }
+    }
+    // Each entry runs from the space before its key to its closing brace.
+    let mut remove = Vec::new();
+    while let Some(Token::Text { start, text, .. }) = tokens.get(at) {
+        let value = at + 1;
+        let next = skip_value(&tokens, value).ok_or("\"CompatToolMapping\" is not closed")?;
+        if let (Token::Open(_), Token::Close(end)) = (&tokens[value], &tokens[next - 1]) {
+            let name = find_entry(&tokens, value + 1, "name").map(|name| &tokens[name]);
+            if let Some(Token::Text { text: tool, .. }) = name
+                && is_old_tool(text, tool)
+            {
+                remove.push(config[..*start].trim_end().len()..end + 1);
+            }
+        }
+        at = next;
+    }
+    let mut changed = config.to_owned();
+    for range in remove.into_iter().rev() {
+        changed.replace_range(range, "");
+    }
+    let expected = without_entries(before, &TOOL_MAPPING);
+    if parse_vdf(&changed).ok() != Some(expected) {
+        return Err("the old compatibility tools couldn't be removed safely".into());
+    }
+    Ok(Some(changed))
+}
+
+/// `vdf` without the old tools' entries in the block at `keys`, as
+/// `without_old_tools` changes the text.
+fn without_entries(vdf: Vdf, keys: &[&str]) -> Vdf {
+    let Vdf::Block(mut entries) = vdf else {
+        return vdf;
+    };
+    let Some((key, rest)) = keys.split_first() else {
+        entries.retain(|entry| !is_old_entry(entry));
+        return Vdf::Block(entries);
+    };
+    if let Some(at) = entries
+        .iter()
+        .position(|(name, _)| name.eq_ignore_ascii_case(key))
+    {
+        let (name, inner) = entries.remove(at);
+        entries.insert(at, (name, without_entries(inner, rest)));
+    }
+    Vdf::Block(entries)
+}
+
 // ---- Steam's Windows setting ----
 
 /// The line in steam_dev.cfg that makes Steam act like it's on Windows.
@@ -842,9 +1035,18 @@ fn has_windows_setting(paths: &Paths) -> Result<bool> {
         .any(|line| line.split_whitespace().eq(FORCE_WINDOWS)))
 }
 
+/// The file from just before setup last added the Windows setting. It's
+/// empty if there was no file. It only exists if setup added the setting.
+/// Versions before v0.6.0 removed the setting instead, and their backup,
+/// backups/steam_dev.cfg, is the file from before they removed it.
+pub fn windows_backup(paths: &Paths) -> PathBuf {
+    paths.backups().join("steam_dev-before-windows.cfg")
+}
+
 /// Makes Steam act like it's on Windows, so it downloads and updates the
 /// Windows version of the game, and starts it from the Play button. Steam
-/// only reads this when it opens. Saves the original file first.
+/// only reads this when it opens. Saves the original file first, replacing
+/// any older backup, because the setting was removed since then.
 pub fn force_windows(paths: &Paths) -> Result<()> {
     if has_windows_setting(paths)? {
         return Ok(());
@@ -854,14 +1056,10 @@ pub fn force_windows(paths: &Paths) -> Result<()> {
     }
     let path = steam_dev_cfg(paths);
     let original = read_file(&path)?;
-    let backup = paths.backups().join("steam_dev.cfg");
-    if let Some(original) = &original
-        && !backup.exists()
-    {
-        fs::create_dir_all(paths.backups())
-            .and_then(|()| write_file(&backup, original))
-            .map_err(|error| failed("save", &backup, error))?;
-    }
+    let backup = windows_backup(paths);
+    fs::create_dir_all(paths.backups())
+        .and_then(|()| write_file(&backup, original.as_deref().unwrap_or_default()))
+        .map_err(|error| failed("save", &backup, error))?;
     let mut text = original.unwrap_or_default();
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
@@ -1000,7 +1198,7 @@ enum Token {
         text: String,
     },
     Open(usize),
-    Close,
+    Close(usize),
 }
 
 /// Splits a file that `parse_vdf` reads into its tokens.
@@ -1011,7 +1209,7 @@ fn vdf_tokens(input: &str) -> Result<Vec<Token>> {
         match c {
             c if c.is_whitespace() => {}
             '{' => tokens.push(Token::Open(at)),
-            '}' => tokens.push(Token::Close),
+            '}' => tokens.push(Token::Close(at)),
             '"' => {
                 let mut text = String::new();
                 let end = loop {
@@ -1051,25 +1249,30 @@ fn find_entry(tokens: &[Token], mut at: usize, key: &str) -> Option<usize> {
         if text.eq_ignore_ascii_case(key) {
             return Some(value);
         }
-        at = match tokens.get(value)? {
-            Token::Text { .. } => value + 1,
-            Token::Open(_) => {
-                let mut depth = 0;
-                let mut next = value;
-                loop {
-                    match tokens.get(next)? {
-                        Token::Open(_) => depth += 1,
-                        Token::Close => depth -= 1,
-                        Token::Text { .. } => {}
-                    }
-                    next += 1;
-                    if depth == 0 {
-                        break next;
-                    }
+        at = skip_value(tokens, value)?;
+    }
+}
+
+/// The index of the token just after the value at token `value`.
+fn skip_value(tokens: &[Token], value: usize) -> Option<usize> {
+    match tokens.get(value)? {
+        Token::Text { .. } => Some(value + 1),
+        Token::Open(_) => {
+            let mut depth = 0;
+            let mut next = value;
+            loop {
+                match tokens.get(next)? {
+                    Token::Open(_) => depth += 1,
+                    Token::Close(_) => depth -= 1,
+                    Token::Text { .. } => {}
+                }
+                next += 1;
+                if depth == 0 {
+                    return Some(next);
                 }
             }
-            Token::Close => return None,
-        };
+        }
+        Token::Close(_) => None,
     }
 }
 
@@ -1099,9 +1302,22 @@ fn read_file(path: &Path) -> Result<Option<String>> {
 /// Writes a new file, then swaps it into place, so being interrupted can't
 /// leave `path` half-written.
 fn write_file(path: &Path, text: &str) -> io::Result<()> {
-    let partial = path.with_extension("partial");
-    fs::write(&partial, text)?;
-    fs::rename(&partial, path)
+    let partial = partial_path(path);
+    let saved = fs::write(&partial, text).and_then(|()| fs::rename(&partial, path));
+    if saved.is_err() {
+        let _ = fs::remove_file(&partial);
+    }
+    saved
+}
+
+/// A hidden name next to `path`, for a new file before it replaces `path`.
+/// It's this program's own, so another copy can't write to it at the same
+/// time.
+fn partial_path(path: &Path) -> PathBuf {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    path.with_file_name(format!(".{name}.justonmac-{}-{id}", process::id()))
 }
 
 /// Runs a command and returns what it prints, or its error message.

@@ -401,15 +401,17 @@ fn rejects_unsafe_names_from_steam() {
 #[test]
 fn adds_the_windows_setting_and_keeps_the_rest() {
     let mac = FakeMac::new();
-    let backup = mac.paths.backups().join("steam_dev.cfg");
+    let backup = windows_backup(&mac.paths);
 
-    // Without a file, there's nothing to back up.
+    // Without a file, the backup is empty, so it still shows that setup
+    // added the setting.
     force_windows(&mac.paths).unwrap();
     assert_eq!(fs::read_to_string(mac.dev_cfg()).unwrap(), FORCE_WINDOWS);
-    assert!(!backup.exists());
+    assert_eq!(fs::read_to_string(&backup).unwrap(), "");
     // Adding it again changes nothing.
     force_windows(&mac.paths).unwrap();
     assert_eq!(fs::read_to_string(mac.dev_cfg()).unwrap(), FORCE_WINDOWS);
+    assert_eq!(fs::read_to_string(&backup).unwrap(), "");
 
     let original = "@first 1\n@last 2";
     write(&mac.dev_cfg(), original);
@@ -418,13 +420,41 @@ fn adds_the_windows_setting_and_keeps_the_rest() {
     assert_eq!(changed, format!("{original}\n{FORCE_WINDOWS}"));
     assert_eq!(fs::read_to_string(&backup).unwrap(), original);
 
-    // The first backup is kept, and no temporary files are left behind.
+    // If the setting is removed and added again, the backup is the file from
+    // just before. No temporary files are left behind.
     write(&mac.dev_cfg(), "@other 3\n");
     force_windows(&mac.paths).unwrap();
-    assert_eq!(fs::read_to_string(&backup).unwrap(), original);
+    assert_eq!(fs::read_to_string(&backup).unwrap(), "@other 3\n");
     let saved = fs::read_dir(mac.paths.backups()).unwrap().count();
     let steam = fs::read_dir(mac.dev_cfg().parent().unwrap());
     assert_eq!((saved, steam.unwrap().count()), (1, 1));
+}
+
+#[test]
+fn backs_up_the_windows_setting_only_when_it_adds_it() {
+    // Versions before v0.6.0 removed the setting, and backed up the file
+    // with it. That backup isn't the file from before this setup.
+    let mac = FakeMac::new();
+    let older = mac.paths.backups().join("steam_dev.cfg");
+    write(&older, &format!("@first 1\n{FORCE_WINDOWS}"));
+    write(&mac.dev_cfg(), "@first 1\n");
+    force_windows(&mac.paths).unwrap();
+    assert_eq!(
+        fs::read_to_string(windows_backup(&mac.paths)).unwrap(),
+        "@first 1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&older).unwrap(),
+        format!("@first 1\n{FORCE_WINDOWS}")
+    );
+
+    // If the user already had the setting, there's no backup, so the README
+    // doesn't say to remove it.
+    let mac = FakeMac::new();
+    write(&mac.dev_cfg(), FORCE_WINDOWS);
+    install_game(mac.steam());
+    install(&mac.paths, |_| Ok(())).unwrap();
+    assert!(!windows_backup(&mac.paths).exists());
 }
 
 #[test]
@@ -474,6 +504,29 @@ fn starts_the_game_with_the_launcher_and_keeps_the_users_options() {
         assert_eq!(launch_option(old, run), new, "{old:?}");
         // Already set, so it's the same.
         assert_eq!(launch_option(&new, run), new);
+        // The README's undo removes only our path, which leaves the user's
+        // options and the game.
+        let undone = new.replacen(&format!("{ours} "), "", 1);
+        assert!(undone.contains("%command%"), "{undone:?}");
+        assert!(!undone.contains("run"), "{undone:?}");
+        assert_eq!(launch_option(&undone, run), new);
+    }
+    // Without `%command%` just after it, Steam wouldn't start the game with
+    // it, so it's moved there.
+    for (broken, fixed) in [
+        (ours.to_owned(), format!("{ours} %command%")),
+        (format!("{ours} -x"), format!("{ours} %command% -x")),
+        (format!("A=1 {ours}"), format!("{ours} %command% A=1")),
+        (
+            format!("%command% {ours} -x"),
+            format!("{ours} %command% -x"),
+        ),
+        (
+            format!("A=1 {ours} B=2 %command%"),
+            format!("A=1 B=2 {ours} %command%"),
+        ),
+    ] {
+        assert_eq!(launch_option(&broken, run), fixed, "{broken:?}");
     }
     // The shell sees only the path.
     let odd = Path::new("/a \"b\" $c `d` \\e/run");
@@ -602,6 +655,95 @@ fn sets_up_the_launcher_for_every_account_and_replaces_old_versions() {
     // If the user removes the launch option, it's needed again.
     write(&config, LOCAL_CONFIG);
     assert!(!launcher_is_set_up(&mac.paths));
+
+    // Also if `%command%` is removed from it, so the game wouldn't start.
+    set_up_launcher(&mac.paths).unwrap();
+    let ours = format!("\\\"{}\\\"", mac.paths.launcher().display());
+    let broken = fs::read_to_string(&config)
+        .unwrap()
+        .replace(&format!("{ours} %command%"), &ours);
+    write(&config, &broken);
+    assert!(!launcher_is_set_up(&mac.paths));
+    set_up_launcher(&mac.paths).unwrap();
+    assert_eq!(mac.launch_options("1234"), Some(mac.our_option()));
+    assert!(launcher_is_set_up(&mac.paths));
+}
+
+/// Steam's settings, shaped like Steam's, with the tools that older versions
+/// set up and one the user chose for another game.
+const STEAM_CONFIG: &str = "\"InstallConfigStore\"\n{\n\t\"Software\"\n\t{\n\t\t\"Valve\"\n\t\t{\n\
+\t\t\t\"Steam\"\n\t\t\t{\n\t\t\t\t\"Accounts\"\n\t\t\t\t{\n\t\t\t\t}\n\
+\t\t\t\t\"CompatToolMapping\"\n\t\t\t\t{\n\
+\t\t\t\t\t\"225540\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"name\"\t\t\"justonmac-proton\"\n\
+\t\t\t\t\t\t\"config\"\t\t\"\"\n\t\t\t\t\t\t\"priority\"\t\t\"250\"\n\t\t\t\t\t}\n\
+\t\t\t\t\t\"10\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"name\"\t\t\"proton_9\"\n\t\t\t\t\t}\n\
+\t\t\t\t\t\"0\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"name\"\t\t\"bridgeplay-proton-1.2.3\"\n\t\t\t\t\t}\n\
+\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n";
+
+#[test]
+fn stops_steam_using_the_tools_that_older_versions_set_up() {
+    let mac = FakeMac::new();
+    let config = mac.steam().join("config/config.vdf");
+    write(&config, STEAM_CONFIG);
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    let list = install(&mac.paths, |changes| Err(changes.into())).unwrap_err();
+    assert!(list.contains("Bridgeplay"), "{list}");
+
+    set_up_launcher(&mac.paths).unwrap();
+    // Only those entries are removed. The user's own tool is kept.
+    let ours = "\n\t\t\t\t\t\"225540\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"name\"\t\t\"justonmac-proton\"\n\
+\t\t\t\t\t\t\"config\"\t\t\"\"\n\t\t\t\t\t\t\"priority\"\t\t\"250\"\n\t\t\t\t\t}";
+    let bridgeplay = "\n\t\t\t\t\t\"0\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"name\"\t\t\"bridgeplay-proton-1.2.3\"\n\t\t\t\t\t}";
+    let expected = STEAM_CONFIG.replace(ours, "").replace(bridgeplay, "");
+    assert_eq!(fs::read_to_string(&config).unwrap(), expected);
+    assert!(expected.contains("proton_9"));
+    let mode = fs::metadata(&config).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert_eq!(fs::read_dir(config.parent().unwrap()).unwrap().count(), 1);
+    assert!(launcher_is_set_up(&mac.paths));
+    assert_eq!(without_old_tools(&expected), Ok(None));
+
+    // Another game's Bridgeplay tool goes too, because the README says to
+    // delete Bridgeplay's tools.
+    let other = STEAM_CONFIG.replace("proton_9", "bridgeplay-proton-1.0");
+    let changed = without_old_tools(&other).unwrap().unwrap();
+    assert!(!changed.contains("bridgeplay") && !changed.contains("justonmac"));
+
+    // A file without those tools isn't read, so a file we can't read
+    // doesn't stop setup.
+    assert_eq!(without_old_tools("\"something\" {"), Ok(None));
+    assert_error(
+        without_old_tools("\"InstallConfigStore\" { \"bridgeplay-proton-1\" {"),
+        "ends too early",
+    );
+}
+
+#[test]
+fn checks_every_settings_file_before_changing_steam() {
+    // A damaged account's settings stop setup before anything is changed, and
+    // Steam isn't set to act like it's on Windows.
+    let mac = FakeMac::new();
+    install_game(mac.steam());
+    write(&mac.local_config("5678"), "\"UserLocalConfigStore\" {");
+    assert_error(install(&mac.paths, |_| Ok(())), "5678");
+    assert!(!mac.dev_cfg().exists());
+    assert_eq!(mac.launch_options("1234"), None);
+    assert!(!mac.paths.launcher().exists());
+
+    // If a file can't be changed, Steam still isn't set to act like it's on
+    // Windows.
+    write(&mac.local_config("5678"), LOCAL_CONFIG);
+    let folder = mac.local_config("5678").parent().unwrap().to_path_buf();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o500)).unwrap();
+    let result = install(&mac.paths, |_| Ok(()));
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_error(result, "Could not change");
+    assert!(!mac.dev_cfg().exists());
+
+    // Then setup can finish.
+    install(&mac.paths, |_| Ok(())).unwrap();
+    assert!(mac.dev_cfg().exists());
+    assert_eq!(mac.launch_options("5678"), Some(mac.our_option()));
 }
 
 #[test]
@@ -783,6 +925,41 @@ fn only_one_copy_can_run_at_a_time() {
     let result = install(&mac.paths, |_| lock(&mac.paths).map(|_| ()));
     assert_error(result, "already running");
     assert!(!mac.dev_cfg().exists());
+}
+
+#[test]
+fn copies_in_other_folders_share_steams_lock() {
+    // Such as a download and a copy built in the project, which change the
+    // same Steam.
+    let mac = FakeMac::new();
+    let mut other = FakeMac::new();
+    other.paths.steam_dir = mac.paths.steam_dir.clone();
+    assert_ne!(other.paths.program_dir, mac.paths.program_dir);
+    let held = lock(&mac.paths).unwrap();
+    assert_error(lock(&other.paths).map(drop), "already running");
+    assert_error(start_game(&other.paths), "already running");
+    drop(held);
+    drop(lock(&other.paths).unwrap());
+    // Locking Steam's folder adds nothing to it.
+    let names: Vec<_> = fs::read_dir(mac.steam())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["userdata"]);
+}
+
+#[test]
+fn never_shares_a_temporary_file_with_another_program() {
+    // Older versions used one name for the new file, so two copies could
+    // replace the settings with one that's empty or half-written.
+    let mac = FakeMac::new();
+    let config = mac.local_config("1234");
+    let older = config.with_extension("partial");
+    write(&older, "");
+    set_up_launcher(&mac.paths).unwrap();
+    assert_eq!(mac.launch_options("1234"), Some(mac.our_option()));
+    assert_eq!(fs::read_to_string(&older).unwrap(), "");
+    assert_eq!(fs::read_dir(config.parent().unwrap()).unwrap().count(), 2);
 }
 
 #[test]

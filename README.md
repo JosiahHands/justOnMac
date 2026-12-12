@@ -48,13 +48,20 @@ For the best speed, plug in your Mac and turn off Low Power Mode.
 ### Updating from v0.5.0 or earlier
 
 Those versions used Bridgeplay. Run the new version first, so Steam keeps the
-Windows version of the game. Bridgeplay's changes to the Steam app then aren't
-needed. To remove them, quit Steam and reinstall the Steam app from
+Windows version of the game. Setup stops Steam from starting games with
+Bridgeplay. The first time you play, justOnMac copies your saves and settings
+from Bridgeplay's C: drive, `steamapps/compatdata/225540/pfx/drive_c`, to its
+own. It doesn't delete them. If the copy replaces anything, that goes in a
+`Saves backup` folder next to the game's `Saves` folder.
+
+Bridgeplay's changes to the Steam app then aren't needed. To remove them, quit
+Steam and reinstall the Steam app from
 [Steam's website](https://store.steampowered.com/about/). Don't delete
 `~/Library/Application Support/Steam`, because it has the game and its saves.
 Then you can delete `~/Library/Application Support/bridgeplay`, the
 `bridgeplay-proton-...` folder in
 `~/Library/Application Support/Steam/compatibilitytools.d`, and `program/libs`.
+Keep Bridgeplay's `pfx` folder until you've played and checked your saves.
 
 ## Risks
 
@@ -91,9 +98,11 @@ justOnMac doesn't set these up, and we haven't tested them:
 
 ## Files and backups
 
-Backups are in `~/justOnMac/program` (or `program/` if you built it yourself).
-If Steam's `steam_dev.cfg` file already exists, setup backs it up to
-`program/backups` before adding the Windows setting.
+Backups are in `~/justOnMac/program/backups` (or `program/backups` if you built
+it yourself). Before setup adds the Windows setting, it saves Steam's
+`steam_dev.cfg` file as `steam_dev-before-windows.cfg`, which is empty if there
+was no file. A `steam_dev.cfg` there is from v0.5.0 or earlier, which removed
+the setting instead, so it isn't the file from before this setup.
 
 The game's C: drive, where it keeps its settings, is
 `steamapps/compatdata/225540/justonmac/drive_c` in the Steam library that has
@@ -102,16 +111,19 @@ the game. The copy of justOnMac that starts the game is in
 
 ## Undo it
 
-1. In Steam, open the game's **Properties > General**, and remove
-   `"...justonmac-proton/run" %command%` from its launch options. Then quit
-   Steam and delete `justonmac-proton` from
+1. Setup changes the launch options of every Steam account on this Mac, so do
+   this for each one you've used here. In Steam, open the game's
+   **Properties > General**, and remove only `"...justonmac-proton/run"` from
+   its launch options. Keep `%command%` and anything else. Then quit Steam and
+   delete `justonmac-proton` from
    `~/Library/Application Support/Steam/compatibilitytools.d`.
-2. To make Steam stop acting like it's on Windows, quit Steam, then remove the
-   line `@sSteamCmdForcePlatformType windows` from
+2. If `program/backups/steam_dev-before-windows.cfg` exists, setup made Steam
+   act like it's on Windows. To stop that, quit Steam, then remove the line
+   `@sSteamCmdForcePlatformType windows` from
    `~/Library/Application Support/Steam/Steam.AppBundle/Steam/Contents/MacOS/steam_dev.cfg`,
-   or delete that file if it has nothing else. If `program/backups/steam_dev.cfg`
-   exists, it's the file from before setup. Steam then removes the game, because
-   it doesn't have a Mac version.
+   or delete that file if it has nothing else. Steam then removes the game,
+   because it doesn't have a Mac version. If that backup doesn't exist, the
+   line was there before setup, so setup didn't add it.
 
 ## Development
 
