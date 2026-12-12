@@ -1346,7 +1346,10 @@ fn draws_text_vertices_from_an_r8_atlas() {
             SysMemPitch: 2,
             SysMemSlicePitch: 0,
         };
-        let atlas = gfx.texture(tex_desc(2, 1, R8_UNORM, BIND_SHADER_RESOURCE, USAGE_DEFAULT, 0), &[init]);
+        let atlas = gfx.texture(
+            tex_desc(2, 1, R8_UNORM, BIND_SHADER_RESOURCE, USAGE_DEFAULT, 0),
+            &[init],
+        );
         let mut srv = null_mut();
         assert_eq!(
             call!(gfx.device, DEV_CREATE_SRV, atlas => P, null::<c_void>() => *const c_void, &mut srv => *mut P; i32),
@@ -1362,7 +1365,11 @@ fn draws_text_vertices_from_an_r8_atlas() {
         call!(gfx.context, CTX_IA_SET_PRIMITIVE_TOPOLOGY, TRIANGLE_LIST => u32; ());
         call!(gfx.context, CTX_DRAW_INDEXED, 6u32 => u32, 0u32 => u32, 0i32 => i32; ());
         let pixels = gfx.read(texture, 16, 16, RGBA8, 4);
-        assert_eq!(pixel(&pixels, 16, 4, 8), [255, 255, 255, 255], "the glyph's quad");
+        assert_eq!(
+            pixel(&pixels, 16, 4, 8),
+            [255, 255, 255, 255],
+            "the glyph's quad"
+        );
         assert_eq!(pixel(&pixels, 16, 12, 8), [0, 0, 0, 255], "beside it");
         for object in [srv, atlas, ib, vb, layout, ps, vs, view, texture] {
             release(object);
@@ -1379,7 +1386,14 @@ fn stencil_masks_clip_drawing() {
     unsafe {
         let (texture, view) = gfx.target(16, 16, RGBA8);
         let depth = gfx.texture(
-            tex_desc(16, 16, D24_UNORM_S8_UINT, BIND_DEPTH_STENCIL, USAGE_DEFAULT, 0),
+            tex_desc(
+                16,
+                16,
+                D24_UNORM_S8_UINT,
+                BIND_DEPTH_STENCIL,
+                USAGE_DEFAULT,
+                0,
+            ),
             &[],
         );
         let mut dsv = null_mut();
@@ -1452,12 +1466,19 @@ fn stencil_masks_clip_drawing() {
         call!(gfx.context, CTX_OM_SET_DEPTH_STENCIL_STATE, inside => P, 1u32 => u32; ());
         call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
         let pixels = gfx.read(texture, 16, 16, RGBA8, 4);
-        assert_eq!(pixel(&pixels, 16, 4, 8), [255, 0, 0, 255], "inside the mask");
-        assert_eq!(pixel(&pixels, 16, 12, 8), [0, 0, 255, 255], "outside the mask");
-        for object in objects
-            .into_iter()
-            .chain([ps, no_color, zero, increment, inside, dsv, depth, view, texture])
-        {
+        assert_eq!(
+            pixel(&pixels, 16, 4, 8),
+            [255, 0, 0, 255],
+            "inside the mask"
+        );
+        assert_eq!(
+            pixel(&pixels, 16, 12, 8),
+            [0, 0, 255, 255],
+            "outside the mask"
+        );
+        for object in objects.into_iter().chain([
+            ps, no_color, zero, increment, inside, dsv, depth, view, texture,
+        ]) {
             release(object);
         }
     }
