@@ -7,10 +7,12 @@
 
 #![cfg(target_arch = "x86_64")]
 
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::path::PathBuf;
 use std::ptr::{null, null_mut};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use just_on_mac::objc::{self, Id};
 use just_on_mac::send;
@@ -174,6 +176,11 @@ const UAV_FLAG_COUNTER: u32 = 4;
 /// - `geometry inputs primitive vertices instances`
 /// - `tessellation domain partitioning primitive inputs outputs max patch`
 fn translator(code: &[u8]) -> Result<Translated, String> {
+    *TRANSLATIONS
+        .lock()
+        .unwrap()
+        .entry(code.to_vec())
+        .or_insert(0) += 1;
     let text = std::str::from_utf8(code).map_err(|e| e.to_string())?;
     let (header, msl) = text.split_once("\n---\n").ok_or("no header")?;
     let mut lines = header.lines();
@@ -265,6 +272,21 @@ fn translator(code: &[u8]) -> Result<Translated, String> {
         }
     }
     Ok(translated)
+}
+
+/// How many times `translator` translated each shader.
+static TRANSLATIONS: Mutex<BTreeMap<Vec<u8>, u32>> = Mutex::new(BTreeMap::new());
+
+fn translations(code: &[u8]) -> u32 {
+    TRANSLATIONS.lock().unwrap().get(code).copied().unwrap_or(0)
+}
+
+/// Where these tests keep translated shaders, instead of the user's cache.
+fn test_cache() -> &'static PathBuf {
+    static FOLDER: OnceLock<PathBuf> = OnceLock::new();
+    FOLDER.get_or_init(|| {
+        std::env::temp_dir().join(format!("justonmac-d3d11-tests-{}", std::process::id()))
+    })
 }
 
 const COMMON: &str = "#include <metal_stdlib>\nusing namespace metal;\n\
@@ -383,6 +405,7 @@ struct Gfx {
 impl Gfx {
     fn new() -> Gfx {
         set_translator(translator);
+        set_shader_cache(Some(test_cache().clone()));
         let mut device = null_mut();
         let mut context = null_mut();
         let mut level = 0u32;
@@ -584,11 +607,22 @@ impl Gfx {
 
     /// The same with another vertex shader, which reads the same inputs.
     fn geometry_with(&self, context: P, vertices: &[Vertex], vs_code: &[u8]) -> Vec<P> {
+        self.geometry_named(context, vertices, vs_code, [c"POSITION", c"color"])
+    }
+
+    /// The same with other semantics for the position and color.
+    fn geometry_named(
+        &self,
+        context: P,
+        vertices: &[Vertex],
+        vs_code: &[u8],
+        names: [&std::ffi::CStr; 2],
+    ) -> Vec<P> {
         unsafe {
             let vs = self.shader(DEV_CREATE_VERTEX_SHADER, vs_code);
             let elements = [
                 InputElementDesc {
-                    SemanticName: c"POSITION".as_ptr(),
+                    SemanticName: names[0].as_ptr(),
                     SemanticIndex: 0,
                     Format: R32G32B32A32_FLOAT,
                     InputSlot: 0,
@@ -597,7 +631,7 @@ impl Gfx {
                     InstanceDataStepRate: 0,
                 },
                 InputElementDesc {
-                    SemanticName: c"color".as_ptr(),
+                    SemanticName: names[1].as_ptr(),
                     SemanticIndex: 0,
                     Format: R32G32B32A32_FLOAT,
                     InputSlot: 0,
@@ -1837,4 +1871,151 @@ fn hull_and_domain_shaders_tessellate_patches() {
             release(object);
         }
     }
+}
+
+/// Reads POSITION and COLOR as `vertex_shader` does, and also TEXCOORD0 and
+/// TEXCOORD1, which the input layout doesn't have. Direct3D gives those
+/// zeros, so the color comes out unchanged.
+fn extra_inputs_shader() -> Vec<u8> {
+    format!(
+        "vertex vs_extra\nPOSITION 0 0\nCOLOR 0 1\nTEXCOORD 0 2\nTEXCOORD 1 3\n---\n{COMMON}\
+         struct In {{ float4 position [[attribute(0)]]; float4 color [[attribute(1)]]; float4 uv [[attribute(2)]]; uint4 id [[attribute(3)]]; }};\n\
+         vertex Out vs_extra(In input [[stage_in]]) {{ Out o; o.position = input.position; o.color = input.color + input.uv + float4(input.id); return o; }}\n"
+    )
+    .into_bytes()
+}
+
+/// Clears an 8x8 target to black, draws a quad over it in `color` and
+/// returns the middle pixel.
+fn draw_quad(gfx: &Gfx, vs_code: &[u8], names: [&std::ffi::CStr; 2], ps_code: &[u8]) -> [u8; 4] {
+    unsafe {
+        let (texture, view) = gfx.target(8, 8, RGBA8);
+        let vertices = quad(-1.0, 1.0, 1.0, -1.0, 0.5, [0.0, 1.0, 0.0, 1.0]);
+        let objects = gfx.geometry_named(gfx.context, &vertices, vs_code, names);
+        let ps = gfx.shader(DEV_CREATE_PIXEL_SHADER, ps_code);
+        call!(gfx.context, CTX_PS_SET_SHADER, ps => P, null::<P>() => *const P, 0u32 => u32; ());
+        call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &view => *const P, null_mut::<c_void>() => P; ());
+        gfx.viewport(gfx.context, 8, 8);
+        let black = [0.0f32, 0.0, 0.0, 1.0];
+        call!(gfx.context, CTX_CLEAR_RENDER_TARGET_VIEW, view => P, &black => *const [f32; 4]; ());
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        let pixels = gfx.read(texture, 8, 8, RGBA8, 4);
+        for object in objects.into_iter().chain([ps, view, texture]) {
+            release(object);
+        }
+        pixel(&pixels, 8, 4, 4)
+    }
+}
+
+const GREEN: [u8; 4] = [0, 255, 0, 255];
+
+#[test]
+fn vertex_inputs_the_layout_lacks_read_zeros() {
+    let gfx = Gfx::new();
+    let names = [c"POSITION", c"COLOR"];
+    let drawn = draw_quad(&gfx, &extra_inputs_shader(), names, &color_shader());
+    assert_eq!(drawn, GREEN);
+}
+
+#[test]
+fn vertex_inputs_named_like_system_values_read_the_layout() {
+    // Some of the game's shaders read a plain input named SV_Position.
+    let code = format!(
+        "vertex vs_sv\nCOLOR 0 0\nCOLOR 1 1\nSV_Position 0 2\n---\n{COMMON}\
+         struct In {{ float4 color [[attribute(0)]]; float4 more [[attribute(1)]]; float4 position [[attribute(2)]]; }};\n\
+         vertex Out vs_sv(In input [[stage_in]]) {{ Out o; o.position = input.position; o.color = input.color + input.more; return o; }}\n"
+    )
+    .into_bytes();
+    let gfx = Gfx::new();
+    let drawn = draw_quad(&gfx, &code, [c"SV_POSITION", c"COLOR"], &color_shader());
+    assert_eq!(drawn, GREEN);
+}
+
+/// A pixel shader that draws the vertex color, with `tag` in its source so
+/// it's a shader no other test makes.
+fn tagged_shader(tag: &str) -> Vec<u8> {
+    format!(
+        "pixel ps_color\n---\n// {tag} {}\n{COMMON}fragment float4 ps_color(Out input [[stage_in]]) {{ return input.color; }}\n",
+        std::process::id()
+    )
+    .into_bytes()
+}
+
+/// The files in the test cache that hold `text`.
+fn cached_files_with(text: &[u8]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut folders = vec![test_cache().clone()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if std::fs::read(&path)
+                .is_ok_and(|data| data.windows(text.len()).any(|w| w == text))
+            {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn shader_translations_are_kept_on_disk() {
+    let names = [c"POSITION", c"COLOR"];
+    let tag = format!("kept on disk {:?}", std::time::SystemTime::now());
+    let code = tagged_shader(&tag);
+    // The first device translates it and writes the translation.
+    let first = Gfx::new();
+    assert_eq!(draw_quad(&first, &vertex_shader(), names, &code), GREEN);
+    assert_eq!(translations(&code), 1);
+    let files = cached_files_with(tag.as_bytes());
+    assert_eq!(files.len(), 1, "{files:?}");
+    // A new device, as on the next start, reads it back.
+    let second = Gfx::new();
+    assert_eq!(draw_quad(&second, &vertex_shader(), names, &code), GREEN);
+    assert_eq!(translations(&code), 1);
+    // A damaged file is translated again, and replaced.
+    let data = std::fs::read(&files[0]).unwrap();
+    std::fs::write(&files[0], &data[..data.len() / 2]).unwrap();
+    let third = Gfx::new();
+    assert_eq!(draw_quad(&third, &vertex_shader(), names, &code), GREEN);
+    assert_eq!(translations(&code), 2);
+    assert_eq!(std::fs::read(&files[0]).unwrap(), data);
+}
+
+#[test]
+fn many_shaders_compile_in_the_background() {
+    // Creating them only queues them. Each draw waits for its own, or
+    // compiles it if no background thread has started it.
+    let gfx = Gfx::new();
+    let tag = format!("background {:?}", std::time::SystemTime::now());
+    let shaders: Vec<Vec<u8>> = (0..48)
+        .map(|i| tagged_shader(&format!("{tag} {i}")))
+        .collect();
+    let made: Vec<P> = shaders
+        .iter()
+        .map(|code| gfx.shader(DEV_CREATE_PIXEL_SHADER, code))
+        .collect();
+    for code in shaders.iter().rev() {
+        let drawn = draw_quad(&gfx, &vertex_shader(), [c"POSITION", c"COLOR"], code);
+        assert_eq!(drawn, GREEN);
+        assert_eq!(translations(code), 1);
+    }
+    for shader in made {
+        release(shader);
+    }
+}
+
+#[test]
+fn staged_shaders_draw_from_their_kept_translations() {
+    // The second time, each device reads every shader's translation from
+    // disk, with its tessellation and geometry settings.
+    for _ in 0..2 {
+        geometry_shaders_draw_what_they_emit();
+        hull_and_domain_shaders_tessellate_patches();
+    }
+    let staged = staged_vertex_shader();
+    assert!(translations(&staged) >= 1);
+    assert!(!cached_files_with(b"vs_buffer").is_empty());
 }

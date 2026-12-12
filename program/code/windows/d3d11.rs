@@ -22,7 +22,9 @@
 //! when the game executes the command list.
 //!
 //! Shaders come from [`super::shaders::translate`], which turns DXBC into
-//! Metal Shading Language. Metal compiles that source here.
+//! Metal Shading Language. Metal compiles that source here, on background
+//! threads, and translations are kept on disk for the next start. See
+//! "Compiling shaders in the background" below.
 //!
 //! The swap chain draws its back buffer into the window's `CAMetalLayer`.
 //! user32.rs owns the windows, so it tells this file which layer belongs to
@@ -52,15 +54,17 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
+use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::mem::{size_of, transmute};
 use std::ops::Deref;
+use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull, null_mut};
 use std::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize,
     Ordering::{AcqRel, Relaxed},
 };
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use super::shaders::{
@@ -245,6 +249,8 @@ const MTL_BLIT_DEPTH: u64 = 1;
 const MTL_BLIT_STENCIL: u64 = 2;
 
 const MTL_VERTEX_FLOAT4: u64 = 31;
+const MTL_VERTEX_INT4: u64 = 35;
+const MTL_VERTEX_UINT4: u64 = 39;
 const MTL_STEP_CONSTANT: u64 = 0;
 const MTL_STEP_VERTEX: u64 = 1;
 const MTL_STEP_INSTANCE: u64 = 2;
@@ -1430,7 +1436,9 @@ struct Gpu {
     /// Occlusion query results, 8 bytes each.
     visibility: Mtl,
     next_visibility: AtomicU32,
-    libraries: Mutex<HashMap<u64, Option<Arc<Compiled>>>>,
+    /// Every shader the game made, by a hash of its bytecode, compiled or
+    /// compiling.
+    libraries: Mutex<HashMap<u64, Arc<Pending>>>,
     pipelines: Mutex<HashMap<PipeKey, Option<Arc<Pipe>>>>,
     compute_pipelines: Mutex<HashMap<u64, Option<Mtl>>>,
     depth_states: Mutex<HashMap<(u64, u32), Mtl>>,
@@ -1609,78 +1617,26 @@ impl Gpu {
         }
     }
 
-    /// Compiles a shader's Metal source, once per shader.
-    unsafe fn compile(&self, bytecode: &[u8], want: Stage) -> Option<Arc<Compiled>> {
+    /// Starts compiling a shader on a background thread, once per shader.
+    /// Metal takes about a tenth of a second for each of the game's, and it
+    /// makes over a thousand while it loads, so its thread mustn't wait.
+    fn compile(&self, bytecode: &[u8], want: Stage) -> Arc<Pending> {
         let key = hash_of(bytecode);
-        if let Some(compiled) = lock(&self.libraries).get(&key) {
-            return compiled.clone();
+        let mut libraries = lock(&self.libraries);
+        if let Some(pending) = libraries.get(&key) {
+            return pending.clone();
         }
-        let translator = *TRANSLATOR.read().unwrap_or_else(PoisonError::into_inner);
-        let compiled = match translator(bytecode) {
-            Err(why) => {
-                log_once(&format!("can't translate a {want:?} shader: {why}"));
-                None
-            }
-            Ok(shader) if shader.stage != want => {
-                log_once(&format!(
-                    "a {want:?} shader translated as {:?}",
-                    shader.stage
-                ));
-                None
-            }
-            Ok(shader) => autoreleasepool(|| self.build(key, shader)),
-        };
-        lock(&self.libraries).insert(key, compiled.clone());
-        compiled
-    }
-
-    unsafe fn build(&self, key: u64, shader: Translated) -> Option<Arc<Compiled>> {
-        let options = msg!(msg!(class!("MTLCompileOptions"), "alloc"), "init");
-        let mut error: Id = null_mut();
-        let source = crate::objc::string(&shader.msl);
-        let library = msg!(self.device, "newLibraryWithSource:options:error:", source => Id, options => Id, &mut error => *mut Id);
-        msg!(options, "release"; ());
-        let Some(library) = Mtl::owned(library) else {
-            crate::log!(
-                "d3d11: Metal can't compile a {:?} shader: {}\n{}",
-                shader.stage,
-                error_text(error),
-                shader.msl
-            );
-            return None;
-        };
-        let function =
-            msg!(library.id(), "newFunctionWithName:", crate::objc::string(&shader.entry) => Id);
-        let Some(function) = Mtl::owned(function) else {
-            crate::log!(
-                "d3d11: a {:?} shader has no function {}",
-                shader.stage,
-                shader.entry
-            );
-            return None;
-        };
-        // Vertex shaders that feed hull or geometry shaders, and geometry
-        // shaders' drawing, use a second function.
-        let extra = match shader.buffer_entry.as_ref().or(shader.draw_entry.as_ref()) {
-            Some(name) => {
-                let extra = Mtl::owned(
-                    msg!(library.id(), "newFunctionWithName:", crate::objc::string(name) => Id),
-                );
-                if extra.is_none() {
-                    crate::log!("d3d11: a {:?} shader has no function {name}", shader.stage);
-                }
-                extra
-            }
-            None => None,
-        };
-        let uses = Uses::scan(&shader.msl);
-        Some(Arc::new(Compiled {
+        let pending = Arc::new(Pending::new(Job {
+            device: self.device as usize,
             key,
-            function,
-            extra,
-            uses,
-            shader,
-        }))
+            bytecode: bytecode.to_vec(),
+            want,
+            translator: *TRANSLATOR.read().unwrap_or_else(PoisonError::into_inner),
+        }));
+        libraries.insert(key, pending.clone());
+        drop(libraries);
+        compile_later(pending.clone());
+        pending
     }
 
     /// A depth and stencil state, made once for each description.
@@ -1819,6 +1775,10 @@ struct Uses {
     buffers: u32,
     textures: Vec<(u32, TexKind)>,
     samplers: u32,
+    /// The vertex attributes it reads, each with whether it's a float, uint
+    /// or int vector (`ELEMENT_FLOAT` and so on). Metal won't make a
+    /// pipeline unless each one is in its vertex descriptor.
+    attributes: Vec<(u32, u8)>,
 }
 
 impl Uses {
@@ -1843,6 +1803,12 @@ impl Uses {
                 match name.trim() {
                     "buffer" if (index as usize) < METAL_BUFFERS => uses.buffers |= 1 << index,
                     "sampler" if index < 32 => uses.samplers |= 1 << index,
+                    "attribute" => {
+                        if !uses.attributes.iter().any(|(i, _)| *i == index) {
+                            uses.attributes
+                                .push((index, attribute_element(&msl[..open])));
+                        }
+                    }
                     "texture" if (index as usize) < METAL_TEXTURES => {
                         let kind = texture_kind(&msl[..open]);
                         if !uses.textures.iter().any(|(i, _)| *i == index) {
@@ -1856,6 +1822,26 @@ impl Uses {
             rest = &msl[start..];
         }
         uses
+    }
+}
+
+/// Whether the struct member that ends at the end of `before`, such as
+/// `uint4 a3 `, is a float, uint or int vector.
+fn attribute_element(before: &str) -> u8 {
+    let ident = |c: char| c.is_alphanumeric() || c == '_' || c == ':';
+    // Skip the member's name.
+    let text = before.trim_end().trim_end_matches(ident).trim_end();
+    let ty = &text[text.trim_end_matches(ident).len()..];
+    let ty = ty.rsplit("::").next().unwrap_or(ty);
+    if ["uint", "ushort", "uchar"]
+        .iter()
+        .any(|t| ty.starts_with(t))
+    {
+        ELEMENT_UINT
+    } else if ["int", "short", "char"].iter().any(|t| ty.starts_with(t)) {
+        ELEMENT_SINT
+    } else {
+        ELEMENT_FLOAT
     }
 }
 
@@ -1927,6 +1913,600 @@ struct Compiled {
     extra: Option<Mtl>,
     uses: Uses,
     shader: Translated,
+}
+
+// ---- Compiling shaders in the background ----
+//
+// Creating a shader only queues it. Background threads translate it and
+// have Metal compile it, and the first draw that needs one waits for it, or
+// compiles it itself if no thread has got to it yet. Translations are kept
+// on disk (see `cache_folder`) and Metal keeps its own cache of what it
+// compiled, so the second start compiles almost nothing.
+
+/// What compiling one shader needs.
+struct Job {
+    /// The `MTLDevice`, which lives as long as the program.
+    device: usize,
+    key: u64,
+    bytecode: Vec<u8>,
+    want: Stage,
+    translator: Translator,
+}
+
+/// A shader that is compiled, or will be.
+struct Pending {
+    /// Until someone starts compiling it.
+    job: Mutex<Option<Job>>,
+    done: OnceLock<Option<Arc<Compiled>>>,
+    /// Signaled, with `job` locked, when `done` is set.
+    finished: Condvar,
+}
+
+// Metal's libraries and functions can be used from any thread.
+unsafe impl Send for Pending {}
+unsafe impl Sync for Pending {}
+
+impl Pending {
+    fn new(job: Job) -> Pending {
+        Pending {
+            job: Mutex::new(Some(job)),
+            done: OnceLock::new(),
+            finished: Condvar::new(),
+        }
+    }
+
+    /// The compiled shader, or `None` if it can't be. Waits for it to
+    /// compile, and compiles it here if no thread has started.
+    fn get(&self) -> Option<Arc<Compiled>> {
+        if let Some(done) = self.done.get() {
+            return done.clone();
+        }
+        let mut job = lock(&self.job);
+        if let Some(work) = job.take() {
+            drop(job);
+            return self.run(work);
+        }
+        loop {
+            if let Some(done) = self.done.get() {
+                return done.clone();
+            }
+            job = self
+                .finished
+                .wait(job)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Compiles it, unless someone else already started.
+    fn start(&self) {
+        let work = lock(&self.job).take();
+        if let Some(work) = work {
+            self.run(work);
+        }
+    }
+
+    fn run(&self, work: Job) -> Option<Arc<Compiled>> {
+        let compiled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            autoreleasepool(|| compile_job(work))
+        }))
+        .unwrap_or_else(|_| {
+            log_once("compiling a shader panicked");
+            None
+        });
+        let compiled = self.done.get_or_init(|| compiled).clone();
+        let _job = lock(&self.job);
+        self.finished.notify_all();
+        compiled
+    }
+}
+
+/// Shaders waiting for a background thread.
+static COMPILE_QUEUE: Mutex<VecDeque<Arc<Pending>>> = Mutex::new(VecDeque::new());
+static COMPILE_READY: Condvar = Condvar::new();
+
+/// Hands a shader to the background threads, starting them the first time.
+fn compile_later(pending: Arc<Pending>) {
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    let threads = *THREADS.get_or_init(|| {
+        // Metal compiles in its own process, and these threads mostly wait
+        // for it, so leave a core or two for the game.
+        let wanted = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .saturating_sub(2)
+            .clamp(2, 8);
+        (0..wanted)
+            .filter(|i| {
+                std::thread::Builder::new()
+                    .name(format!("d3d11 shaders {i}"))
+                    .spawn(compile_thread)
+                    .is_ok()
+            })
+            .count()
+    });
+    if threads == 0 {
+        pending.start();
+        return;
+    }
+    lock(&COMPILE_QUEUE).push_back(pending);
+    COMPILE_READY.notify_one();
+}
+
+fn compile_thread() {
+    loop {
+        let next = {
+            let mut queue = lock(&COMPILE_QUEUE);
+            loop {
+                if let Some(next) = queue.pop_front() {
+                    break next;
+                }
+                queue = COMPILE_READY
+                    .wait(queue)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+        next.start();
+    }
+}
+
+/// Translates a shader, or reads its translation from the disk cache, and
+/// has Metal compile it.
+unsafe fn compile_job(work: Job) -> Option<Arc<Compiled>> {
+    let Job {
+        device,
+        key,
+        bytecode,
+        want,
+        translator,
+    } = work;
+    let cache = cache_folder(translator).map(|folder| folder.join(format!("{key:016x}")));
+    let cached = cache.as_ref().and_then(|file| read_cached(file, &bytecode));
+    let shader = match cached {
+        Some(shader) => shader,
+        None => match translator(&bytecode) {
+            Err(why) => {
+                log_once(&format!("can't translate a {want:?} shader: {why}"));
+                return None;
+            }
+            Ok(shader) => {
+                if let Some(file) = &cache {
+                    write_cached(file, &bytecode, &shader);
+                }
+                shader
+            }
+        },
+    };
+    if shader.stage != want {
+        log_once(&format!(
+            "a {want:?} shader translated as {:?}",
+            shader.stage
+        ));
+        return None;
+    }
+    build(device as Id, key, shader)
+}
+
+unsafe fn build(device: Id, key: u64, shader: Translated) -> Option<Arc<Compiled>> {
+    let options = msg!(msg!(class!("MTLCompileOptions"), "alloc"), "init");
+    let mut error: Id = null_mut();
+    let source = crate::objc::string(&shader.msl);
+    let library = msg!(device, "newLibraryWithSource:options:error:", source => Id, options => Id, &mut error => *mut Id);
+    msg!(options, "release"; ());
+    let Some(library) = Mtl::owned(library) else {
+        crate::log!(
+            "d3d11: Metal can't compile a {:?} shader: {}\n{}",
+            shader.stage,
+            error_text(error),
+            shader.msl
+        );
+        return None;
+    };
+    let function =
+        msg!(library.id(), "newFunctionWithName:", crate::objc::string(&shader.entry) => Id);
+    let Some(function) = Mtl::owned(function) else {
+        crate::log!(
+            "d3d11: a {:?} shader has no function {}",
+            shader.stage,
+            shader.entry
+        );
+        return None;
+    };
+    // Vertex shaders that feed hull or geometry shaders, and geometry
+    // shaders' drawing, use a second function.
+    let extra = match shader.buffer_entry.as_ref().or(shader.draw_entry.as_ref()) {
+        Some(name) => {
+            let extra = Mtl::owned(
+                msg!(library.id(), "newFunctionWithName:", crate::objc::string(name) => Id),
+            );
+            if extra.is_none() {
+                crate::log!("d3d11: a {:?} shader has no function {name}", shader.stage);
+            }
+            extra
+        }
+        None => None,
+    };
+    let uses = Uses::scan(&shader.msl);
+    Some(Arc::new(Compiled {
+        key,
+        function,
+        extra,
+        uses,
+        shader,
+    }))
+}
+
+// ---- The disk cache of translations ----
+//
+// Each translation is a file named by its bytecode's hash, in a folder for
+// this build of the program and its translator, so a new version never
+// reads an old one's files. Folders of other builds are deleted.
+
+static CACHE_FOLDER: RwLock<Option<Option<PathBuf>>> = RwLock::new(None);
+
+/// Where translated shaders are kept between starts, or `None` to keep
+/// none. Unless this is called, it is JUSTONMAC_SHADER_CACHE if that's set
+/// (empty or 0 for none), or else ~/Library/Caches/justOnMac/shaders.
+pub fn set_shader_cache(folder: Option<PathBuf>) {
+    *CACHE_FOLDER.write().unwrap_or_else(PoisonError::into_inner) = Some(folder);
+}
+
+fn shader_cache() -> Option<PathBuf> {
+    if let Some(chosen) = &*CACHE_FOLDER.read().unwrap_or_else(PoisonError::into_inner) {
+        return chosen.clone();
+    }
+    match std::env::var_os("JUSTONMAC_SHADER_CACHE") {
+        Some(folder) if folder.is_empty() || folder == "0" => None,
+        Some(folder) => Some(PathBuf::from(folder)),
+        None => std::env::home_dir().map(|home| home.join("Library/Caches/justOnMac/shaders")),
+    }
+}
+
+/// The folder for this build's translations by `translator`, made if needed.
+fn cache_folder(translator: Translator) -> Option<PathBuf> {
+    static MADE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    static PROGRAM: OnceLock<Option<(u64, u128)>> = OnceLock::new();
+    let base = shader_cache()?;
+    // A new build is a new program file. Translators are told apart by
+    // where they are in it.
+    let (size, modified) = (*PROGRAM.get_or_init(|| {
+        let exe = std::env::current_exe().and_then(fs::metadata).ok()?;
+        let modified = exe
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        Some((exe.len(), modified.as_nanos()))
+    }))?;
+    let place = (translator as usize).wrapping_sub(set_translator as *const () as usize);
+    let build = hash_of((size, modified, place));
+    let folder = base.join(format!("{build:016x}"));
+    let mut made = lock(&MADE);
+    if made.contains(&folder) {
+        return Some(folder);
+    }
+    if let Err(why) = fs::create_dir_all(&folder) {
+        log_once(&format!(
+            "can't make the shader cache {}: {why}",
+            folder.display()
+        ));
+        return None;
+    }
+    // Only one build uses the cache at a time, so the others' folders go,
+    // unless another translator in this one made them.
+    let ours: Vec<&PathBuf> = made.iter().chain([&folder]).collect();
+    for entry in fs::read_dir(&base).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let path = entry.path();
+        let is_build = name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit());
+        if is_build && !ours.contains(&&path) && entry.file_type().is_ok_and(|t| t.is_dir()) {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+    made.push(folder.clone());
+    Some(folder)
+}
+
+/// The first bytes of each cache file, which change when its layout does.
+const CACHE_MAGIC: &[u8; 8] = b"JOMSHD01";
+
+/// A second hash of the bytecode, so a file whose name collides isn't used.
+fn check_hash(bytecode: &[u8]) -> u64 {
+    hash_of((bytecode.len(), "check", bytecode))
+}
+
+fn read_cached(file: &Path, bytecode: &[u8]) -> Option<Translated> {
+    let data = fs::read(file).ok()?;
+    let mut reader = Reader(data.strip_prefix(CACHE_MAGIC)?);
+    if reader.u64()? != check_hash(bytecode) {
+        return None;
+    }
+    let shader = decode_translated(&mut reader);
+    if shader.is_none() || !reader.0.is_empty() {
+        log_once("a cached shader translation is damaged, so it's translated again");
+        return None;
+    }
+    shader
+}
+
+fn write_cached(file: &Path, bytecode: &[u8], shader: &Translated) {
+    let mut data = CACHE_MAGIC.to_vec();
+    data.extend(check_hash(bytecode).to_le_bytes());
+    encode_translated(&mut data, shader);
+    // Write it whole under another name first, so a crash or another
+    // process never leaves half a file.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let temporary = file.with_extension(format!(
+        "{}-{}.part",
+        std::process::id(),
+        NEXT.fetch_add(1, Relaxed)
+    ));
+    if fs::write(&temporary, &data).is_err() || fs::rename(&temporary, file).is_err() {
+        let _ = fs::remove_file(&temporary);
+        log_once(&format!(
+            "can't write the shader cache in {}",
+            file.display()
+        ));
+    }
+}
+
+fn put_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend(value.to_le_bytes());
+}
+
+fn put_str(out: &mut Vec<u8>, text: &str) {
+    put_u32(out, text.len() as u32);
+    out.extend(text.as_bytes());
+}
+
+fn put_option<T>(out: &mut Vec<u8>, value: Option<&T>, put: impl FnOnce(&mut Vec<u8>, &T)) {
+    out.push(value.is_some() as u8);
+    if let Some(value) = value {
+        put(out, value);
+    }
+}
+
+fn put_signatures(out: &mut Vec<u8>, signatures: &[shaders::Signature]) {
+    put_u32(out, signatures.len() as u32);
+    for shaders::Signature {
+        semantic,
+        index,
+        register,
+        mask,
+    } in signatures
+    {
+        put_str(out, semantic);
+        put_u32(out, *index);
+        put_u32(out, *register);
+        out.push(*mask);
+    }
+}
+
+fn stage_number(stage: Stage) -> u8 {
+    match stage {
+        Stage::Vertex => 0,
+        Stage::Pixel => 1,
+        Stage::Geometry => 2,
+        Stage::Hull => 3,
+        Stage::Domain => 4,
+        Stage::Compute => 5,
+    }
+}
+
+fn buffer_number(buffer: Buffer) -> (u8, u32) {
+    match buffer {
+        Buffer::Resource(n) => (0, n),
+        Buffer::Uav(n) => (1, n),
+        Buffer::Counter(n) => (2, n),
+        Buffer::Sizes => (3, 0),
+        Buffer::Params => (4, 0),
+        Buffer::Indices => (5, 0),
+        Buffer::StageIn => (6, 0),
+        Buffer::StageOut => (7, 0),
+        Buffer::Patches => (8, 0),
+        Buffer::TessFactors => (9, 0),
+        Buffer::Counts => (10, 0),
+    }
+}
+
+fn encode_translated(out: &mut Vec<u8>, shader: &Translated) {
+    // Naming every field makes this fail to build when one is added.
+    let Translated {
+        stage,
+        msl,
+        entry,
+        inputs,
+        outputs,
+        threads,
+        buffers,
+        constant_buffers,
+        buffer_entry,
+        draw_entry,
+        output_registers,
+        tessellation,
+        geometry,
+        early_depth,
+    } = shader;
+    out.push(stage_number(*stage));
+    put_str(out, msl);
+    put_str(out, entry);
+    put_signatures(out, inputs);
+    put_signatures(out, outputs);
+    for n in threads {
+        put_u32(out, *n);
+    }
+    put_u32(out, buffers.len() as u32);
+    for (buffer, slot) in buffers {
+        let (kind, n) = buffer_number(*buffer);
+        out.push(kind);
+        put_u32(out, n);
+        put_u32(out, *slot);
+    }
+    put_u32(out, constant_buffers.len() as u32);
+    for (slot, size) in constant_buffers {
+        put_u32(out, *slot);
+        put_u32(out, *size);
+    }
+    put_option(out, buffer_entry.as_ref(), |out, name| put_str(out, name));
+    put_option(out, draw_entry.as_ref(), |out, name| put_str(out, name));
+    put_u32(out, *output_registers);
+    put_option(out, tessellation.as_ref(), |out, t| {
+        let Tessellation {
+            domain,
+            partitioning,
+            output_primitive,
+            input_points,
+            output_points,
+            max_factor,
+            patch_registers,
+        } = t;
+        for n in [
+            domain,
+            partitioning,
+            output_primitive,
+            input_points,
+            output_points,
+            &max_factor.to_bits(),
+            patch_registers,
+        ] {
+            put_u32(out, *n);
+        }
+    });
+    put_option(out, geometry.as_ref(), |out, g| {
+        let shaders::Geometry {
+            input_vertices,
+            output_primitive,
+            vertices,
+            instances,
+        } = g;
+        for n in [input_vertices, output_primitive, vertices, instances] {
+            put_u32(out, *n);
+        }
+    });
+    out.push(*early_depth as u8);
+}
+
+/// Reads what `encode_translated` wrote.
+struct Reader<'a>(&'a [u8]);
+
+impl Reader<'_> {
+    fn bytes(&mut self, count: usize) -> Option<&[u8]> {
+        let (taken, rest) = self.0.split_at_checked(count)?;
+        self.0 = rest;
+        Some(taken)
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.bytes(1)?[0])
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.bytes(4)?.try_into().ok()?))
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.bytes(8)?.try_into().ok()?))
+    }
+
+    fn string(&mut self) -> Option<String> {
+        let size = self.u32()? as usize;
+        String::from_utf8(self.bytes(size)?.to_vec()).ok()
+    }
+
+    fn option<T>(&mut self, read: impl FnOnce(&mut Self) -> Option<T>) -> Option<Option<T>> {
+        match self.u8()? {
+            0 => Some(None),
+            1 => read(self).map(Some),
+            _ => None,
+        }
+    }
+
+    fn list<T>(&mut self, mut read: impl FnMut(&mut Self) -> Option<T>) -> Option<Vec<T>> {
+        let count = self.u32()? as usize;
+        // Each item takes at least a byte, so a damaged count can't make a
+        // huge list.
+        if count > self.0.len() {
+            return None;
+        }
+        (0..count).map(|_| read(self)).collect()
+    }
+
+    fn signatures(&mut self) -> Option<Vec<shaders::Signature>> {
+        self.list(|r| {
+            Some(shaders::Signature {
+                semantic: r.string()?,
+                index: r.u32()?,
+                register: r.u32()?,
+                mask: r.u8()?,
+            })
+        })
+    }
+}
+
+fn decode_translated(r: &mut Reader) -> Option<Translated> {
+    let stage = match r.u8()? {
+        0 => Stage::Vertex,
+        1 => Stage::Pixel,
+        2 => Stage::Geometry,
+        3 => Stage::Hull,
+        4 => Stage::Domain,
+        5 => Stage::Compute,
+        _ => return None,
+    };
+    Some(Translated {
+        stage,
+        msl: r.string()?,
+        entry: r.string()?,
+        inputs: r.signatures()?,
+        outputs: r.signatures()?,
+        threads: [r.u32()?, r.u32()?, r.u32()?],
+        buffers: r.list(|r| {
+            let kind = r.u8()?;
+            let n = r.u32()?;
+            let buffer = match kind {
+                0 => Buffer::Resource(n),
+                1 => Buffer::Uav(n),
+                2 => Buffer::Counter(n),
+                3 => Buffer::Sizes,
+                4 => Buffer::Params,
+                5 => Buffer::Indices,
+                6 => Buffer::StageIn,
+                7 => Buffer::StageOut,
+                8 => Buffer::Patches,
+                9 => Buffer::TessFactors,
+                10 => Buffer::Counts,
+                _ => return None,
+            };
+            Some((buffer, r.u32()?))
+        })?,
+        constant_buffers: r.list(|r| Some((r.u32()?, r.u32()?)))?,
+        buffer_entry: r.option(Reader::string)?,
+        draw_entry: r.option(Reader::string)?,
+        output_registers: r.u32()?,
+        tessellation: r.option(|r| {
+            Some(Tessellation {
+                domain: r.u32()?,
+                partitioning: r.u32()?,
+                output_primitive: r.u32()?,
+                input_points: r.u32()?,
+                output_points: r.u32()?,
+                max_factor: f32::from_bits(r.u32()?),
+                patch_registers: r.u32()?,
+            })
+        })?,
+        geometry: r.option(|r| {
+            Some(shaders::Geometry {
+                input_vertices: r.u32()?,
+                output_primitive: r.u32()?,
+                vertices: r.u32()?,
+                instances: r.u32()?,
+            })
+        })?,
+        early_depth: match r.u8()? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        },
+    })
 }
 
 // ---- DXGI ----
@@ -4746,7 +5326,15 @@ pub struct Shader {
     head: Header,
     device: Ref<Device>,
     stage: Stage,
-    code: Option<Arc<Compiled>>,
+    code: Arc<Pending>,
+}
+
+impl Shader {
+    /// The compiled shader, waiting for it if it's still compiling. `None`
+    /// if it can't be translated or compiled.
+    fn code(&self) -> Option<Arc<Compiled>> {
+        self.code.get()
+    }
 }
 
 static VS_IIDS: [Guid; 2] = [IID_D3D11_DEVICE_CHILD, IID_D3D11_VERTEX_SHADER];
@@ -6155,18 +6743,14 @@ impl Exec {
     }
 
     unsafe fn draw(&mut self, state: &State, draw: Draw, indirect: Option<&Ref<Resource>>) {
-        let Some(vs) = state.stages[VS]
-            .shader
-            .as_ref()
-            .and_then(|s| s.code.clone())
-        else {
+        let Some(vs) = state.stages[VS].shader.as_ref().and_then(|s| s.code()) else {
             return;
         };
         // A stage the game set but Metal couldn't build draws nothing.
         let code = |stage: usize| -> Result<Option<Arc<Compiled>>, ()> {
             match &state.stages[stage].shader {
                 None => Ok(None),
-                Some(shader) => shader.code.clone().map(Some).ok_or(()),
+                Some(shader) => shader.code().map(Some).ok_or(()),
             }
         };
         let (Ok(ps), Ok(gs), Ok(hs), Ok(ds)) = (code(PS), code(GS), code(HS), code(DS)) else {
@@ -6729,11 +7313,7 @@ impl Exec {
         groups: [u32; 3],
         indirect: Option<(&Ref<Resource>, u32)>,
     ) {
-        let Some(cs) = state.stages[CS]
-            .shader
-            .as_ref()
-            .and_then(|s| s.code.clone())
-        else {
+        let Some(cs) = state.stages[CS].shader.as_ref().and_then(|s| s.code()) else {
             return;
         };
         let Some(pipeline) = compute_pipeline(&self.gpu, &cs) else {
@@ -6819,19 +7399,32 @@ unsafe fn make_pipeline(
                 .buffers
                 .iter()
                 .fold(0, |taken, (_, at)| taken | 1 << at);
+            // Each attribute the function reads, with the layout's element
+            // for it. Direct3D matches them by semantic, even ones named like
+            // system values, such as an "SV_Position" that isn't one.
             let elements = layout.map_or(&[][..], |l| &l.elements[..]);
-            let inputs = vs
-                .shader
-                .inputs
+            let reads: Vec<(u32, u8, Option<&Element>)> = vs
+                .uses
+                .attributes
                 .iter()
-                .filter(|input| !input.semantic.to_ascii_uppercase().starts_with("SV_"));
-            for input in inputs.clone() {
-                let element = elements.iter().find(|e| {
-                    e.semantic.eq_ignore_ascii_case(&input.semantic) && e.index == input.index
-                });
-                if let Some(e) = element.filter(|e| vertex_format(e.format) != 0) {
-                    used_slots |= 1 << e.slot;
-                }
+                .map(|&(register, kind)| {
+                    let element = vs
+                        .shader
+                        .inputs
+                        .iter()
+                        .filter(|input| input.register == register)
+                        .find_map(|input| {
+                            elements.iter().find(|e| {
+                                e.semantic.eq_ignore_ascii_case(&input.semantic)
+                                    && e.index == input.index
+                                    && vertex_format(e.format) != 0
+                            })
+                        });
+                    (register, kind, element)
+                })
+                .collect();
+            for e in reads.iter().filter_map(|(_, _, e)| *e) {
+                used_slots |= 1 << e.slot;
             }
             if bits(used_slots).any(|slot| {
                 VERTEX_BUFFERS + slot >= METAL_BUFFERS as u32
@@ -6849,13 +7442,10 @@ unsafe fn make_pipeline(
             let attributes = msg!(vertex, "attributes");
             let layouts = msg!(vertex, "layouts");
             let mut done_slots = 0u32;
-            for input in inputs {
+            for &(register, kind, element) in &reads {
                 let attribute =
-                    msg!(attributes, "objectAtIndexedSubscript:", input.register as usize => usize);
-                let element = elements.iter().find(|e| {
-                    e.semantic.eq_ignore_ascii_case(&input.semantic) && e.index == input.index
-                });
-                match element.filter(|e| vertex_format(e.format) != 0) {
+                    msg!(attributes, "objectAtIndexedSubscript:", register as usize => usize);
+                match element {
                     Some(e) => {
                         msg!(attribute, "setFormat:", vertex_format(e.format) => u64; ());
                         msg!(attribute, "setOffset:", e.offset as usize => usize; ());
@@ -6888,6 +7478,7 @@ unsafe fn make_pipeline(
                         }
                     }
                     None => {
+                        // Direct3D reads zeros for inputs the layout lacks.
                         let Some(free) = free else {
                             log_once(
                                 "a vertex shader has no buffer slot left for zeros, so its draw is skipped",
@@ -6895,7 +7486,13 @@ unsafe fn make_pipeline(
                             msg!(desc, "release"; ());
                             return None;
                         };
-                        msg!(attribute, "setFormat:", MTL_VERTEX_FLOAT4 => u64; ());
+                        // Metal reads ints only from int formats.
+                        let format = match kind {
+                            ELEMENT_UINT => MTL_VERTEX_UINT4,
+                            ELEMENT_SINT => MTL_VERTEX_INT4,
+                            _ => MTL_VERTEX_FLOAT4,
+                        };
+                        msg!(attribute, "setFormat:", format => u64; ());
                         msg!(attribute, "setOffset:", 0usize => usize; ());
                         msg!(attribute, "setBufferIndex:", free as usize => usize; ());
                         zeros = Some(free as usize);
