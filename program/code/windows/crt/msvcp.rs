@@ -496,7 +496,7 @@ impl Fpos {
     }
 }
 
-static STREAMBUF_VTABLE: VTable<17> = VTable([
+static STREAMBUF_VTABLE: VTable<16> = VTable([
     std::ptr::null(),
     streambuf_delete as *const (),
     streambuf_lock as *const (),
@@ -507,7 +507,6 @@ static STREAMBUF_VTABLE: VTable<17> = VTable([
     streambuf_eof as *const (),
     uflow as *const (),
     xsgetn as *const (),
-    xsgetn_s as *const (),
     xsputn as *const (),
     streambuf_seekoff as *const (),
     streambuf_seekpos as *const (),
@@ -516,16 +515,17 @@ static STREAMBUF_VTABLE: VTable<17> = VTable([
     imbue as *const (),
 ]);
 
-// The function table's entries.
+// The function table's entries. MSVCP100's table has no _Xsgetn_s (the
+// game's own stream classes show it), so xsputn follows xsgetn.
 const OVERFLOW: usize = 3;
 const SHOWMANYC: usize = 5;
 const UNDERFLOW: usize = 6;
 const UFLOW: usize = 7;
 const XSGETN: usize = 8;
-const XSPUTN: usize = 10;
-const SEEKOFF: usize = 11;
-const SEEKPOS: usize = 12;
-const SYNC: usize = 14;
+const XSPUTN: usize = 9;
+const SEEKOFF: usize = 10;
+const SEEKPOS: usize = 11;
+const SYNC: usize = 13;
 
 type Seekoff = unsafe extern "win64" fn(*mut Streambuf, *mut Fpos, i64, i32, i32) -> *mut Fpos;
 type Seekpos = unsafe extern "win64" fn(*mut Streambuf, *mut Fpos, *const Fpos, i32) -> *mut Fpos;
@@ -816,15 +816,6 @@ unsafe extern "win64" fn xsgetn(this: *mut Streambuf, buffer: *mut u8, count: i6
         }
     }
     done
-}
-
-unsafe extern "win64" fn xsgetn_s(
-    this: *mut Streambuf,
-    buffer: *mut u8,
-    _size: usize,
-    count: i64,
-) -> i64 {
-    call::<Get>(this, XSGETN)(this, buffer, count)
 }
 
 unsafe extern "win64" fn xsputn(this: *mut Streambuf, buffer: *const u8, count: i64) -> i64 {
