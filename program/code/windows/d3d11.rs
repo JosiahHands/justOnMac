@@ -63,7 +63,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull, null_mut};
 use std::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize,
-    Ordering::{AcqRel, Relaxed},
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
@@ -90,28 +90,50 @@ pub fn set_layer_provider(provider: LayerProvider) {
         .unwrap_or_else(PoisonError::into_inner) = Some(provider);
 }
 
-/// Makes a window full screen at a size, as DXGI does on Windows, or with
-/// `None` puts it back. user32.rs sets this.
-pub type FullScreenHandler = fn(hwnd: usize, size: Option<(u32, u32)>);
+/// What a swap chain asks of its window, as DXGI does on Windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowTarget {
+    /// Cover the screen, first switching the display to this mode if there is
+    /// one. DXGI only switches modes for swap chains made with
+    /// DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH; the others keep the mode the
+    /// display has.
+    FullScreen(Option<(u32, u32)>),
+    /// Put a full-screen window back as it was.
+    Windowed,
+    /// Give a window a client area of this size.
+    Resize(u32, u32),
+}
 
-static FULL_SCREEN_HANDLER: RwLock<Option<FullScreenHandler>> = RwLock::new(None);
+/// Changes a swap chain's window. user32.rs sets this.
+pub type TargetHandler = fn(hwnd: usize, target: WindowTarget);
 
-/// Tells swap chains how to make their windows full screen.
-pub fn set_full_screen_handler(handler: FullScreenHandler) {
-    *FULL_SCREEN_HANDLER
+static TARGET_HANDLER: RwLock<Option<TargetHandler>> = RwLock::new(None);
+
+/// Tells swap chains how to change their windows.
+pub fn set_target_handler(handler: TargetHandler) {
+    *TARGET_HANDLER
         .write()
         .unwrap_or_else(PoisonError::into_inner) = Some(handler);
 }
 
-/// Makes a swap chain's window full screen at its buffers' size, or not.
-fn apply_full_screen(desc: &SwapChainDesc, on: bool) {
-    let handler = *FULL_SCREEN_HANDLER
+/// Asks a swap chain's window to change.
+fn change_target(window: usize, target: WindowTarget) {
+    let handler = *TARGET_HANDLER
         .read()
         .unwrap_or_else(PoisonError::into_inner);
     if let Some(handler) = handler {
-        let size = on.then_some((desc.BufferDesc.Width, desc.BufferDesc.Height));
-        handler(desc.OutputWindow, size);
+        handler(window, target);
     }
+}
+
+/// DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH.
+const ALLOW_MODE_SWITCH: u32 = 2;
+
+/// How a swap chain covers the screen: in a display mode of this size if it
+/// may switch modes, or in the display's own.
+fn full_screen(desc: &SwapChainDesc, width: u32, height: u32) -> WindowTarget {
+    let switch = desc.Flags & ALLOW_MODE_SWITCH != 0 && width != 0 && height != 0;
+    WindowTarget::FullScreen(switch.then_some((width, height)))
 }
 
 /// Turns the game's DXBC into Metal Shading Language.
@@ -174,6 +196,8 @@ const DXGI_ERROR_MORE_DATA: i32 = 0x887A0003u32 as i32;
 const DXGI_ERROR_UNSUPPORTED: i32 = 0x887A0004u32 as i32;
 const DXGI_ERROR_WAS_STILL_DRAWING: i32 = 0x887A000Au32 as i32;
 const DXGI_ERROR_FRAME_STATISTICS_DISJOINT: i32 = 0x887A000Bu32 as i32;
+/// A success code: another call is changing the window, so this one didn't.
+pub const DXGI_STATUS_MODE_CHANGE_IN_PROGRESS: i32 = 0x087A0008;
 const D3DERR_NOTAVAILABLE: i32 = 0x8876086Au32 as i32;
 
 // ---- Direct3D values ----
@@ -10376,7 +10400,10 @@ pub struct SwapChain {
     desc: Mutex<SwapChainDesc>,
     buffer: Mutex<Option<Ref<Resource>>>,
     fullscreen: AtomicBool,
+    /// Whether a call is changing the window, which others then leave alone.
+    changing: AtomicBool,
     presents: AtomicU32,
+    frame_rate: Mutex<FrameRate>,
     /// The layer we set up, and how: (layer, pixel format, width, height).
     layer: Mutex<(usize, u64, u32, u32)>,
 }
@@ -10493,16 +10520,19 @@ unsafe fn new_swap_chain(
     }
     let buffer = new_back_buffer(&device, &desc)?;
     if desc.Windowed == 0 {
-        apply_full_screen(&desc, true);
+        let (width, height) = (desc.BufferDesc.Width, desc.BufferDesc.Height);
+        change_target(desc.OutputWindow, full_screen(&desc, width, height));
     }
     Ok(Ref::new(SwapChain {
         head: Header::new::<SwapChain>(SWAP_CHAIN_VTBL.ptr(), &SWAP_CHAIN_IIDS),
         factory,
         device,
         fullscreen: AtomicBool::new(desc.Windowed == 0),
+        changing: AtomicBool::new(false),
         desc: Mutex::new(desc),
         buffer: Mutex::new(Some(buffer)),
         presents: AtomicU32::new(0),
+        frame_rate: Mutex::new(FrameRate::default()),
         layer: Mutex::new((0, 0, 0, 0)),
     }))
 }
@@ -10557,28 +10587,38 @@ unsafe extern "win64" fn swap_chain_present(this: *mut SwapChain, sync: u32, fla
         let layer = setup_layer(chain, &desc);
         lock(&chain.device.context().imm).exec(|ex, _| ex.present(&buffer, layer, sync, latency));
     });
-    let presents = chain.presents.fetch_add(1, Relaxed) + 1;
-    log_frame_rate(presents);
+    chain.presents.fetch_add(1, Relaxed);
+    if super::loader::logging()
+        && let Some(rate) = lock(&chain.frame_rate).present(Instant::now())
+    {
+        crate::log!("d3d11: {rate:.1} frames a second");
+    }
     S_OK
 }
 
-/// Logs how many frames a second the game shows, every ten seconds.
-fn log_frame_rate(presents: u32) {
-    if !super::loader::logging() {
-        return;
-    }
-    static SINCE: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
-    let mut since = lock(&SINCE);
-    let now = Instant::now();
-    match *since {
-        Some((start, first)) if now.duration_since(start) >= Duration::from_secs(10) => {
-            let frames = presents.wrapping_sub(first);
-            let seconds = now.duration_since(start).as_secs_f64();
-            crate::log!("d3d11: {:.1} frames a second", frames as f64 / seconds);
-            *since = Some((now, presents));
+/// Counts one swap chain's frames, to log how many it shows a second.
+#[derive(Debug, Default)]
+pub struct FrameRate {
+    /// When this count started, and the frames presented since.
+    since: Option<(Instant, u32)>,
+}
+
+impl FrameRate {
+    /// Counts a frame presented at `now`. Every ten seconds, gives the frames
+    /// a second since the last time, and starts again.
+    pub fn present(&mut self, now: Instant) -> Option<f64> {
+        let Some((start, frames)) = self.since else {
+            self.since = Some((now, 0));
+            return None;
+        };
+        let frames = frames.saturating_add(1);
+        let seconds = now.saturating_duration_since(start);
+        if seconds < Duration::from_secs(10) {
+            self.since = Some((start, frames));
+            return None;
         }
-        Some(_) => {}
-        None => *since = Some((now, presents)),
+        self.since = Some((now, 0));
+        Some(frames as f64 / seconds.as_secs_f64())
     }
 }
 
@@ -10607,16 +10647,42 @@ unsafe extern "win64" fn swap_chain_set_fullscreen_state(
     fullscreen: i32,
     _output: *mut c_void,
 ) -> i32 {
+    let chain = &*this;
     let on = fullscreen != 0;
-    let was = (*this).fullscreen.swap(on, Relaxed);
-    let desc = {
-        let mut desc = lock(&(*this).desc);
-        desc.Windowed = (!on) as i32;
-        *desc
-    };
-    if on != was {
-        apply_full_screen(&desc, on);
+    changing_target(chain, || {
+        let was = chain.fullscreen.swap(on, Relaxed);
+        let desc = {
+            let mut desc = lock(&chain.desc);
+            desc.Windowed = (!on) as i32;
+            *desc
+        };
+        if on != was {
+            let target = if on {
+                let mode = desc.BufferDesc;
+                full_screen(&desc, mode.Width, mode.Height)
+            } else {
+                WindowTarget::Windowed
+            };
+            change_target(desc.OutputWindow, target);
+        }
+    })
+}
+
+/// Changes a swap chain's window, unless another call is already changing
+/// it, as DXGI does: the window then has only one change at a time, and DXGI
+/// keeps up with it.
+fn changing_target(chain: &SwapChain, change: impl FnOnce()) -> i32 {
+    if chain.changing.swap(true, Acquire) {
+        return DXGI_STATUS_MODE_CHANGE_IN_PROGRESS;
     }
+    struct Done<'a>(&'a AtomicBool);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Release);
+        }
+    }
+    let _done = Done(&chain.changing);
+    change();
     S_OK
 }
 
@@ -10698,14 +10764,21 @@ unsafe extern "win64" fn swap_chain_resize_target(
     if mode.is_null() {
         return E_INVALIDARG;
     }
-    // In full screen, this picks the display mode.
-    if (*this).fullscreen.load(Relaxed) && (*mode).Width != 0 && (*mode).Height != 0 {
-        let mut desc = *lock(&(*this).desc);
-        desc.BufferDesc.Width = (*mode).Width;
-        desc.BufferDesc.Height = (*mode).Height;
-        apply_full_screen(&desc, true);
-    }
-    S_OK
+    let chain = &*this;
+    let (width, height) = ((*mode).Width, (*mode).Height);
+    changing_target(chain, || {
+        let desc = *lock(&chain.desc);
+        // In full screen, this picks the display mode, if the swap chain may
+        // switch modes. In a window, it sizes the window to fit.
+        let target = if chain.fullscreen.load(Relaxed) {
+            full_screen(&desc, width, height)
+        } else if width != 0 && height != 0 {
+            WindowTarget::Resize(width, height)
+        } else {
+            return;
+        };
+        change_target(desc.OutputWindow, target);
+    })
 }
 
 unsafe extern "win64" fn swap_chain_get_containing_output(

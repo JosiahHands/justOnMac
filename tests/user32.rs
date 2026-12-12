@@ -28,6 +28,7 @@ mod tests {
 
     use just_on_mac::objc::{Id, autoreleasepool, class, string, to_string};
     use just_on_mac::send;
+    use just_on_mac::windows::d3d11::WindowTarget;
     use just_on_mac::windows::user32::{self, *};
 
     // ---- The test runner ----
@@ -45,6 +46,10 @@ mod tests {
             ("keys_map_to_windows_keys", keys_map_to_windows_keys),
             ("guids_read_and_write", guids_read_and_write),
             ("com_creates_known_classes", com_creates_known_classes),
+            (
+                "network_list_manager_answers_by_name",
+                network_list_manager_answers_by_name,
+            ),
             ("bstrs_and_variants", bstrs_and_variants),
             ("streams_read_write_and_seek", streams_read_write_and_seek),
             ("command_lines_split", command_lines_split),
@@ -117,6 +122,22 @@ mod tests {
             (
                 "dxgi_full_screen_covers_the_screen",
                 dxgi_full_screen_covers_the_screen,
+            ),
+            (
+                "dxgi_full_screen_keeps_the_mode_unless_asked",
+                dxgi_full_screen_keeps_the_mode_unless_asked,
+            ),
+            (
+                "dxgi_resizes_windowed_windows",
+                dxgi_resizes_windowed_windows,
+            ),
+            (
+                "leaving_full_screen_stays_on_the_screen",
+                leaving_full_screen_stays_on_the_screen,
+            ),
+            (
+                "the_first_window_asks_to_come_forward",
+                the_first_window_asks_to_come_forward,
             ),
             ("system_settings", system_settings),
             ("time_counts_milliseconds", time_counts_milliseconds),
@@ -472,6 +493,84 @@ mod tests {
         }
         let initialize = win!("ole32.dll", "CoInitializeEx", fn(usize, u32) -> i32);
         unsafe { assert_eq!(initialize(0, 0), 0) };
+    }
+
+    fn network_list_manager_answers_by_name() {
+        let create = win!(
+            "ole32.dll",
+            "CoCreateInstance",
+            fn(*const [u8; 16], usize, u32, *const [u8; 16], *mut *mut c_void) -> i32
+        );
+        let network_list_manager = guid(
+            0xDCB0_0C01,
+            0x570F,
+            0x4A9B,
+            [0x8D, 0x69, 0x19, 0x9F, 0xDB, 0xA5, 0x72, 0x3B],
+        );
+        let dispatch = guid(0x0002_0400, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
+        let no_iid = [0_u8; 16];
+        type Ids = unsafe extern "win64" fn(
+            *mut c_void,
+            *const [u8; 16],
+            *const *const u16,
+            u32,
+            u32,
+            *mut i32,
+        ) -> i32;
+        type Invoke = unsafe extern "win64" fn(
+            *mut c_void,
+            i32,
+            *const [u8; 16],
+            u32,
+            u16,
+            *const [usize; 3],
+            *mut [u8; 24],
+            *mut c_void,
+            *mut u32,
+        ) -> i32;
+        let mut object = ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                create(&network_list_manager, 0, 1, &dispatch, &mut object),
+                0
+            );
+            let ids: Ids = method(object, 5);
+            let invoke: Invoke = method(object, 6);
+            let id_of = |name: &str| {
+                let name = wide(name);
+                let names = [name.as_ptr()];
+                let mut id = 0;
+                let code = ids(object, &no_iid, names.as_ptr(), 1, 0, &mut id);
+                (code, id)
+            };
+            // Late-bound callers find the methods by name, in any case.
+            assert_eq!(id_of("IsConnectedToInternet"), (0, 5));
+            assert_eq!(id_of("isconnected"), (0, 6));
+            assert_eq!(id_of("GetConnectivity"), (0, 7));
+            assert_eq!(id_of("Rico"), (0x8002_0006_u32 as i32, -1));
+            let no_arguments = [0_usize; 3];
+            let get = |id: i32| {
+                let mut result = [0_u8; 24];
+                let code = invoke(
+                    object,
+                    id,
+                    &no_iid,
+                    0,
+                    2,
+                    &no_arguments,
+                    &mut result,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                );
+                let kind = u16::from_le_bytes([result[0], result[1]]);
+                let value = u32::from_le_bytes(result[8..12].try_into().unwrap());
+                (code, kind, value)
+            };
+            assert_eq!(get(5), (0, 11, 0xFFFF), "VT_BOOL, VARIANT_TRUE");
+            assert_eq!(get(6), (0, 11, 0xFFFF));
+            assert_eq!(get(7), (0, 3, 0x440), "VT_I4, online");
+            assert_eq!(get(99).0, 0x8002_0003_u32 as i32);
+        }
     }
 
     fn bstrs_and_variants() {
@@ -2389,7 +2488,10 @@ mod tests {
         let hwnd = create_window(WS_OVERLAPPEDWINDOW, [40, 60, 400, 300]);
         let before = window_rect(hwnd);
         let desktop = desktop_mode();
-        set_full_screen(hwnd, Some((desktop.width, desktop.height)));
+        set_swap_chain_target(
+            hwnd,
+            WindowTarget::FullScreen(Some((desktop.width, desktop.height))),
+        );
         let rect = window_rect(hwnd);
         assert_eq!(
             (rect.left, rect.top, rect.right, rect.bottom),
@@ -2400,9 +2502,93 @@ mod tests {
         assert_eq!(full & WS_CAPTION, 0);
         assert_ne!(full & WS_POPUP, 0);
         // Leaving full screen puts the window back.
-        set_full_screen(hwnd, None);
+        set_swap_chain_target(hwnd, WindowTarget::Windowed);
         assert_eq!(window_rect(hwnd), before);
         assert_eq!(unsafe { style(hwnd, -16) } as u32 & WS_CAPTION, WS_CAPTION);
+        destroy_window(hwnd);
+    }
+
+    fn dxgi_full_screen_keeps_the_mode_unless_asked() {
+        let desktop = desktop_mode();
+        let covers = |hwnd: usize, width: u32, height: u32| {
+            let rect = window_rect(hwnd);
+            assert_eq!(
+                (rect.left, rect.top, rect.right, rect.bottom),
+                (0, 0, width as i32, height as i32)
+            );
+        };
+        let hwnd = create_window(WS_OVERLAPPEDWINDOW, [40, 60, 400, 300]);
+        let before = window_rect(hwnd);
+        // A swap chain that may not switch modes covers the desktop.
+        set_swap_chain_target(hwnd, WindowTarget::FullScreen(None));
+        let mode = current_mode();
+        assert_eq!((mode.width, mode.height), (desktop.width, desktop.height));
+        covers(hwnd, desktop.width, desktop.height);
+        set_swap_chain_target(hwnd, WindowTarget::Windowed);
+        assert_eq!(window_rect(hwnd), before);
+        // One that may switches, and switches back when it leaves.
+        set_swap_chain_target(hwnd, WindowTarget::FullScreen(Some((640, 480))));
+        let mode = current_mode();
+        assert_eq!((mode.width, mode.height), (640, 480));
+        covers(hwnd, 640, 480);
+        set_swap_chain_target(hwnd, WindowTarget::Windowed);
+        let mode = current_mode();
+        assert_eq!((mode.width, mode.height), (desktop.width, desktop.height));
+        assert_eq!(window_rect(hwnd), before);
+        destroy_window(hwnd);
+    }
+
+    fn leaving_full_screen_stays_on_the_screen() {
+        // A window made for a display mode larger than the desktop's, as Just
+        // Cause 3 makes one, comes back inside the work area.
+        let desktop = desktop_mode();
+        let wide = desktop.width as i32 * 2;
+        let hwnd = create_window(WS_OVERLAPPEDWINDOW, [-660, 10, wide, 775]);
+        set_swap_chain_target(hwnd, WindowTarget::FullScreen(None));
+        set_swap_chain_target(hwnd, WindowTarget::Windowed);
+        let mut work = Rect::default();
+        let parameters = win!(
+            "user32.dll",
+            "SystemParametersInfoW",
+            fn(u32, u32, *mut Rect, u32) -> i32
+        );
+        unsafe { assert_eq!(parameters(0x30, 0, &mut work, 0), 1) };
+        let rect = window_rect(hwnd);
+        assert_eq!((rect.left, rect.top), (0, work.top), "{rect:?}");
+        assert_eq!(rect.right, desktop.width as i32);
+        assert_eq!(rect.height(), 775.min(work.height()));
+        destroy_window(hwnd);
+    }
+
+    fn the_first_window_asks_to_come_forward() {
+        let start = Instant::now();
+        let at = |millis: u64| start + Duration::from_millis(millis);
+        let mut activation = FirstActivation::default();
+        assert!(!activation.should_ask(at(0), false), "no window yet");
+        activation.shown(at(0));
+        // macOS said no, so it asks again now and then.
+        assert!(!activation.should_ask(at(100), false));
+        assert!(activation.should_ask(at(300), false));
+        assert!(!activation.should_ask(at(400), false));
+        assert!(activation.should_ask(at(600), false));
+        // Once the app is active, the player may switch away.
+        assert!(!activation.should_ask(at(700), true));
+        assert!(!activation.should_ask(at(2000), false));
+        // And it gives up after a while.
+        let mut refused = FirstActivation::default();
+        refused.shown(at(0));
+        assert!(refused.should_ask(at(9_900), false));
+        assert!(!refused.should_ask(at(10_500), false));
+        assert!(!refused.should_ask(at(20_000), false));
+    }
+
+    fn dxgi_resizes_windowed_windows() {
+        let hwnd = create_window(WS_OVERLAPPEDWINDOW, [40, 60, 400, 300]);
+        set_swap_chain_target(hwnd, WindowTarget::Resize(320, 200));
+        let client = client_rect(hwnd);
+        assert_eq!((client.right, client.bottom), (320, 200));
+        let rect = window_rect(hwnd);
+        assert_eq!((rect.left, rect.top), (40, 60), "it stays where it was");
         destroy_window(hwnd);
     }
 

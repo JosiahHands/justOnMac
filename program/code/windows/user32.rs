@@ -52,6 +52,7 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError
 use std::time::{Duration, Instant};
 use std::{mem, ptr, slice};
 
+use super::d3d11::WindowTarget;
 use super::{ComClass, Export, Guid, set_last_error};
 use crate::objc::{Id, autoreleasepool, class, selector, string, to_string};
 use crate::{log, send};
@@ -697,29 +698,33 @@ pub fn set_display_mode(width: u32, height: u32) -> bool {
 }
 
 /// Windows that DXGI made full screen, with the style and rectangle each had
-/// before.
-static BEFORE_FULL_SCREEN: Mutex<BTreeMap<usize, (usize, Rect)>> = Mutex::new(BTreeMap::new());
+/// before, and whether DXGI changed the display mode for them.
+static BEFORE_FULL_SCREEN: Mutex<BTreeMap<usize, (usize, Rect, bool)>> =
+    Mutex::new(BTreeMap::new());
 
-/// DXGI's full screen, for a swap chain's window: with a size, sets that
-/// display mode and makes the window a frameless one that covers the
-/// screen, as Windows does; with none, puts the window back.
-pub fn set_full_screen(hwnd: usize, size: Option<(u32, u32)>) {
+/// Changes a swap chain's window, as DXGI does on Windows. Full screen makes
+/// it a frameless window that covers the screen, after setting the display
+/// mode if DXGI asks for one; windowed puts it back as it was, and the mode
+/// too; a resize gives it a client area of that size.
+pub fn set_swap_chain_target(hwnd: usize, target: WindowTarget) {
     const FRAME: u32 = WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
     const SWP_FRAMECHANGED: u32 = 0x0020;
-    if !state().windows.contains_key(&hwnd) {
-        return;
-    }
+    let (style, ex_style) = match state().windows.get(&hwnd) {
+        Some(window) => (window.style, window.ex_style),
+        None => return,
+    };
     unsafe {
-        match size {
-            Some((width, height)) => {
-                // A size the display can't show keeps the desktop's mode.
-                set_display_mode(width, height);
-                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        match target {
+            WindowTarget::FullScreen(mode) => {
+                // A size the display can't show keeps the mode it has.
+                let switched = mode.is_some_and(|(width, height)| set_display_mode(width, height));
                 let mut rect = Rect::default();
                 GetWindowRect(hwnd, &mut rect);
+                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
                 lock_before_full_screen()
                     .entry(hwnd)
-                    .or_insert((style, rect));
+                    .or_insert((style, rect, false))
+                    .2 |= switched;
                 let full = (style as u32 & !FRAME) | WS_POPUP;
                 SetWindowLongPtrW(hwnd, GWL_STYLE, full as usize);
                 let mode = current_mode();
@@ -733,20 +738,37 @@ pub fn set_full_screen(hwnd: usize, size: Option<(u32, u32)>) {
                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                 );
             }
-            None => {
-                let Some((style, rect)) = lock_before_full_screen().remove(&hwnd) else {
+            WindowTarget::Windowed => {
+                let Some((style, rect, switched)) = lock_before_full_screen().remove(&hwnd) else {
                     return;
                 };
-                set_display_mode(0, 0);
+                if switched {
+                    set_display_mode(0, 0);
+                }
                 SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+                // The window goes back where it was, but on the screen: it
+                // may have been made for a larger display mode.
+                let rect = fit(rect, work_area());
                 SetWindowPos(
                     hwnd,
                     0,
                     rect.left,
                     rect.top,
-                    rect.right - rect.left,
-                    rect.bottom - rect.top,
+                    rect.width(),
+                    rect.height(),
                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+            WindowTarget::Resize(width, height) => {
+                let (left, top, right, bottom) = nonclient(style, ex_style);
+                SetWindowPos(
+                    hwnd,
+                    0,
+                    0,
+                    0,
+                    width as i32 + left + right,
+                    height as i32 + top + bottom,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
         }
@@ -754,7 +776,21 @@ pub fn set_full_screen(hwnd: usize, size: Option<(u32, u32)>) {
     update_presentation();
 }
 
-fn lock_before_full_screen() -> MutexGuard<'static, BTreeMap<usize, (usize, Rect)>> {
+/// Moves and shrinks a rectangle to fit inside `area`.
+fn fit(rect: Rect, area: Rect) -> Rect {
+    let width = rect.width().min(area.width()).max(0);
+    let height = rect.height().min(area.height()).max(0);
+    let left = rect.left.min(area.right - width).max(area.left);
+    let top = rect.top.min(area.bottom - height).max(area.top);
+    Rect {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+
+fn lock_before_full_screen() -> MutexGuard<'static, BTreeMap<usize, (usize, Rect, bool)>> {
     BEFORE_FULL_SCREEN
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -1850,6 +1886,13 @@ unsafe extern "win64" fn GetWindowRect(hwnd: usize, rect: *mut Rect) -> i32 {
             0
         }
     }
+}
+
+/// The screen below the menu bar, in Windows pixels.
+fn work_area() -> Rect {
+    let mut area = desktop_rect();
+    area.top = (25.0 / mapping().scale).round() as i32;
+    area
 }
 
 fn desktop_rect() -> Rect {
@@ -3271,12 +3314,74 @@ fn pump_events() {
         }
         send!(app, "updateWindows"; ());
         let active = send!(app, "isActive"; bool);
+        if lock_first_activation().should_ask(Instant::now(), active) {
+            send!(app, "activateIgnoringOtherApps:", true => bool; ());
+        }
         if active != state().app_active {
             app_activated(active);
         }
     });
     run_deferred();
     update_cursor();
+}
+
+/// Brings the game to the front when its first window shows, as Windows does
+/// for a program that was just started. macOS may say no for a while, such as
+/// when the game was started from a process in the background, so this asks
+/// again until the app is active or a few seconds have passed. Once the app
+/// has been active, it's the player's to switch away from.
+#[derive(Debug, Default)]
+pub struct FirstActivation {
+    /// When the first window showed.
+    shown: Option<Instant>,
+    /// When this last asked.
+    asked: Option<Instant>,
+    done: bool,
+}
+
+impl FirstActivation {
+    /// How often to ask, and for how long.
+    const EVERY: Duration = Duration::from_millis(250);
+    const FOR: Duration = Duration::from_secs(10);
+
+    /// The first window showed, and the app asked to be active.
+    pub fn shown(&mut self, now: Instant) {
+        if self.shown.is_none() {
+            self.shown = Some(now);
+            self.asked = Some(now);
+        }
+    }
+
+    /// Whether to ask macOS to make the app active, now that it is `active`
+    /// or not.
+    pub fn should_ask(&mut self, now: Instant, active: bool) -> bool {
+        let Some(shown) = self.shown else {
+            return false;
+        };
+        if active || now.saturating_duration_since(shown) > Self::FOR {
+            self.done = true;
+        }
+        if self.done
+            || self
+                .asked
+                .is_some_and(|asked| now.saturating_duration_since(asked) < Self::EVERY)
+        {
+            return false;
+        }
+        self.asked = Some(now);
+        true
+    }
+}
+
+fn lock_first_activation() -> MutexGuard<'static, FirstActivation> {
+    static FIRST_ACTIVATION: Mutex<FirstActivation> = Mutex::new(FirstActivation {
+        shown: None,
+        asked: None,
+        done: false,
+    });
+    FIRST_ACTIVATION
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Tells the game that the app became active or inactive.
@@ -3424,6 +3529,7 @@ fn sync_now(hwnd: usize) {
                 return;
             }
             send!(app, "activateIgnoringOtherApps:", true => bool; ());
+            lock_first_activation().shown(Instant::now());
         }
         let window = ns_window as Id;
         if send!(window, "styleMask"; u64) != mask {
@@ -4772,11 +4878,7 @@ unsafe fn system_parameters(action: u32, _parameter: u32, data: *mut c_void) -> 
     unsafe {
         match action {
             // SPI_GETWORKAREA.
-            0x30 => {
-                let mut area = desktop_rect();
-                area.top = (25.0 / mapping().scale).round() as i32;
-                put(data.cast::<Rect>(), area);
-            }
+            0x30 => put(data.cast::<Rect>(), work_area()),
             // SPI_GETSCREENSAVEACTIVE, SPI_GETSCREENSAVERRUNNING.
             0x10 | 0x72 => put(data.cast::<i32>(), 0),
             // SPI_GETMOUSE: the thresholds and the acceleration.
@@ -9771,9 +9873,10 @@ static NETWORK_LIST_MANAGER_VTABLE: Vtable<16> = Vtable([
     network_list_reference as *const (),
     network_list_reference as *const (),
     network_list_type_info_count as *const (),
+    // GetTypeInfo: there is no type library, so callers find names below.
     com_not_implemented as *const (),
-    com_not_implemented as *const (),
-    com_not_implemented as *const (),
+    network_list_ids_of_names as *const (),
+    network_list_invoke as *const (),
     // GetNetworks, GetNetwork, GetNetworkConnections, GetNetworkConnection.
     com_not_implemented as *const (),
     com_not_implemented as *const (),
@@ -9830,6 +9933,111 @@ unsafe extern "win64" fn network_list_type_info_count(
     }
     unsafe { *count = 0 };
     S_OK
+}
+
+/// INetworkListManager's methods, by their DISPIDs in netlistmgr.idl.
+const NETWORK_LIST_NAMES: [&str; 9] = [
+    "GetNetworks",
+    "GetNetwork",
+    "GetNetworkConnections",
+    "GetNetworkConnection",
+    "IsConnectedToInternet",
+    "IsConnected",
+    "GetConnectivity",
+    "SetSimulatedProfileInfo",
+    "ClearSimulatedProfileInfo",
+];
+const DISPID_UNKNOWN: i32 = -1;
+const DISP_E_MEMBERNOTFOUND: i32 = 0x8002_0003_u32 as i32;
+const DISP_E_UNKNOWNNAME: i32 = 0x8002_0006_u32 as i32;
+const DISP_E_BADPARAMCOUNT: i32 = 0x8002_000E_u32 as i32;
+const VT_I4: u16 = 3;
+const VT_BOOL: u16 = 11;
+
+/// IDispatch::GetIDsOfNames, for games that call the methods by name. The
+/// first name is a method's; the others would name its arguments, which
+/// these don't take by name.
+unsafe extern "win64" fn network_list_ids_of_names(
+    _this: *mut NetworkListManager,
+    _iid: *const Guid,
+    names: *const *const u16,
+    count: u32,
+    _locale: u32,
+    ids: *mut i32,
+) -> i32 {
+    if names.is_null() || ids.is_null() {
+        return E_POINTER;
+    }
+    let mut result = S_OK;
+    for index in 0..count as usize {
+        let id = unsafe { read_w(*names.add(index)) }
+            .filter(|_| index == 0)
+            .and_then(|name| {
+                NETWORK_LIST_NAMES
+                    .iter()
+                    .position(|known| known.eq_ignore_ascii_case(&name))
+            })
+            .map_or(DISPID_UNKNOWN, |position| position as i32 + 1);
+        if id == DISPID_UNKNOWN {
+            result = DISP_E_UNKNOWNNAME;
+        }
+        unsafe { *ids.add(index) = id };
+    }
+    result
+}
+
+/// IDispatch::Invoke. The methods that answer whether the computer is online
+/// give a VARIANT; the ones that hand out networks aren't there, as in the
+/// method table.
+#[allow(clippy::too_many_arguments)]
+unsafe extern "win64" fn network_list_invoke(
+    _this: *mut NetworkListManager,
+    id: i32,
+    _iid: *const Guid,
+    _locale: u32,
+    flags: u16,
+    params: *const DispParams,
+    result: *mut [u8; 24],
+    _exception: *mut c_void,
+    _bad_argument: *mut u32,
+) -> i32 {
+    const DISPATCH_METHOD: u16 = 1;
+    const DISPATCH_PROPERTYGET: u16 = 2;
+    if flags & (DISPATCH_METHOD | DISPATCH_PROPERTYGET) == 0 {
+        return DISP_E_MEMBERNOTFOUND;
+    }
+    let arguments = unsafe { params.as_ref() }.map_or(0, |params| params.arguments);
+    let (kind, value) = match id {
+        5 | 6 => (VT_BOOL, VARIANT_TRUE as u16 as u64),
+        7 => (VT_I4, NLM_CONNECTIVITY_INTERNET as u64),
+        9 => {
+            return if arguments == 0 {
+                S_OK
+            } else {
+                DISP_E_BADPARAMCOUNT
+            };
+        }
+        1..=4 | 8 => return E_NOTIMPL,
+        _ => return DISP_E_MEMBERNOTFOUND,
+    };
+    if arguments != 0 {
+        return DISP_E_BADPARAMCOUNT;
+    }
+    if let Some(result) = unsafe { result.as_mut() } {
+        *result = [0; 24];
+        result[..2].copy_from_slice(&kind.to_le_bytes());
+        result[8..16].copy_from_slice(&value.to_le_bytes());
+    }
+    S_OK
+}
+
+/// DISPPARAMS.
+#[repr(C)]
+struct DispParams {
+    values: *mut c_void,
+    named: *mut i32,
+    arguments: u32,
+    named_arguments: u32,
 }
 
 unsafe extern "win64" fn network_list_connected(

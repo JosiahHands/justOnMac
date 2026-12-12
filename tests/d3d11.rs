@@ -12,7 +12,9 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use just_on_mac::objc::{self, Id};
 use just_on_mac::send;
@@ -138,8 +140,11 @@ const DXGI_DEVICE_GET_MAXIMUM_FRAME_LATENCY: usize = 13;
 const SWAP_GET_DEVICE: usize = 7;
 const SWAP_PRESENT: usize = 8;
 const SWAP_GET_BUFFER: usize = 9;
+const SWAP_SET_FULLSCREEN_STATE: usize = 10;
+const SWAP_GET_FULLSCREEN_STATE: usize = 11;
 const SWAP_GET_DESC: usize = 12;
 const SWAP_RESIZE_BUFFERS: usize = 13;
+const SWAP_RESIZE_TARGET: usize = 14;
 const SWAP_GET_LAST_PRESENT_COUNT: usize = 17;
 
 const RGBA8: u32 = 28;
@@ -2086,6 +2091,197 @@ fn swap_chains_present_into_a_metal_layer() {
             release(object);
         }
     }
+}
+
+/// What swap chains asked of their windows, by window.
+static TARGETS: Mutex<Vec<(usize, WindowTarget)>> = Mutex::new(Vec::new());
+/// A swap chain to switch back to windowed while its window goes full
+/// screen, as a game's window procedure might, and what that call gave.
+static INTERRUPT: AtomicUsize = AtomicUsize::new(0);
+static INTERRUPTED: AtomicI32 = AtomicI32::new(0);
+
+fn record_target(window: usize, target: WindowTarget) {
+    TARGETS.lock().unwrap().push((window, target));
+    let chain = INTERRUPT.swap(0, Ordering::SeqCst) as P;
+    if !chain.is_null() {
+        let code = unsafe {
+            call!(chain, SWAP_SET_FULLSCREEN_STATE, 0i32 => i32, null_mut::<c_void>() => P; i32)
+        };
+        INTERRUPTED.store(code, Ordering::SeqCst);
+    }
+}
+
+fn targets_of(window: usize) -> Vec<WindowTarget> {
+    let targets = TARGETS.lock().unwrap();
+    targets
+        .iter()
+        .filter(|&&(of, _)| of == window)
+        .map(|&(_, target)| target)
+        .collect()
+}
+
+/// A swap chain for a window that isn't there, which the test handler
+/// stands in for, with the factory, adapter and DXGI device it came from.
+unsafe fn target_swap_chain(gfx: &Gfx, window: usize, windowed: bool, flags: u32) -> [P; 4] {
+    set_target_handler(record_target);
+    unsafe {
+        let mut dxgi = null_mut();
+        call!(gfx.device, QUERY_INTERFACE, &IID_DXGI_DEVICE => *const [u8; 16], &mut dxgi => *mut P; i32);
+        let mut adapter = null_mut();
+        call!(dxgi, DXGI_DEVICE_GET_ADAPTER, &mut adapter => *mut P; i32);
+        let mut factory = null_mut();
+        call!(adapter, DXGI_GET_PARENT, &IID_DXGI_FACTORY => *const [u8; 16], &mut factory => *mut P; i32);
+        let desc = SwapChainDesc {
+            BufferDesc: ModeDesc {
+                Width: 64,
+                Height: 32,
+                Format: RGBA8,
+                ..ModeDesc::default()
+            },
+            SampleCount: 1,
+            BufferUsage: 0x20,
+            BufferCount: 2,
+            OutputWindow: window,
+            Windowed: windowed as i32,
+            Flags: flags,
+            ..SwapChainDesc::default()
+        };
+        let mut chain = null_mut();
+        assert_eq!(
+            call!(factory, FACTORY_CREATE_SWAP_CHAIN, gfx.device => P, &desc => *const SwapChainDesc, &mut chain => *mut P; i32),
+            0
+        );
+        [chain, factory, adapter, dxgi]
+    }
+}
+
+unsafe fn is_full_screen(chain: P) -> bool {
+    let mut on = 0i32;
+    unsafe {
+        call!(chain, SWAP_GET_FULLSCREEN_STATE, &mut on => *mut i32, null_mut::<P>() => *mut P; i32);
+    }
+    on != 0
+}
+
+unsafe fn set_full_screen(chain: P, on: bool) -> i32 {
+    unsafe {
+        call!(chain, SWAP_SET_FULLSCREEN_STATE, on as i32 => i32, null_mut::<c_void>() => P; i32)
+    }
+}
+
+unsafe fn resize_target(chain: P, width: u32, height: u32) -> i32 {
+    let mode = ModeDesc {
+        Width: width,
+        Height: height,
+        ..ModeDesc::default()
+    };
+    unsafe { call!(chain, SWAP_RESIZE_TARGET, &mode => *const ModeDesc; i32) }
+}
+
+#[test]
+fn full_screen_changes_wait_for_each_other() {
+    let gfx = Gfx::new();
+    let window = 0x7001;
+    unsafe {
+        let objects = target_swap_chain(&gfx, window, true, 2);
+        let chain = objects[0];
+        // Leaving full screen while the window is still going full screen
+        // waits, as DXGI does, so the window and DXGI agree afterwards.
+        INTERRUPT.store(chain as usize, Ordering::SeqCst);
+        assert_eq!(set_full_screen(chain, true), 0);
+        assert_eq!(
+            INTERRUPTED.load(Ordering::SeqCst),
+            DXGI_STATUS_MODE_CHANGE_IN_PROGRESS
+        );
+        assert!(is_full_screen(chain));
+        assert_eq!(
+            targets_of(window),
+            [WindowTarget::FullScreen(Some((64, 32)))]
+        );
+        // Once that's done, it can leave.
+        assert_eq!(set_full_screen(chain, false), 0);
+        assert!(!is_full_screen(chain));
+        assert_eq!(targets_of(window).last(), Some(&WindowTarget::Windowed));
+        for object in objects {
+            release(object);
+        }
+    }
+}
+
+#[test]
+fn only_mode_switching_swap_chains_change_the_display_mode() {
+    let gfx = Gfx::new();
+    unsafe {
+        // Without DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH, the display keeps
+        // its mode.
+        let window = 0x7002;
+        let objects = target_swap_chain(&gfx, window, true, 0);
+        assert_eq!(set_full_screen(objects[0], true), 0);
+        assert_eq!(resize_target(objects[0], 640, 480), 0);
+        assert_eq!(
+            targets_of(window),
+            [
+                WindowTarget::FullScreen(None),
+                WindowTarget::FullScreen(None)
+            ]
+        );
+        objects.into_iter().for_each(|object| _ = release(object));
+        let window = 0x7003;
+        let objects = target_swap_chain(&gfx, window, false, 0);
+        assert_eq!(targets_of(window), [WindowTarget::FullScreen(None)]);
+        objects.into_iter().for_each(|object| _ = release(object));
+        // With it, full screen takes the buffers' size, and ResizeTarget the
+        // size it's given.
+        let window = 0x7004;
+        let objects = target_swap_chain(&gfx, window, true, 2);
+        assert_eq!(set_full_screen(objects[0], true), 0);
+        assert_eq!(resize_target(objects[0], 640, 480), 0);
+        assert_eq!(
+            targets_of(window),
+            [
+                WindowTarget::FullScreen(Some((64, 32))),
+                WindowTarget::FullScreen(Some((640, 480)))
+            ]
+        );
+        objects.into_iter().for_each(|object| _ = release(object));
+    }
+}
+
+#[test]
+fn windowed_resize_target_resizes_the_window() {
+    let gfx = Gfx::new();
+    let window = 0x7005;
+    unsafe {
+        let objects = target_swap_chain(&gfx, window, true, 0);
+        assert_eq!(resize_target(objects[0], 800, 600), 0);
+        assert_eq!(targets_of(window), [WindowTarget::Resize(800, 600)]);
+        objects.into_iter().for_each(|object| _ = release(object));
+    }
+}
+
+#[test]
+fn each_swap_chain_counts_its_own_frame_rate() {
+    let start = Instant::now();
+    let at = |tenths: u64| start + Duration::from_millis(tenths * 100);
+    // A swap chain made while another has been presenting for a while
+    // starts its own count, so neither sees the other's frames.
+    let mut first = FrameRate::default();
+    for tenth in 0..50 {
+        assert_eq!(first.present(at(tenth)), None);
+    }
+    let mut second = FrameRate::default();
+    for tenth in 50..100 {
+        assert_eq!(first.present(at(tenth)), None);
+        assert_eq!(second.present(at(tenth)), None);
+    }
+    assert_eq!(first.present(at(100)), Some(10.0));
+    for tenth in 100..150 {
+        assert_eq!(second.present(at(tenth)), None);
+    }
+    assert_eq!(second.present(at(150)), Some(10.0));
+    // And then counts again from there.
+    assert_eq!(second.present(at(200)), None);
+    assert_eq!(second.present(at(250)), Some(0.2));
 }
 
 #[test]
