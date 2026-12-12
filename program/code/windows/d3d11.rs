@@ -743,14 +743,21 @@ impl<const N: usize> Vtbl<N> {
 /// Data the game attached to an object with `SetPrivateData`.
 enum Private {
     Data(Vec<u8>),
-    Interface(*mut c_void),
+    /// Shared, so `GetPrivateData` can keep it alive past the lock without
+    /// running the game's `AddRef` under it.
+    Interface(Arc<Unknown>),
 }
 
-impl Drop for Private {
+/// A reference to someone's COM object, released when dropped.
+struct Unknown(*mut c_void);
+
+// COM objects that are private data can be used from any thread.
+unsafe impl Send for Unknown {}
+unsafe impl Sync for Unknown {}
+
+impl Drop for Unknown {
     fn drop(&mut self) {
-        if let Private::Interface(object) = *self {
-            unsafe { release_unknown(object) };
-        }
+        unsafe { release_unknown(self.0) };
     }
 }
 
@@ -798,13 +805,16 @@ impl<T> Ref<T> {
     /// Adds a reference to an object the game passed in.
     unsafe fn from_raw(object: *mut T) -> Option<Ref<T>> {
         let object = NonNull::new(object)?;
-        add_ref(object.as_ptr().cast());
+        add_ref_counted(object.as_ptr().cast());
         Some(Ref(object))
     }
 
     /// Gives this reference to the game.
     fn into_raw(self) -> *mut T {
         let object = self.0.as_ptr();
+        if let Some(internal) = unsafe { internal_refs(object.cast()) } {
+            *lock(internal) -= 1;
+        }
         std::mem::forget(self);
         object
     }
@@ -827,14 +837,47 @@ impl<T> Deref for Ref<T> {
 
 impl<T> Clone for Ref<T> {
     fn clone(&self) -> Self {
-        unsafe { add_ref(self.0.as_ptr().cast()) };
+        unsafe { add_ref_counted(self.0.as_ptr().cast()) };
         Ref(self.0)
     }
 }
 
 impl<T> Drop for Ref<T> {
     fn drop(&mut self) {
-        unsafe { release(self.0.as_ptr().cast()) };
+        let object: *mut Header = self.0.as_ptr().cast();
+        unsafe {
+            let Some(internal) = internal_refs(object) else {
+                release(object);
+                return;
+            };
+            let mut internal = lock(internal);
+            *internal -= 1;
+            let left = (*object).refs.fetch_sub(1, AcqRel) - 1;
+            drop(internal);
+            if left == 0 {
+                ((*object).free)(object);
+            }
+        }
+    }
+}
+
+/// For a device, how many of its references are [`Ref`]s here, not the
+/// game's. They change together with its count, under this lock.
+unsafe fn internal_refs<'a>(object: *mut Header) -> Option<&'a Mutex<u32>> {
+    ((*object).vtbl == DEVICE_VTBL.ptr()).then(|| &(*object.cast::<Device>()).internal)
+}
+
+/// Adds a reference that a [`Ref`] holds.
+unsafe fn add_ref_counted(object: *mut Header) {
+    match internal_refs(object) {
+        Some(internal) => {
+            let mut internal = lock(internal);
+            add_ref(object);
+            *internal += 1;
+        }
+        None => {
+            add_ref(object);
+        }
     }
 }
 
@@ -927,14 +970,19 @@ unsafe fn get_private(
         return DXGI_ERROR_MORE_DATA;
     }
     *size = needed;
-    match value {
-        Private::Data(bytes) => ptr::copy_nonoverlapping(bytes.as_ptr(), data.cast(), bytes.len()),
-        Private::Interface(object) => {
-            // Under the lock, so another thread can't release it first.
-            add_ref_unknown(*object);
-            *data.cast::<*mut c_void>() = *object;
+    let object = match value {
+        Private::Data(bytes) => {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), data.cast(), bytes.len());
+            return S_OK;
         }
-    }
+        // Kept alive by this clone if another thread replaces it.
+        Private::Interface(object) => object.clone(),
+    };
+    // The object's AddRef is the game's code, which may use this object's
+    // private data, so it runs after unlocking, as does the clone's Release.
+    drop(private);
+    add_ref_unknown(object.0);
+    *data.cast::<*mut c_void>() = object.0;
     S_OK
 }
 
@@ -989,7 +1037,7 @@ unsafe extern "win64" fn child_set_private_data_interface(
     set_private(
         &(*this).head,
         guid,
-        (!object.is_null()).then_some(Private::Interface(object)),
+        (!object.is_null()).then(|| Private::Interface(Arc::new(Unknown(object)))),
     )
 }
 
@@ -2649,7 +2697,7 @@ unsafe extern "win64" fn dxgi_set_private_data_interface(
     set_private(
         &*this,
         guid,
-        (!object.is_null()).then_some(Private::Interface(object)),
+        (!object.is_null()).then(|| Private::Interface(Arc::new(Unknown(object)))),
     )
 }
 
@@ -3156,6 +3204,8 @@ pub struct Device {
     level: u32,
     exception_mode: AtomicU32,
     latency: AtomicU32,
+    /// See [`internal_refs`].
+    internal: Mutex<u32>,
 }
 
 /// The IDXGIDevice1 face of a device.
@@ -3168,7 +3218,7 @@ struct DxgiFace {
 static DEVICE_VTBL: Vtbl<43> = Vtbl([
     device_query_interface as *const c_void,
     add_ref as *const c_void,
-    release as *const c_void,
+    device_release as *const c_void,
     device_create_buffer as *const c_void,
     device_create_texture1d as *const c_void,
     device_create_texture2d as *const c_void,
@@ -3248,6 +3298,7 @@ unsafe fn new_device(
         level,
         exception_mode: AtomicU32::new(0),
         latency: AtomicU32::new(3),
+        internal: Mutex::new(1),
     });
     (*device.ptr()).dxgi.device = device.ptr();
     // Not counted, as the device owns its immediate context.
@@ -3275,6 +3326,47 @@ impl Device {
     fn context(&self) -> &Ref<Context> {
         self.context.get().expect("the device has its context")
     }
+}
+
+/// The game's Release of the device, through any of its interfaces or its
+/// immediate context.
+///
+/// The immediate context holds what's bound to it, and each of those holds
+/// the device, so they'd keep each other alive forever. When the game lets
+/// go of its last reference, then, the context lets go of what's bound,
+/// which frees the device unless the game still holds one of its objects.
+/// Getting the device from that object works as before.
+unsafe extern "win64" fn device_release(this: *mut Device) -> u32 {
+    let internal = lock(&(*this).internal);
+    let left = (*this).head.refs.fetch_sub(1, AcqRel) - 1;
+    let unowned = left == *internal;
+    drop(internal);
+    if left == 0 {
+        ((*this).head.free)(this.cast());
+    } else if unowned {
+        unbind_all(this);
+    }
+    left
+}
+
+/// Lets go of everything the immediate context holds, once the work it
+/// has recorded is sent to the GPU. That may free the device.
+unsafe fn unbind_all(device: *mut Device) {
+    let Some(context) = (*device).context.get() else {
+        return;
+    };
+    // Something here may be releasing the device while it holds the lock.
+    // It'll check again when the game next lets go.
+    let Ok(mut imm) = context.imm.try_lock() else {
+        return;
+    };
+    let state = std::mem::take(&mut imm.st);
+    let occlusion = imm.ex.as_mut().and_then(|ex| {
+        autoreleasepool(|| ex.flush());
+        ex.occlusion.take()
+    });
+    drop(imm);
+    drop((state, occlusion));
 }
 
 unsafe extern "win64" fn device_query_interface(
@@ -3511,7 +3603,7 @@ unsafe extern "win64" fn dxgi_device_add_ref(this: *mut DxgiFace) -> u32 {
 }
 
 unsafe extern "win64" fn dxgi_device_release(this: *mut DxgiFace) -> u32 {
-    release(dxgi_face_device(this).cast())
+    device_release(dxgi_face_device(this))
 }
 
 unsafe extern "win64" fn dxgi_device_set_private_data(
@@ -5406,6 +5498,15 @@ unsafe extern "win64" fn device_create_sampler_state(
         msg!(d, "setBorderColor:", border => u64; ());
         msg!(d, "setLodMinClamp:", desc.MinLOD.max(0.0) => f32; ());
         msg!(d, "setLodMaxClamp:", desc.MaxLOD.max(desc.MinLOD.max(0.0)) => f32; ());
+        // Metal has a sampler bias from macOS 26.
+        if desc.MipLODBias != 0.0 {
+            let set_bias = crate::objc::selector("setLodBias:");
+            if msg!(d, "respondsToSelector:", set_bias => Id; bool) {
+                msg!(d, "setLodBias:", desc.MipLODBias.clamp(-16.0, 15.99) => f32; ());
+            } else {
+                log_once("samplers' MipLODBias needs macOS 26, so it's ignored");
+            }
+        }
         if (filter >> 7) & 3 == 1 {
             msg!(d, "setCompareFunction:", compare(desc.ComparisonFunc) => u64; ());
         }
@@ -5911,23 +6012,21 @@ struct State {
 const GRAPHICS: [usize; 5] = [VS, HS, DS, GS, PS];
 
 impl State {
-    /// Whether a shader resource view for `stage` overlaps a view bound
-    /// for writing. Direct3D binds nothing in its place then.
-    fn writing(&self, stage: usize, input: &View) -> bool {
-        let writes = |output: &Ref<View>| output.writes_into(input);
-        if stage == CS {
-            return self.stages[CS].uavs.iter().flatten().any(writes);
-        }
+    /// Whether a shader resource view overlaps a view bound for writing,
+    /// by draws or by compute shaders. Direct3D binds nothing in its place
+    /// then, whichever stage it's for.
+    fn writing(&self, input: &View) -> bool {
         let outputs = self.rtvs.iter().chain([&self.dsv]).chain(&self.ps_uavs);
-        outputs.flatten().any(writes)
+        let mut outputs = outputs.chain(&self.stages[CS].uavs).flatten();
+        outputs.any(|output| output.writes_into(input))
     }
 
-    /// Unbinds the shader resource views of `stages` that `outputs`, just
-    /// bound for writing, overlap, as Direct3D does.
-    fn unbind_inputs(&mut self, stages: &[usize], outputs: &[Option<Ref<View>>]) {
+    /// Unbinds the shader resource views of every stage, compute too, that
+    /// `outputs`, just bound for writing, overlap, as Direct3D does.
+    fn unbind_inputs(&mut self, outputs: &[Option<Ref<View>>]) {
         for output in outputs.iter().flatten() {
-            for &stage in stages {
-                for slot in &mut self.stages[stage].srvs {
+            for stage in &mut self.stages {
+                for slot in &mut stage.srvs {
                     if slot.as_ref().is_some_and(|input| output.writes_into(input)) {
                         *slot = None;
                     }
@@ -8485,7 +8584,8 @@ impl Exec {
             return;
         }
         // Only the view's mips and slices change, from its first mip, so
-        // Metal gets a view of those, in the texture's own format.
+        // Metal gets a view of those, in the view's format: an sRGB view
+        // averages colors as sRGB, not as the UNORM the texture may be.
         let ty = match texture.ty {
             MTL_TEX_CUBE | MTL_TEX_CUBE_ARRAY => MTL_TEX_2D_ARRAY,
             ty => ty,
@@ -8493,7 +8593,7 @@ impl Exec {
         let mips = (view.first_mip, view.mips);
         let slices = (view.first_slice, view.slices);
         let resource = &view.resource;
-        let Some(part) = texture_view(texture, resource, texture.pixel, ty, mips, slices, false)
+        let Some(part) = texture_view(texture, resource, view.pixel, ty, mips, slices, false)
         else {
             return;
         };
@@ -8631,6 +8731,32 @@ impl Exec {
         let size = (size as usize).min(query_size(query.ty) as usize);
         ptr::copy_nonoverlapping(answer.as_ptr(), data.cast::<u8>(), size);
         S_OK
+    }
+
+    /// Whether `SetPredication` turns off a draw, dispatch, clear or copy
+    /// now: when the predicate's answer is the value it was set with. That
+    /// waits for the GPU to answer, unless the predicate is only a hint.
+    unsafe fn predicated_off(&mut self, state: &State) -> bool {
+        let Some(query) = &state.predicate else {
+            return false;
+        };
+        let (serial, ended) = {
+            let state = lock(&query.state);
+            (state.serial, state.ended)
+        };
+        if !ended {
+            return false;
+        }
+        const PREDICATE_HINT: u32 = 1;
+        if !self.done(serial) {
+            if query.misc & PREDICATE_HINT != 0 {
+                return false;
+            }
+            self.wait(serial);
+        }
+        let mut answer = 0u32;
+        let result = self.query_data(query, (&raw mut answer).cast(), 4, 0);
+        result == S_OK && (answer != 0) == (state.predicate_value != 0)
     }
 
     /// Draws a back buffer into a window's next drawable and shows it.
@@ -8790,6 +8916,15 @@ impl Imm {
         }
     }
 
+    /// Like `exec`, for the calls `SetPredication` can turn off.
+    fn exec_predicated(&mut self, work: impl FnOnce(&mut Exec, &State)) {
+        self.exec(|ex, st| {
+            if !unsafe { ex.predicated_off(st) } {
+                work(ex, st)
+            }
+        })
+    }
+
     fn execute(&mut self, list: &CommandList, restore: bool) {
         let saved = restore.then(|| self.st.clone());
         self.st = State::default();
@@ -8861,7 +8996,7 @@ unsafe extern "win64" fn ctx_add_ref(this: *mut Context) -> u32 {
 unsafe extern "win64" fn ctx_release(this: *mut Context) -> u32 {
     match (*this).deferred {
         true => release(this.cast()),
-        false => release((*this).device.ptr().cast()),
+        false => device_release((*this).device.ptr()),
     }
 }
 
@@ -8915,6 +9050,10 @@ impl Context {
 
     fn exec(&self, work: impl Fn(&mut Exec, &State) + Send + Sync + 'static) {
         self.run(move |imm| imm.exec(&work));
+    }
+
+    fn exec_predicated(&self, work: impl Fn(&mut Exec, &State) + Send + Sync + 'static) {
+        self.run(move |imm| imm.exec_predicated(&work));
     }
 }
 
@@ -9001,7 +9140,7 @@ unsafe extern "win64" fn set_srvs<const S: usize>(
     (*this).run(move |imm| {
         let list: Vec<_> = list
             .iter()
-            .map(|view| view.clone().filter(|view| !imm.st.writing(S, view)))
+            .map(|view| view.clone().filter(|view| !imm.st.writing(view)))
             .collect();
         set_slots(&mut imm.st.stages[S].srvs, start, &list);
     });
@@ -9067,7 +9206,7 @@ unsafe extern "win64" fn get_shader<const S: usize>(
 }
 
 unsafe extern "win64" fn ctx_draw_indexed(this: *mut Context, count: u32, start: u32, base: i32) {
-    (*this).exec(move |ex, st| {
+    (*this).exec_predicated(move |ex, st| {
         ex.draw(
             st,
             Draw::Indexed {
@@ -9083,7 +9222,7 @@ unsafe extern "win64" fn ctx_draw_indexed(this: *mut Context, count: u32, start:
 }
 
 unsafe extern "win64" fn ctx_draw(this: *mut Context, count: u32, start: u32) {
-    (*this).exec(move |ex, st| {
+    (*this).exec_predicated(move |ex, st| {
         ex.draw(
             st,
             Draw::Plain {
@@ -9105,7 +9244,7 @@ unsafe extern "win64" fn ctx_draw_indexed_instanced(
     base: i32,
     first_instance: u32,
 ) {
-    (*this).exec(move |ex, st| {
+    (*this).exec_predicated(move |ex, st| {
         ex.draw(
             st,
             Draw::Indexed {
@@ -9127,7 +9266,7 @@ unsafe extern "win64" fn ctx_draw_instanced(
     start: u32,
     first_instance: u32,
 ) {
-    (*this).exec(move |ex, st| {
+    (*this).exec_predicated(move |ex, st| {
         ex.draw(
             st,
             Draw::Plain {
@@ -9151,7 +9290,7 @@ unsafe extern "win64" fn ctx_draw_indexed_instanced_indirect(
     offset: u32,
 ) {
     let args = Ref::from_raw(args);
-    (*this).exec(move |ex, st| {
+    (*this).exec_predicated(move |ex, st| {
         ex.draw(
             st,
             Draw::Indirect {
@@ -9169,7 +9308,7 @@ unsafe extern "win64" fn ctx_draw_instanced_indirect(
     offset: u32,
 ) {
     let args = Ref::from_raw(args);
-    (*this).exec(move |ex, st| {
+    (*this).exec_predicated(move |ex, st| {
         ex.draw(
             st,
             Draw::Indirect {
@@ -9182,7 +9321,7 @@ unsafe extern "win64" fn ctx_draw_instanced_indirect(
 }
 
 unsafe extern "win64" fn ctx_dispatch(this: *mut Context, x: u32, y: u32, z: u32) {
-    (*this).exec(move |ex, st| ex.dispatch(st, [x, y, z], None));
+    (*this).exec_predicated(move |ex, st| ex.dispatch(st, [x, y, z], None));
 }
 
 unsafe extern "win64" fn ctx_dispatch_indirect(
@@ -9193,7 +9332,7 @@ unsafe extern "win64" fn ctx_dispatch_indirect(
     let Some(args) = Ref::from_raw(args) else {
         return;
     };
-    (*this).exec(move |ex, st| ex.dispatch(st, [0; 3], Some((&args, offset))));
+    (*this).exec_predicated(move |ex, st| ex.dispatch(st, [0; 3], Some((&args, offset))));
 }
 
 /// The bytes of a mapped subresource as a deferred context keeps them.
@@ -9403,8 +9542,8 @@ unsafe extern "win64" fn ctx_om_set_render_targets(
         imm.st.rtvs = nones();
         set_slots(&mut imm.st.rtvs, 0, &rtvs);
         imm.st.dsv = dsv.clone();
-        imm.st.unbind_inputs(&GRAPHICS, &rtvs);
-        imm.st.unbind_inputs(&GRAPHICS, std::slice::from_ref(&dsv));
+        imm.st.unbind_inputs(&rtvs);
+        imm.st.unbind_inputs(std::slice::from_ref(&dsv));
     });
 }
 
@@ -9429,13 +9568,13 @@ unsafe extern "win64" fn ctx_om_set_render_targets_and_uavs(
             imm.st.rtvs = nones();
             set_slots(&mut imm.st.rtvs, 0, rtvs);
             imm.st.dsv = dsv.clone();
-            imm.st.unbind_inputs(&GRAPHICS, rtvs);
-            imm.st.unbind_inputs(&GRAPHICS, std::slice::from_ref(dsv));
+            imm.st.unbind_inputs(rtvs);
+            imm.st.unbind_inputs(std::slice::from_ref(dsv));
         }
         if let Some(uavs) = &uavs {
             imm.st.ps_uavs = nones();
             set_slots(&mut imm.st.ps_uavs, uav_start, uavs);
-            imm.st.unbind_inputs(&GRAPHICS, uavs);
+            imm.st.unbind_inputs(uavs);
         }
     });
 }
@@ -9541,7 +9680,7 @@ unsafe extern "win64" fn ctx_copy_subresource_region(
         return;
     };
     let region = region.as_ref().copied();
-    (*this).exec(move |ex, _| ex.copy(&dst, dst_sub, [x, y, z], &src, src_sub, region));
+    (*this).exec_predicated(move |ex, _| ex.copy(&dst, dst_sub, [x, y, z], &src, src_sub, region));
 }
 
 unsafe extern "win64" fn ctx_copy_resource(
@@ -9552,7 +9691,7 @@ unsafe extern "win64" fn ctx_copy_resource(
     let (Some(dst), Some(src)) = (Ref::from_raw(dst), Ref::from_raw(src)) else {
         return;
     };
-    (*this).exec(move |ex, _| {
+    (*this).exec_predicated(move |ex, _| {
         for sub in 0..src.subresources().min(dst.subresources()) {
             ex.copy(&dst, sub, [0; 3], &src, sub, None);
         }
@@ -9605,9 +9744,11 @@ unsafe extern "win64" fn ctx_update_subresource(
             return;
         }
         let bytes = std::slice::from_raw_parts(data.cast::<u8>(), size).to_vec();
-        context.exec(move |ex, _| ex.update(&dst, sub, region, bytes.as_ptr(), row, slice));
+        context
+            .exec_predicated(move |ex, _| ex.update(&dst, sub, region, bytes.as_ptr(), row, slice));
     } else {
-        lock(&context.imm).exec(|ex, _| ex.update(&dst, sub, region, data.cast(), row, slice));
+        lock(&context.imm)
+            .exec_predicated(|ex, _| ex.update(&dst, sub, region, data.cast(), row, slice));
     }
 }
 
@@ -9620,7 +9761,7 @@ unsafe extern "win64" fn ctx_copy_structure_count(
     let (Some(dst), Some(uav)) = (Ref::from_raw(dst), Ref::from_raw(uav)) else {
         return;
     };
-    (*this).exec(move |ex, _| {
+    (*this).exec_predicated(move |ex, _| {
         let (Some(counter), Some(target)) = (uav.counter(), dst.buffer()) else { return };
         if offset as usize + 4 > dst.desc.width as usize {
             return;
@@ -9642,7 +9783,7 @@ unsafe extern "win64" fn ctx_clear_render_target_view(
         return;
     };
     let color = if color.is_null() { [0.0; 4] } else { *color };
-    (*this).exec(move |ex, _| ex.clear_target(&view, Some(color), None, None));
+    (*this).exec_predicated(move |ex, _| ex.clear_target(&view, Some(color), None, None));
 }
 
 unsafe extern "win64" fn ctx_clear_uav_uint(
@@ -9655,7 +9796,7 @@ unsafe extern "win64" fn ctx_clear_uav_uint(
     };
     let values = if values.is_null() { [0; 4] } else { *values };
     let floats = values.map(|v| v as f32);
-    (*this).exec(move |ex, _| ex.clear_uav(&view, floats, values, true));
+    (*this).exec_predicated(move |ex, _| ex.clear_uav(&view, floats, values, true));
 }
 
 unsafe extern "win64" fn ctx_clear_uav_float(
@@ -9668,7 +9809,7 @@ unsafe extern "win64" fn ctx_clear_uav_float(
     };
     let values = if values.is_null() { [0.0; 4] } else { *values };
     let uints = values.map(|v| v as u32);
-    (*this).exec(move |ex, _| ex.clear_uav(&view, values, uints, false));
+    (*this).exec_predicated(move |ex, _| ex.clear_uav(&view, values, uints, false));
 }
 
 unsafe extern "win64" fn ctx_clear_depth_stencil_view(
@@ -9686,14 +9827,14 @@ unsafe extern "win64" fn ctx_clear_depth_stencil_view(
     if depth.is_none() && stencil.is_none() {
         return;
     }
-    (*this).exec(move |ex, _| ex.clear_target(&view, None, depth, stencil));
+    (*this).exec_predicated(move |ex, _| ex.clear_target(&view, None, depth, stencil));
 }
 
 unsafe extern "win64" fn ctx_generate_mips(this: *mut Context, view: *mut View) {
     let Some(view) = Ref::from_raw(view) else {
         return;
     };
-    (*this).exec(move |ex, _| ex.generate_mips(&view));
+    (*this).exec_predicated(move |ex, _| ex.generate_mips(&view));
 }
 
 unsafe extern "win64" fn ctx_set_resource_min_lod(
@@ -9728,7 +9869,7 @@ unsafe extern "win64" fn ctx_resolve_subresource(
     let (Some(dst), Some(src)) = (Ref::from_raw(dst), Ref::from_raw(src)) else {
         return;
     };
-    (*this).exec(move |ex, _| ex.resolve(&dst, dst_sub, &src, src_sub, format));
+    (*this).exec_predicated(move |ex, _| ex.resolve(&dst, dst_sub, &src, src_sub, format));
 }
 
 unsafe extern "win64" fn ctx_execute_command_list(
@@ -9753,7 +9894,7 @@ unsafe extern "win64" fn ctx_cs_set_uavs(
     set_counters(&*this, &list, initial_counts);
     (*this).run(move |imm| {
         set_slots(&mut imm.st.stages[CS].uavs, start, &list);
-        imm.st.unbind_inputs(&[CS], &list);
+        imm.st.unbind_inputs(&list);
     });
 }
 
