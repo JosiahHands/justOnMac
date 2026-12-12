@@ -498,6 +498,17 @@ fn log_once(what: &str) {
     }
 }
 
+/// Whether this is macOS 26 or later.
+fn macos_26() -> bool {
+    #[repr(C)]
+    struct Version(isize, isize, isize);
+    static ANSWER: OnceLock<bool> = OnceLock::new();
+    *ANSWER.get_or_init(|| unsafe {
+        let info = msg!(class!("NSProcessInfo"), "processInfo"; Id);
+        msg!(info, "isOperatingSystemAtLeastVersion:", Version(26, 0, 0) => Version; bool)
+    })
+}
+
 unsafe fn ns_string(text: Id) -> String {
     crate::objc::to_string(text).unwrap_or_default()
 }
@@ -5558,8 +5569,8 @@ unsafe extern "win64" fn device_create_sampler_state(
         msg!(d, "setLodMaxClamp:", desc.MaxLOD.max(desc.MinLOD.max(0.0)) => f32; ());
         // Metal has a sampler bias from macOS 26.
         if desc.MipLODBias != 0.0 {
-            let set_bias = crate::objc::selector("setLodBias:");
-            if msg!(d, "respondsToSelector:", set_bias => Id; bool) {
+            // macOS 15's Metal answers to setLodBias: but ignores it.
+            if macos_26() {
                 msg!(d, "setLodBias:", desc.MipLODBias.clamp(-16.0, 15.99) => f32; ());
             } else {
                 log_once("samplers' MipLODBias needs macOS 26, so it's ignored");

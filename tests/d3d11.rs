@@ -1593,14 +1593,13 @@ fn samples_textures_and_makes_mipmaps() {
 
 #[test]
 fn samplers_add_their_mip_bias() {
-    // Metal's samplers have a bias from macOS 26. Before that it's ignored.
+    // Metal's samplers have a bias from macOS 26. Before that it's ignored,
+    // even where Metal already answers to setLodBias:.
+    #[repr(C)]
+    struct Version(isize, isize, isize);
     let has_bias: bool = unsafe {
-        send!(
-            objc::class("MTLSamplerDescriptor"),
-            "instancesRespondToSelector:",
-            objc::selector("setLodBias:") => Id;
-            bool
-        )
+        let info: Id = send!(objc::class("NSProcessInfo"), "processInfo");
+        send!(info, "isOperatingSystemAtLeastVersion:", Version(26, 0, 0) => Version; bool)
     };
     if !has_bias {
         return;
