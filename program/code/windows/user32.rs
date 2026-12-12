@@ -44,7 +44,7 @@
 
 #![allow(non_snake_case, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
@@ -694,6 +694,70 @@ pub fn set_display_mode(width: u32, height: u32) -> bool {
         }
     }
     true
+}
+
+/// Windows that DXGI made full screen, with the style and rectangle each had
+/// before.
+static BEFORE_FULL_SCREEN: Mutex<BTreeMap<usize, (usize, Rect)>> = Mutex::new(BTreeMap::new());
+
+/// DXGI's full screen, for a swap chain's window: with a size, sets that
+/// display mode and makes the window a frameless one that covers the
+/// screen, as Windows does; with none, puts the window back.
+pub fn set_full_screen(hwnd: usize, size: Option<(u32, u32)>) {
+    const FRAME: u32 = WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+    if !state().windows.contains_key(&hwnd) {
+        return;
+    }
+    unsafe {
+        match size {
+            Some((width, height)) => {
+                // A size the display can't show keeps the desktop's mode.
+                set_display_mode(width, height);
+                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                let mut rect = Rect::default();
+                GetWindowRect(hwnd, &mut rect);
+                lock_before_full_screen()
+                    .entry(hwnd)
+                    .or_insert((style, rect));
+                let full = (style as u32 & !FRAME) | WS_POPUP;
+                SetWindowLongPtrW(hwnd, GWL_STYLE, full as usize);
+                let mode = current_mode();
+                SetWindowPos(
+                    hwnd,
+                    0,
+                    0,
+                    0,
+                    mode.width as i32,
+                    mode.height as i32,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+            None => {
+                let Some((style, rect)) = lock_before_full_screen().remove(&hwnd) else {
+                    return;
+                };
+                set_display_mode(0, 0);
+                SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+                SetWindowPos(
+                    hwnd,
+                    0,
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+    }
+    update_presentation();
+}
+
+fn lock_before_full_screen() -> MutexGuard<'static, BTreeMap<usize, (usize, Rect)>> {
+    BEFORE_FULL_SCREEN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
 /// How Windows pixels map to the display's points.
@@ -9633,6 +9697,128 @@ unsafe extern "win64" fn stream_clone(this: *mut Stream, out: *mut *mut c_void) 
     S_OK
 }
 
+// ---- netprofm: the network list manager ----
+
+const CLSID_NETWORK_LIST_MANAGER: Guid = guid(
+    0xDCB0_0C01,
+    0x570F,
+    0x4A9B,
+    [0x8D, 0x69, 0x19, 0x9F, 0xDB, 0xA5, 0x72, 0x3B],
+);
+const IID_INETWORK_LIST_MANAGER: Guid = guid(
+    0xDCB0_0000,
+    0x570F,
+    0x4A9B,
+    [0x8D, 0x69, 0x19, 0x9F, 0xDB, 0xA5, 0x72, 0x3B],
+);
+const IID_IDISPATCH: Guid = guid(0x0002_0400, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
+const VARIANT_TRUE: i16 = -1;
+/// NLM_CONNECTIVITY_IPV4_INTERNET | NLM_CONNECTIVITY_IPV6_INTERNET.
+const NLM_CONNECTIVITY_INTERNET: u32 = 0x40 | 0x400;
+
+/// INetworkListManager, which games ask whether the computer is online. It
+/// always says it is, and Steam finds out for itself if it isn't. There is only
+/// one, so it isn't counted.
+#[repr(C)]
+struct NetworkListManager {
+    vtable: *const Vtable<16>,
+}
+
+// SAFETY: it only points at a static table.
+unsafe impl Sync for NetworkListManager {}
+
+static NETWORK_LIST_MANAGER: NetworkListManager = NetworkListManager {
+    vtable: &NETWORK_LIST_MANAGER_VTABLE,
+};
+
+static NETWORK_LIST_MANAGER_VTABLE: Vtable<16> = Vtable([
+    network_list_query_interface as *const (),
+    network_list_reference as *const (),
+    network_list_reference as *const (),
+    network_list_type_info_count as *const (),
+    com_not_implemented as *const (),
+    com_not_implemented as *const (),
+    com_not_implemented as *const (),
+    // GetNetworks, GetNetwork, GetNetworkConnections, GetNetworkConnection.
+    com_not_implemented as *const (),
+    com_not_implemented as *const (),
+    com_not_implemented as *const (),
+    com_not_implemented as *const (),
+    network_list_connected as *const (),
+    network_list_connected as *const (),
+    network_list_connectivity as *const (),
+    // SetSimulatedProfileInfo, ClearSimulatedProfileInfo.
+    com_ok as *const (),
+    com_ok as *const (),
+]);
+
+unsafe extern "win64" fn create_network_list_manager(
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> i32 {
+    let this = ptr::addr_of!(NETWORK_LIST_MANAGER).cast_mut();
+    unsafe { network_list_query_interface(this, iid, out) }
+}
+
+unsafe extern "win64" fn network_list_query_interface(
+    this: *mut NetworkListManager,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    unsafe {
+        if matches!(
+            read_guid(iid),
+            Some(IID_IUNKNOWN | IID_IDISPATCH | IID_INETWORK_LIST_MANAGER)
+        ) {
+            *out = this.cast();
+            S_OK
+        } else {
+            *out = ptr::null_mut();
+            E_NOINTERFACE
+        }
+    }
+}
+
+unsafe extern "win64" fn network_list_reference(_this: *mut NetworkListManager) -> u32 {
+    1
+}
+
+unsafe extern "win64" fn network_list_type_info_count(
+    _this: *mut NetworkListManager,
+    count: *mut u32,
+) -> i32 {
+    if count.is_null() {
+        return E_POINTER;
+    }
+    unsafe { *count = 0 };
+    S_OK
+}
+
+unsafe extern "win64" fn network_list_connected(
+    _this: *mut NetworkListManager,
+    connected: *mut i16,
+) -> i32 {
+    if connected.is_null() {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(connected, VARIANT_TRUE) };
+    S_OK
+}
+
+unsafe extern "win64" fn network_list_connectivity(
+    _this: *mut NetworkListManager,
+    connectivity: *mut u32,
+) -> i32 {
+    if connectivity.is_null() {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(connectivity, NLM_CONNECTIVITY_INTERNET) };
+    S_OK
+}
+
 const CLSID_DIRECT_INPUT8: Guid = guid(
     0x25E6_09E4,
     0xB259,
@@ -9645,10 +9831,16 @@ unsafe extern "win64" fn create_direct_input(iid: *const Guid, out: *mut *mut c_
 }
 
 pub fn com_classes() -> Vec<ComClass> {
-    vec![ComClass {
-        clsid: CLSID_DIRECT_INPUT8,
-        create: create_direct_input,
-    }]
+    vec![
+        ComClass {
+            clsid: CLSID_DIRECT_INPUT8,
+            create: create_direct_input,
+        },
+        ComClass {
+            clsid: CLSID_NETWORK_LIST_MANAGER,
+            create: create_network_list_manager,
+        },
+    ]
 }
 
 // ---- The list ----

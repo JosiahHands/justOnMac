@@ -2034,7 +2034,9 @@ impl Generator<'_> {
     }
 
     fn vertex_out_struct(&mut self) {
-        let mut fields = vec!["float4 position [[position]];".to_string()];
+        // Invariant, so that shaders computing a position the same way agree
+        // exactly, as depth pre-passes tested with EQUAL need.
+        let mut fields = vec!["float4 position [[position, invariant]];".to_string()];
         let mut clips = 0;
         for element in self.output_elements() {
             match element.system {

@@ -110,6 +110,7 @@ mod tests {
             ("controllers_are_optional", controllers_are_optional),
             ("gdi_draws_in_memory", gdi_draws_in_memory),
             ("display_modes_change", display_modes_change),
+            ("dxgi_full_screen_covers_the_screen", dxgi_full_screen_covers_the_screen),
             ("system_settings", system_settings),
             ("time_counts_milliseconds", time_counts_milliseconds),
             ("cursor_counts", cursor_counts),
@@ -2331,6 +2332,28 @@ mod tests {
                 1
             );
         }
+    }
+
+    fn dxgi_full_screen_covers_the_screen() {
+        let style = win!("user32.dll", "GetWindowLongPtrW", fn(usize, i32) -> usize);
+        let hwnd = create_window(WS_OVERLAPPEDWINDOW, [40, 60, 400, 300]);
+        let before = window_rect(hwnd);
+        let desktop = desktop_mode();
+        set_full_screen(hwnd, Some((desktop.width, desktop.height)));
+        let rect = window_rect(hwnd);
+        assert_eq!(
+            (rect.left, rect.top, rect.right, rect.bottom),
+            (0, 0, desktop.width as i32, desktop.height as i32)
+        );
+        assert_eq!(client_rect(hwnd), rect, "no title bar");
+        let full = unsafe { style(hwnd, -16) } as u32;
+        assert_eq!(full & WS_CAPTION, 0);
+        assert_ne!(full & WS_POPUP, 0);
+        // Leaving full screen puts the window back.
+        set_full_screen(hwnd, None);
+        assert_eq!(window_rect(hwnd), before);
+        assert_eq!(unsafe { style(hwnd, -16) } as u32 & WS_CAPTION, WS_CAPTION);
+        destroy_window(hwnd);
     }
 
     fn display_modes_change() {

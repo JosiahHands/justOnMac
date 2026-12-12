@@ -41,9 +41,9 @@
 //! explains, a draw with them runs the vertex shader into a buffer (in a
 //! render pass that draws nothing), then the hull or geometry shader as a
 //! compute kernel, then draws with Metal's tessellator and the domain shader,
-//! or draws what the geometry shader wrote. Stream output, indirect draws
-//! through those stages, and a geometry shader after tessellation aren't
-//! supported; those are logged once each.
+//! or draws what the geometry shader wrote, reading an indirect draw's
+//! arguments on the CPU first. Stream output and a geometry shader after
+//! tessellation aren't supported; those are logged once each.
 
 #![allow(
     unsafe_op_in_unsafe_fn,
@@ -88,6 +88,30 @@ pub fn set_layer_provider(provider: LayerProvider) {
     *LAYER_PROVIDER
         .write()
         .unwrap_or_else(PoisonError::into_inner) = Some(provider);
+}
+
+/// Makes a window full screen at a size, as DXGI does on Windows, or with
+/// `None` puts it back. user32.rs sets this.
+pub type FullScreenHandler = fn(hwnd: usize, size: Option<(u32, u32)>);
+
+static FULL_SCREEN_HANDLER: RwLock<Option<FullScreenHandler>> = RwLock::new(None);
+
+/// Tells swap chains how to make their windows full screen.
+pub fn set_full_screen_handler(handler: FullScreenHandler) {
+    *FULL_SCREEN_HANDLER
+        .write()
+        .unwrap_or_else(PoisonError::into_inner) = Some(handler);
+}
+
+/// Makes a swap chain's window full screen at its buffers' size, or not.
+fn apply_full_screen(desc: &SwapChainDesc, on: bool) {
+    let handler = *FULL_SCREEN_HANDLER
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(handler) = handler {
+        let size = on.then_some((desc.BufferDesc.Width, desc.BufferDesc.Height));
+        handler(desc.OutputWindow, size);
+    }
 }
 
 /// Turns the game's DXBC into Metal Shading Language.
@@ -2195,6 +2219,8 @@ unsafe fn compile_job(work: Job) -> Option<Arc<Compiled>> {
 
 unsafe fn build(device: Id, key: u64, shader: Translated) -> Option<Arc<Compiled>> {
     let options = msg!(msg!(class!("MTLCompileOptions"), "alloc"), "init");
+    // Keeps `invariant` positions identical between shaders.
+    msg!(options, "setPreserveInvariance:", true => bool; ());
     let mut error: Id = null_mut();
     let source = crate::objc::string(&shader.msl);
     let library = msg!(device, "newLibraryWithSource:options:error:", source => Id, options => Id, &mut error => *mut Id);
@@ -3565,10 +3591,13 @@ unsafe extern "win64" fn device_check_feature_support(
     let words = data.cast::<u32>();
     let expect = |want: u32| size == want;
     match feature {
-        // Threading: creating from many threads works, command lists are ours.
+        // Threading: creating from many threads works, and command lists
+        // count as the driver's. Games told they aren't work around an old
+        // runtime bug by moving a deferred UpdateSubresource's source back
+        // by its box's offset, which here would read the wrong memory.
         0 if expect(8) => {
             *words = 1;
-            *words.add(1) = 0;
+            *words.add(1) = 1;
         }
         // Doubles in shaders.
         1 if expect(4) => *words = 0,
@@ -6132,6 +6161,9 @@ struct PipeKey {
     colors: [u64; RT_SLOTS],
     depth: u64,
     samples: u32,
+    /// Metal's primitive topology class, for shaders that pick the render
+    /// target array layer, which Metal must know it for. Otherwise 0.
+    topology_class: u8,
 }
 
 struct Pipe {
@@ -6209,6 +6241,28 @@ struct Exec {
 
 fn bits(mask: u32) -> impl Iterator<Item = u32> {
     (0..32).filter(move |i| mask & (1 << i) != 0)
+}
+
+/// Metal's topology class (1 points, 2 lines, 3 triangles) of what `vs`
+/// draws, if it writes SV_RenderTargetArrayIndex; otherwise 0. The vertex
+/// function's MSL says so, which covers geometry shaders too.
+fn topology_class(state: &State, mode: u8, vs: &Compiled, hs: Option<&Arc<Compiled>>) -> u8 {
+    if !vs.shader.msl.contains("[[render_target_array_index]]") {
+        return 0;
+    }
+    match mode {
+        PIPE_GEOMETRY => vs.shader.geometry.map_or(3, |g| g.output_primitive.min(3) as u8),
+        PIPE_DOMAIN => match hs.and_then(|hs| hs.shader.tessellation).map(|t| t.output_primitive) {
+            Some(1) => 1,
+            Some(2) => 2,
+            _ => 3,
+        },
+        _ => match state.topology {
+            1 => 1,
+            2 | 3 | 10 | 11 => 2,
+            _ => 3,
+        },
+    }
 }
 
 fn primitive(topology: u32) -> Option<u64> {
@@ -6880,6 +6934,7 @@ impl Exec {
                 .chain(pass.depth.iter())
                 .next()
                 .map_or(1, |t| t.samples),
+            topology_class: topology_class(state, mode, vs, hs),
         };
         if let Some((last, pipe)) = &self.last_pipe
             && *last == key
@@ -7029,6 +7084,15 @@ impl Exec {
             return;
         };
         if gs.is_some() || hs.is_some() || ds.is_some() {
+            let draw = match draw {
+                Draw::Indirect { offset, indexed } => {
+                    match indirect.and_then(|args| self.read_indirect(args, offset, indexed)) {
+                        Some(draw) => draw,
+                        None => return,
+                    }
+                }
+                draw => draw,
+            };
             self.draw_staged(state, draw, &vs, gs, hs, ds, ps);
             return;
         }
@@ -7156,6 +7220,38 @@ impl Exec {
     /// Metal lacks. As the top of shaders.rs explains, the vertex shader
     /// writes its vertices to a buffer, a compute kernel runs the hull or
     /// geometry shader on them, and then Metal draws what that made.
+    /// Reads an indirect draw's arguments, for the stages Metal draws in
+    /// steps, which need them on the CPU. Waits if the GPU may be writing
+    /// them.
+    unsafe fn read_indirect(&mut self, args: &Resource, offset: u32, indexed: bool) -> Option<Draw> {
+        let Kind::Buffer(memory) = &args.kind else {
+            return None;
+        };
+        let size = if indexed { 20 } else { 16 };
+        if offset as usize + size > args.desc.width as usize {
+            return None;
+        }
+        self.wait_for(args, true);
+        let data = lock(memory).data.add(offset as usize).cast::<u32>();
+        let word = |i: usize| ptr::read_unaligned(data.add(i));
+        Some(if indexed {
+            Draw::Indexed {
+                count: word(0),
+                instances: word(1),
+                start: word(2),
+                base: word(3) as i32,
+                first_instance: word(4),
+            }
+        } else {
+            Draw::Plain {
+                count: word(0),
+                instances: word(1),
+                start: word(2),
+                first_instance: word(3),
+            }
+        })
+    }
+
     unsafe fn draw_staged(
         &mut self,
         state: &State,
@@ -7180,12 +7276,7 @@ impl Exec {
                 instances,
                 first_instance,
             } => (count, start, base, instances, first_instance, true),
-            Draw::Indirect { .. } => {
-                log_once(
-                    "indirect draws with hull, domain or geometry shaders aren't supported, so they're skipped",
-                );
-                return;
-            }
+            Draw::Indirect { .. } => return,
         };
         if count == 0 || instances == 0 {
             return;
@@ -7800,20 +7891,25 @@ unsafe fn make_pipeline(
         if key.mode == PIPE_TO_BUFFER {
             msg!(desc, "setRasterizationEnabled:", false => bool; ());
         }
+        if key.topology_class != 0 {
+            let class = key.topology_class as u64;
+            msg!(desc, "setInputPrimitiveTopology:", class => u64; ());
+        }
         if let Some(t) = tessellation.filter(|_| key.mode == PIPE_DOMAIN) {
             // Direct3D numbers partitioning integer, pow2, fractional odd,
             // fractional even, and Metal pow2, integer, odd, even.
-            let (partition, most) = match t.partitioning {
-                2 => (0u64, 64.0),
-                3 => (2, 63.0),
-                4 => (3, 64.0),
-                _ => (1, 64.0),
+            let partition = match t.partitioning {
+                2 => 0u64,
+                3 => 2,
+                4 => 3,
+                _ => 1,
             };
-            let most = (t.max_factor.max(1.0) as f64).min(most);
+            // Metal wants a power of two for pow2 and an even number for the
+            // others, even fractional odd, which then stops one below it.
+            let most = (t.max_factor.max(1.0).min(64.0)).ceil() as u32;
             let most = match partition {
-                0 => (most as u32).next_power_of_two().min(64),
-                2 => (most as u32) | 1,
-                _ => (most as u32).next_multiple_of(2),
+                0 => most.next_power_of_two(),
+                _ => most.next_multiple_of(2),
             };
             msg!(desc, "setTessellationPartitionMode:", partition => u64; ());
             msg!(desc, "setMaxTessellationFactor:", most as usize => usize; ());
@@ -10379,6 +10475,9 @@ unsafe fn new_swap_chain(
         return Err(E_INVALIDARG);
     }
     let buffer = new_back_buffer(&device, &desc)?;
+    if desc.Windowed == 0 {
+        apply_full_screen(&desc, true);
+    }
     Ok(Ref::new(SwapChain {
         head: Header::new::<SwapChain>(SWAP_CHAIN_VTBL.ptr(), &SWAP_CHAIN_IIDS),
         factory,
@@ -10418,6 +10517,7 @@ unsafe fn setup_layer(chain: &SwapChain, desc: &SwapChainDesc) -> Option<Id> {
         msg!(layer, "setFramebufferOnly:", true => bool; ());
     }
     if *setup != (layer as usize, pixel, width, height) {
+        crate::log!("d3d11: the swap chain shows {width} by {height}");
         msg!(layer, "setPixelFormat:", pixel => u64; ());
         msg!(layer, "setDrawableSize:", CGSize { width: width as f64, height: height as f64 } => CGSize; ());
         *setup = (layer as usize, pixel, width, height);
@@ -10440,8 +10540,29 @@ unsafe extern "win64" fn swap_chain_present(this: *mut SwapChain, sync: u32, fla
         let layer = setup_layer(chain, &desc);
         lock(&chain.device.context().imm).exec(|ex, _| ex.present(&buffer, layer, sync, latency));
     });
-    chain.presents.fetch_add(1, Relaxed);
+    let presents = chain.presents.fetch_add(1, Relaxed) + 1;
+    log_frame_rate(presents);
     S_OK
+}
+
+/// Logs how many frames a second the game shows, every ten seconds.
+fn log_frame_rate(presents: u32) {
+    if !super::loader::logging() {
+        return;
+    }
+    static SINCE: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
+    let mut since = lock(&SINCE);
+    let now = Instant::now();
+    match *since {
+        Some((start, first)) if now.duration_since(start) >= Duration::from_secs(10) => {
+            let frames = presents.wrapping_sub(first);
+            let seconds = now.duration_since(start).as_secs_f64();
+            crate::log!("d3d11: {:.1} frames a second", frames as f64 / seconds);
+            *since = Some((now, presents));
+        }
+        Some(_) => {}
+        None => *since = Some((now, presents)),
+    }
 }
 
 unsafe extern "win64" fn swap_chain_get_buffer(
@@ -10469,8 +10590,16 @@ unsafe extern "win64" fn swap_chain_set_fullscreen_state(
     fullscreen: i32,
     _output: *mut c_void,
 ) -> i32 {
-    (*this).fullscreen.store(fullscreen != 0, Relaxed);
-    lock(&(*this).desc).Windowed = (fullscreen == 0) as i32;
+    let on = fullscreen != 0;
+    let was = (*this).fullscreen.swap(on, Relaxed);
+    let desc = {
+        let mut desc = lock(&(*this).desc);
+        desc.Windowed = (!on) as i32;
+        *desc
+    };
+    if on != was {
+        apply_full_screen(&desc, on);
+    }
     S_OK
 }
 
@@ -10546,9 +10675,19 @@ unsafe extern "win64" fn swap_chain_resize_buffers(
 }
 
 unsafe extern "win64" fn swap_chain_resize_target(
-    _this: *mut SwapChain,
-    _mode: *const ModeDesc,
+    this: *mut SwapChain,
+    mode: *const ModeDesc,
 ) -> i32 {
+    if mode.is_null() {
+        return E_INVALIDARG;
+    }
+    // In full screen, this picks the display mode.
+    if (*this).fullscreen.load(Relaxed) && (*mode).Width != 0 && (*mode).Height != 0 {
+        let mut desc = *lock(&(*this).desc);
+        desc.BufferDesc.Width = (*mode).Width;
+        desc.BufferDesc.Height = (*mode).Height;
+        apply_full_screen(&desc, true);
+    }
     S_OK
 }
 

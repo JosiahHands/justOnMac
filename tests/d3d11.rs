@@ -76,6 +76,7 @@ const CTX_PS_SET_SAMPLERS: usize = 10;
 const CTX_VS_SET_SHADER: usize = 11;
 const CTX_DRAW_INDEXED: usize = 12;
 const CTX_DRAW: usize = 13;
+const CTX_DRAW_INDEXED_INSTANCED_INDIRECT: usize = 39;
 const CTX_MAP: usize = 14;
 const CTX_UNMAP: usize = 15;
 const CTX_PS_SET_CONSTANT_BUFFERS: usize = 16;
@@ -142,6 +143,8 @@ const SWAP_RESIZE_BUFFERS: usize = 13;
 const SWAP_GET_LAST_PRESENT_COUNT: usize = 17;
 
 const RGBA8: u32 = 28;
+const R32G32_FLOAT: u32 = 16;
+const R8_UNORM: u32 = 61;
 const BGRA8: u32 = 87;
 const R32G32B32A32_FLOAT: u32 = 2;
 const D32_FLOAT: u32 = 40;
@@ -953,7 +956,9 @@ fn checks_formats_and_features() {
             call!(gfx.device, DEV_CHECK_FEATURE_SUPPORT, 0u32 => u32, threading.as_mut_ptr() => *mut u32, 8u32 => u32; i32),
             0
         );
-        assert_eq!(threading, [1, 0]);
+        // Command lists count as the driver's, so games don't move a
+        // deferred UpdateSubresource's source back by its box's offset.
+        assert_eq!(threading, [1, 1]);
     }
 }
 
@@ -1279,6 +1284,190 @@ fn indexed_draws_depth_test_blend_and_scissor() {
         for object in objects
             .into_iter()
             .chain([ib, ps, cb, rs, blend, ds, dsv, depth, view, texture])
+        {
+            release(object);
+        }
+    }
+}
+
+/// Scaleform's text: 20-byte vertices of a color, a texture coordinate and
+/// an "SV_Position" that's a plain input, at a buffer offset that isn't a
+/// multiple of the stride, drawing glyph coverage from an R8 atlas.
+#[test]
+fn draws_text_vertices_from_an_r8_atlas() {
+    let gfx = Gfx::new();
+    unsafe {
+        let (texture, view) = gfx.target(16, 16, RGBA8);
+        call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &view => *const P, null_mut::<c_void>() => P; ());
+        gfx.viewport(gfx.context, 16, 16);
+        let black = [0.0f32, 0.0, 0.0, 1.0];
+        call!(gfx.context, CTX_CLEAR_RENDER_TARGET_VIEW, view => P, &black => *const [f32; 4]; ());
+        let vs_code = format!(
+            "vertex vs_text\nCOLOR 0 0\nTEXCOORD 0 1\nSV_Position 0 2\n---\n\
+             #include <metal_stdlib>\nusing namespace metal;\n\
+             struct Out {{ float4 position [[position]]; float4 uv [[user(TEXCOORD0)]]; float4 color [[user(COLOR0)]]; }};\n\
+             struct In {{ float4 color [[attribute(0)]]; float4 uv [[attribute(1)]]; float4 position [[attribute(2)]]; }};\n\
+             vertex Out vs_text(In input [[stage_in]]) {{ Out o; o.position = input.position; o.uv = input.uv; o.color = input.color; return o; }}\n"
+        )
+        .into_bytes();
+        let ps_code = "pixel ps_text\n---\n#include <metal_stdlib>\nusing namespace metal;\n\
+             struct Out { float4 position [[position]]; float4 uv [[user(TEXCOORD0)]]; float4 color [[user(COLOR0)]]; };\n\
+             fragment float4 ps_text(Out input [[stage_in]], texture2d<float> atlas [[texture(0)]], sampler s [[sampler(0)]]) {\n\
+             return float4(input.color.rgb, atlas.sample(s, input.uv.xy).r * input.color.a); }\n"
+            .as_bytes()
+            .to_vec();
+        let vs = gfx.shader(DEV_CREATE_VERTEX_SHADER, &vs_code);
+        let ps = gfx.shader(DEV_CREATE_PIXEL_SHADER, &ps_code);
+        let element = |name: &std::ffi::CStr, format: u32, offset: u32| InputElementDesc {
+            SemanticName: name.as_ptr(),
+            SemanticIndex: 0,
+            Format: format,
+            InputSlot: 0,
+            AlignedByteOffset: offset,
+            InputSlotClass: 0,
+            InstanceDataStepRate: 0,
+        };
+        let elements = [
+            element(c"COLOR", RGBA8, 0),
+            element(c"TEXCOORD", R32G32_FLOAT, 4),
+            element(c"SV_POSITION", R32G32_FLOAT, 12),
+        ];
+        let mut layout = null_mut();
+        assert_eq!(
+            call!(gfx.device, DEV_CREATE_INPUT_LAYOUT, elements.as_ptr() => *const InputElementDesc, 3u32 => u32,
+                vs_code.as_ptr() => *const u8, vs_code.len() => usize, &mut layout => *mut P; i32),
+            0
+        );
+        // 16 bytes of something else first, then the left half's quad,
+        // whose texture coordinate is inside the atlas's covered texel.
+        let mut bytes = vec![0xc6u8; 16];
+        for (x, y) in [(-1.0f32, 1.0f32), (0.0, 1.0), (-1.0, -1.0), (0.0, -1.0)] {
+            bytes.extend_from_slice(&[255, 255, 255, 255]);
+            for f in [0.25f32, 0.5, x, y] {
+                bytes.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let vb = gfx.buffer(&bytes, BIND_VERTEX_BUFFER, USAGE_DEFAULT, 0);
+        let indices: [u16; 6] = [0, 1, 2, 2, 1, 3];
+        let ib = gfx.buffer(bytes_of(&indices), BIND_INDEX_BUFFER, USAGE_DEFAULT, 0);
+        // A 2x1 atlas: covered on the left, empty on the right.
+        let atlas_bytes = [255u8, 0];
+        let init = SubresourceData {
+            pSysMem: atlas_bytes.as_ptr().cast(),
+            SysMemPitch: 2,
+            SysMemSlicePitch: 0,
+        };
+        let atlas = gfx.texture(tex_desc(2, 1, R8_UNORM, BIND_SHADER_RESOURCE, USAGE_DEFAULT, 0), &[init]);
+        let mut srv = null_mut();
+        assert_eq!(
+            call!(gfx.device, DEV_CREATE_SRV, atlas => P, null::<c_void>() => *const c_void, &mut srv => *mut P; i32),
+            0
+        );
+        let (stride, offset) = (20u32, 16u32);
+        call!(gfx.context, CTX_VS_SET_SHADER, vs => P, null::<P>() => *const P, 0u32 => u32; ());
+        call!(gfx.context, CTX_PS_SET_SHADER, ps => P, null::<P>() => *const P, 0u32 => u32; ());
+        call!(gfx.context, CTX_PS_SET_SHADER_RESOURCES, 0u32 => u32, 1u32 => u32, &srv => *const P; ());
+        call!(gfx.context, CTX_IA_SET_INPUT_LAYOUT, layout => P; ());
+        call!(gfx.context, CTX_IA_SET_VERTEX_BUFFERS, 0u32 => u32, 1u32 => u32, &vb => *const P, &stride => *const u32, &offset => *const u32; ());
+        call!(gfx.context, CTX_IA_SET_INDEX_BUFFER, ib => P, R16_UINT => u32, 0u32 => u32; ());
+        call!(gfx.context, CTX_IA_SET_PRIMITIVE_TOPOLOGY, TRIANGLE_LIST => u32; ());
+        call!(gfx.context, CTX_DRAW_INDEXED, 6u32 => u32, 0u32 => u32, 0i32 => i32; ());
+        let pixels = gfx.read(texture, 16, 16, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 16, 4, 8), [255, 255, 255, 255], "the glyph's quad");
+        assert_eq!(pixel(&pixels, 16, 12, 8), [0, 0, 0, 255], "beside it");
+        for object in [srv, atlas, ib, vb, layout, ps, vs, view, texture] {
+            release(object);
+        }
+    }
+}
+
+/// Scaleform clips with the stencil: it zeroes the stencil under the clip's
+/// bounds, adds one where the clip's shape is, then draws where the stencil
+/// is at least one, all without clearing the stencil first.
+#[test]
+fn stencil_masks_clip_drawing() {
+    let gfx = Gfx::new();
+    unsafe {
+        let (texture, view) = gfx.target(16, 16, RGBA8);
+        let depth = gfx.texture(
+            tex_desc(16, 16, D24_UNORM_S8_UINT, BIND_DEPTH_STENCIL, USAGE_DEFAULT, 0),
+            &[],
+        );
+        let mut dsv = null_mut();
+        assert_eq!(
+            call!(gfx.device, DEV_CREATE_DSV, depth => P, null::<c_void>() => *const c_void, &mut dsv => *mut P; i32),
+            0
+        );
+        let red = [1.0, 0.0, 0.0, 1.0];
+        let vertices: Vec<Vertex> = [
+            quad(-1.0, 1.0, 1.0, -1.0, 0.0, red),
+            quad(-1.0, 1.0, 0.0, -1.0, 0.0, red),
+        ]
+        .concat();
+        let objects = gfx.geometry(gfx.context, &vertices);
+        let ps = gfx.shader(DEV_CREATE_PIXEL_SHADER, &color_shader());
+        call!(gfx.context, CTX_PS_SET_SHADER, ps => P, null::<P>() => *const P, 0u32 => u32; ());
+        call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &view => *const P, dsv => P; ());
+        gfx.viewport(gfx.context, 16, 16);
+        let blue = [0.0f32, 0.0, 1.0, 1.0];
+        call!(gfx.context, CTX_CLEAR_RENDER_TARGET_VIEW, view => P, &blue => *const [f32; 4]; ());
+        // Leftovers in the stencil, which the masks must not depend on.
+        call!(gfx.context, CTX_CLEAR_DEPTH_STENCIL_VIEW, dsv => P, 3u32 => u32, 1.0f32 => f32, 0x55u8 => u8; ());
+        let state = |func: u32, pass: u32| {
+            let face = StencilOpDesc {
+                StencilFailOp: 1,
+                StencilDepthFailOp: 1,
+                StencilPassOp: pass,
+                StencilFunc: func,
+            };
+            let desc = DepthStencilDesc {
+                DepthEnable: 0,
+                DepthWriteMask: 0,
+                DepthFunc: 8,
+                StencilEnable: 1,
+                StencilReadMask: 0xff,
+                StencilWriteMask: 0xff,
+                FrontFace: face,
+                BackFace: face,
+            };
+            let mut ds = null_mut();
+            assert_eq!(
+                call!(gfx.device, DEV_CREATE_DEPTH_STENCIL_STATE, &desc => *const DepthStencilDesc, &mut ds => *mut P; i32),
+                0
+            );
+            ds
+        };
+        // Masks write no color.
+        let mut blend_desc = BlendDesc::default();
+        blend_desc.RenderTarget[0] = RenderTargetBlendDesc {
+            SrcBlend: 2,
+            DestBlend: 1,
+            BlendOp: 1,
+            SrcBlendAlpha: 2,
+            DestBlendAlpha: 1,
+            BlendOpAlpha: 1,
+            ..RenderTargetBlendDesc::default()
+        };
+        let mut no_color = null_mut();
+        assert_eq!(
+            call!(gfx.device, DEV_CREATE_BLEND_STATE, &blend_desc => *const BlendDesc, &mut no_color => *mut P; i32),
+            0
+        );
+        let (zero, increment, inside) = (state(8, 3), state(3, 7), state(4, 1));
+        call!(gfx.context, CTX_OM_SET_BLEND_STATE, no_color => P, null::<[f32; 4]>() => *const [f32; 4], u32::MAX => u32; ());
+        call!(gfx.context, CTX_OM_SET_DEPTH_STENCIL_STATE, zero => P, 0u32 => u32; ());
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        call!(gfx.context, CTX_OM_SET_DEPTH_STENCIL_STATE, increment => P, 0u32 => u32; ());
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 6u32 => u32; ());
+        call!(gfx.context, CTX_OM_SET_BLEND_STATE, null_mut::<c_void>() => P, null::<[f32; 4]>() => *const [f32; 4], u32::MAX => u32; ());
+        call!(gfx.context, CTX_OM_SET_DEPTH_STENCIL_STATE, inside => P, 1u32 => u32; ());
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        let pixels = gfx.read(texture, 16, 16, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 16, 4, 8), [255, 0, 0, 255], "inside the mask");
+        assert_eq!(pixel(&pixels, 16, 12, 8), [0, 0, 255, 255], "outside the mask");
+        for object in objects
+            .into_iter()
+            .chain([ps, no_color, zero, increment, inside, dsv, depth, view, texture])
         {
             release(object);
         }
@@ -1631,6 +1820,54 @@ fn deferred_contexts_replay_their_commands() {
     }
 }
 
+/// A deferred UpdateSubresource with a box reads its source from the
+/// pointer given, as Direct3D does when the driver has command lists.
+#[test]
+fn deferred_updates_read_from_the_source_given() {
+    let gfx = Gfx::new();
+    unsafe {
+        let mut deferred = null_mut();
+        assert_eq!(
+            call!(gfx.device, DEV_CREATE_DEFERRED_CONTEXT, 0u32 => u32, &mut deferred => *mut P; i32),
+            0
+        );
+        let buffer = gfx.buffer(&[0u8; 16], BIND_VERTEX_BUFFER, USAGE_DEFAULT, 0);
+        let patch = [1u8, 2, 3, 4];
+        let region = Box3 {
+            left: 8,
+            top: 0,
+            front: 0,
+            right: 12,
+            bottom: 1,
+            back: 1,
+        };
+        call!(deferred, CTX_UPDATE_SUBRESOURCE, buffer => P, 0u32 => u32, &region => *const Box3, patch.as_ptr() => *const u8, 0u32 => u32, 0u32 => u32; ());
+        let mut list = null_mut();
+        assert_eq!(
+            call!(deferred, CTX_FINISH_COMMAND_LIST, 0i32 => i32, &mut list => *mut P; i32),
+            0
+        );
+        call!(gfx.context, CTX_EXECUTE_COMMAND_LIST, list => P, 0i32 => i32; ());
+        let staging = gfx.buffer(&[0u8; 16], 0, USAGE_STAGING, CPU_READ);
+        call!(gfx.context, CTX_COPY_RESOURCE, staging => P, buffer => P; ());
+        let mut mapped = MappedSubresource {
+            pData: null_mut(),
+            RowPitch: 0,
+            DepthPitch: 0,
+        };
+        assert_eq!(
+            call!(gfx.context, CTX_MAP, staging => P, 0u32 => u32, MAP_READ => u32, 0u32 => u32, &mut mapped => *mut MappedSubresource; i32),
+            0
+        );
+        let read = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), 16);
+        assert_eq!(read, &[0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 0, 0, 0, 0]);
+        call!(gfx.context, CTX_UNMAP, staging => P, 0u32 => u32; ());
+        for object in [staging, list, buffer, deferred] {
+            release(object);
+        }
+    }
+}
+
 #[test]
 fn compute_shaders_write_and_clear_uavs() {
     let gfx = Gfx::new();
@@ -1950,13 +2187,32 @@ fn geometry_shaders_draw_what_they_emit() {
         let pixels = gfx.read(texture, 8, 8, RGBA8, 4);
         assert_eq!(pixel(&pixels, 8, 1, 1), [255, 0, 0, 255]);
         assert_eq!(pixel(&pixels, 8, 6, 6), [0, 0, 0, 0]);
+        // The same draw with its arguments in a buffer.
+        let black = [0.0f32; 4];
+        call!(gfx.context, CTX_CLEAR_RENDER_TARGET_VIEW, rtv => P, &black => *const [f32; 4]; ());
+        let arguments: [u32; 6] = [0, 6, 1, 0, 1, 0];
+        let args = gfx.buffer_desc(
+            BufferDesc {
+                ByteWidth: 24,
+                Usage: USAGE_DEFAULT,
+                BindFlags: 0,
+                CPUAccessFlags: 0,
+                MiscFlags: 0x10, // DRAWINDIRECT_ARGS
+                StructureByteStride: 0,
+            },
+            bytes_of(&arguments),
+        );
+        call!(gfx.context, CTX_DRAW_INDEXED_INSTANCED_INDIRECT, args => P, 4u32 => u32; ());
+        let pixels = gfx.read(texture, 8, 8, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 8, 1, 1), [255, 0, 0, 255]);
+        assert_eq!(pixel(&pixels, 8, 6, 6), [0, 0, 0, 0]);
         // Without the geometry shader, both triangles are drawn as they are.
         call!(gfx.context, CTX_GS_SET_SHADER, null_mut::<c_void>() => P, null::<P>() => *const P, 0u32 => u32; ());
         call!(gfx.context, CTX_DRAW_INDEXED, 6u32 => u32, 0u32 => u32, 1i32 => i32; ());
         let pixels = gfx.read(texture, 8, 8, RGBA8, 4);
         assert_eq!(pixel(&pixels, 8, 1, 1), [0, 0, 255, 255]);
         assert_eq!(pixel(&pixels, 8, 6, 6), [0, 0, 255, 255]);
-        objects.extend([ib, gs, ps, rtv, texture]);
+        objects.extend([args, ib, gs, ps, rtv, texture]);
         for object in objects {
             release(object);
         }
