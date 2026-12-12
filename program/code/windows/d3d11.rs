@@ -1636,6 +1636,8 @@ impl Gpu {
 
     unsafe fn build(&self, key: u64, shader: Translated) -> Option<Arc<Compiled>> {
         let options = msg!(msg!(class!("MTLCompileOptions"), "alloc"), "init");
+        // Keeps `invariant` positions identical between shaders.
+        msg!(options, "setPreserveInvariance:", true => bool; ());
         let mut error: Id = null_mut();
         let source = crate::objc::string(&shader.msl);
         let library = msg!(self.device, "newLibraryWithSource:options:error:", source => Id, options => Id, &mut error => *mut Id);
