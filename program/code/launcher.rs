@@ -8,6 +8,10 @@
 //! command is different, Bridgeplay does all of its usual steps instead.
 //!
 //! Steam runs this as a compatibility tool: `run <verb> <program> ...`
+//!
+//! With the launch option `JUSTONMAC_WITHOUT_WINE=1 %command%`, the game
+//! runs with justOnMac's own Windows code instead (see windows/mod.rs), and
+//! Bridgeplay isn't used. Bridgeplay stays the default.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString, c_int};
@@ -55,6 +59,10 @@ const SIGINT: c_int = 2;
 const SIGKILL: c_int = 9;
 const SIGTERM: c_int = 15;
 
+/// Steam's launch option that runs the game with our own Windows code
+/// instead of Bridgeplay: `JUSTONMAC_WITHOUT_WINE=1 %command%`.
+pub const WITHOUT_WINE: &str = "JUSTONMAC_WITHOUT_WINE";
+
 /// Returns this tool's folder if Steam is running this program as the tool.
 pub fn tool_folder(exe: &Path) -> Option<PathBuf> {
     let folder = exe.parent()?;
@@ -63,6 +71,11 @@ pub fn tool_folder(exe: &Path) -> Option<PathBuf> {
 
 /// Does what Steam asked, and returns the exit code to give it.
 pub fn main(tool: &Path) -> Result<i32> {
+    let args: Vec<OsString> = env::args_os().skip(1).collect();
+    let env: BTreeMap<OsString, OsString> = env::vars_os().collect();
+    if let Some(start) = without_wine(tool, &args, &env) {
+        return start.run();
+    }
     let paths = Paths::for_this_mac()?;
     let bridgeplay = bridgeplay_tool(&paths).ok_or("Bridgeplay's tool was not found.")?;
     let launch = Launch {
@@ -72,10 +85,162 @@ pub fn main(tool: &Path) -> Result<i32> {
             .join("compatibilitytools.d")
             .join(bridgeplay),
         bridgeplay_data: paths.bridgeplay_data,
-        args: env::args_os().skip(1).collect(),
-        env: env::vars_os().collect(),
+        args,
+        env,
     };
     launch.with_vsync_off().run()
+}
+
+/// What to do for Steam with the `JUSTONMAC_WITHOUT_WINE` launch option.
+#[derive(Debug, PartialEq)]
+pub enum WithoutWine {
+    /// Steam's check for things to install, such as DirectX. Our own Windows
+    /// code doesn't need them.
+    SkipInstalls,
+    /// Runs the game with our own Windows code.
+    Start {
+        program: PathBuf,
+        args: Vec<OsString>,
+        /// The folder for the game's C: drive.
+        drive_c: PathBuf,
+        /// The file that gets what the game prints, which is its log.
+        log: PathBuf,
+    },
+}
+
+/// Whether Steam's request is for the game with the `JUSTONMAC_WITHOUT_WINE`
+/// launch option, and what to do. Anything else goes to Bridgeplay.
+pub fn without_wine(
+    tool: &Path,
+    args: &[OsString],
+    env: &BTreeMap<OsString, OsString>,
+) -> Option<WithoutWine> {
+    let var = |name: &str| env.get(OsStr::new(name)).filter(|value| !value.is_empty());
+    let chosen = var(WITHOUT_WINE).is_some_and(|value| value != "0");
+    if !chosen || var("STEAM_COMPAT_APP_ID").map(OsString::as_os_str) != Some(OsStr::new(GAME_ID)) {
+        return None;
+    }
+    let program = Path::new(args.get(1)?);
+    match args.first()?.as_bytes() {
+        b"run" if program.ends_with("iscriptevaluator.exe") => Some(WithoutWine::SkipInstalls),
+        b"run" | b"waitforexitandrun" if program.ends_with("JustCause3.exe") => {
+            let data =
+                var("STEAM_COMPAT_DATA_PATH").map_or_else(|| tool.to_path_buf(), PathBuf::from);
+            Some(WithoutWine::Start {
+                program: program.to_path_buf(),
+                args: args[2..].to_vec(),
+                drive_c: data.join("justonmac/drive_c"),
+                log: data.join("justonmac-windows.log"),
+            })
+        }
+        _ => None,
+    }
+}
+
+impl WithoutWine {
+    /// Starts the game's Intel copy and waits for it, like Steam expects.
+    pub fn run(&self) -> Result<i32> {
+        let Self::Start {
+            program,
+            args,
+            drive_c,
+            log,
+        } = self
+        else {
+            return Ok(0);
+        };
+        fs::create_dir_all(drive_c).map_err(|error| failed("create", drive_c, error))?;
+        let output = fs::File::create(log).map_err(|error| failed("create", log, error))?;
+        let errors = output
+            .try_clone()
+            .map_err(|error| failed("open", log, error))?;
+        let mut command = windows_command(program, args)?;
+        command
+            .env("JUSTONMAC_DRIVE_C", drive_c)
+            .stdin(Stdio::null())
+            .stdout(output)
+            .stderr(errors);
+        listen_for_stop();
+        let mut game = command
+            .spawn()
+            .map_err(|error| failed("run", program, error))?;
+        let _ = mac::keep_awake(game.id() as c_int);
+        let mut stopping: Option<Instant> = None;
+        loop {
+            if STOP.swap(false, Ordering::Relaxed) {
+                // SAFETY: this process hasn't been waited for, so its number
+                // can't belong to another one.
+                unsafe { kill(game.id() as c_int, SIGTERM) };
+                stopping = Some(Instant::now());
+            }
+            if stopping.is_some_and(|time| time.elapsed() > Duration::from_secs(5)) {
+                let _ = game.kill();
+                stopping = None;
+            }
+            if let Some(status) = check(&mut game)? {
+                return Ok(exit_code(status));
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// The command that runs a Windows program with our own Windows code. The
+/// game is Intel code, so this is the Intel copy of this program, which
+/// Rosetta runs on Apple Silicon.
+fn windows_command(program: &Path, args: &[OsString]) -> Result<Command> {
+    let exe = env::current_exe().map_err(|error| format!("Could not find justOnMac: {error}"))?;
+    let mut command = Command::new("/usr/bin/arch");
+    command
+        .arg("-x86_64")
+        .arg(exe)
+        .arg("--windows")
+        .arg(program)
+        .args(args);
+    Ok(command)
+}
+
+/// The Steam library that a game's program is in: the folder that has
+/// `steamapps`. It's the game's S: drive.
+pub fn steam_library(program: &Path) -> PathBuf {
+    program
+        .ancestors()
+        .find(|folder| folder.ends_with("steamapps"))
+        .and_then(Path::parent)
+        .or_else(|| program.parent())
+        .unwrap_or(Path::new("/"))
+        .to_path_buf()
+}
+
+/// `justOnMac --windows <program.exe> [arguments]` runs a Windows program
+/// with our own Windows code. JUSTONMAC_DRIVE_C sets the folder for its C:
+/// drive. On Apple Silicon, this starts the Intel copy, which runs it.
+pub fn run_windows_program(args: &[OsString]) -> Result<i32> {
+    let (program, rest) = args
+        .split_first()
+        .ok_or("Usage: justOnMac --windows <program.exe> [arguments]")?;
+    let program = Path::new(program);
+    #[cfg(target_arch = "x86_64")]
+    {
+        let drive_c = crate::windows::drives().c.clone();
+        let _ = fs::create_dir_all(&drive_c);
+        let drives = crate::windows::Drives {
+            c: drive_c,
+            s: steam_library(&fs::canonicalize(program).unwrap_or(program.to_path_buf())),
+        };
+        let args: Vec<String> = rest
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        crate::windows::loader::run(program, &args, drives)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let status = windows_command(program, rest)?
+            .status()
+            .map_err(|error| failed("run", program, error))?;
+        Ok(exit_code(status))
+    }
 }
 
 pub struct Launch {

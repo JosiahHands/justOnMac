@@ -38,5 +38,9 @@ path = "../tests/mac.rs"
 name = "download"
 path = "../tests/download.rs"
 
+[[test]]
+name = "loader"
+path = "../tests/loader.rs"
+
 [profile.release]
 strip = true
