@@ -12,8 +12,11 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{env, fs, process};
 
-use just_on_mac::launcher::{Request, request, steam_library};
+use just_on_mac::launcher::{Request, bring_old_saves, date_and_time, request, steam_library};
 
 fn env(items: &[(&str, &str)]) -> BTreeMap<OsString, OsString> {
     items
@@ -35,6 +38,7 @@ fn start(data: &str, extra: &[&str]) -> Request {
         program: GAME.into(),
         args: args(extra),
         drive_c: format!("{data}/justonmac/drive_c").into(),
+        old_drive_c: format!("{data}/pfx/drive_c").into(),
         log: format!("{data}/justonmac-windows.log").into(),
     }
 }
@@ -107,6 +111,169 @@ fn the_steam_library_is_the_games_s_drive() {
         steam_library(Path::new("/games/x.exe")),
         PathBuf::from("/games")
     );
+}
+
+/// A temporary folder, deleted when dropped.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        Self(env::temp_dir().join(format!("just-on-mac-saves-{}-{id}", process::id())))
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+const SAVES: &str = "users/steamuser/Documents/Square Enix/Just Cause 3/Saves";
+
+fn put(path: &Path, text: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+fn read(path: &Path) -> String {
+    fs::read_to_string(path).unwrap()
+}
+
+/// Every file in a folder, as `path=text`, sorted.
+fn files(folder: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut folders = vec![folder.to_path_buf()];
+    while let Some(next) = folders.pop() {
+        for entry in fs::read_dir(&next).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                let name = path.strip_prefix(folder).unwrap().display().to_string();
+                found.push(format!("{name}={}", read(&path)));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn brings_the_players_progress_from_bridgeplay() {
+    let home = Folder::new();
+    let (old, new) = (home.0.join("pfx/drive_c"), home.0.join("justonmac/drive_c"));
+    let (old_saves, new_saves) = (old.join(SAVES), new.join(SAVES));
+    // Bridgeplay's drive has the real progress, and runs with our own code
+    // have already saved settings and a few files, without progress.
+    put(&old_saves.join("0/settings.json"), "old settings");
+    put(&old_saves.join("765/player_save_data"), "progress");
+    put(&old_saves.join("765/tasks"), "old tasks");
+    put(&old_saves.join("765/slot/1"), "old slot");
+    put(&new_saves.join("0/settings.json"), "new settings");
+    put(&new_saves.join("765/tasks"), "new tasks");
+    put(&new_saves.join("765/items"), "new items");
+    let old_files = files(&old);
+    let time = UNIX_EPOCH + Duration::from_secs(1_781_276_645);
+
+    let brought = bring_old_saves(&old, &new, time).unwrap();
+    assert_eq!(brought, ["0", "765"]);
+    assert_eq!(
+        files(&new_saves),
+        [
+            "0/settings.json=old settings",
+            "765/player_save_data=progress",
+            "765/slot/1=old slot",
+            "765/tasks=old tasks"
+        ]
+    );
+    // What it replaced is kept, and Bridgeplay's drive isn't changed.
+    let backup = new_saves.with_file_name("Saves backup 2026-06-12 15.04.05");
+    assert_eq!(
+        files(&backup),
+        [
+            "0/settings.json=new settings",
+            "765/items=new items",
+            "765/tasks=new tasks"
+        ]
+    );
+    assert_eq!(files(&old), old_files);
+
+    // Once our drive has progress, it's never replaced.
+    put(&new_saves.join("765/player_save_data"), "newer progress");
+    put(&old_saves.join("0/settings.json"), "changed");
+    let later = time + Duration::from_secs(60);
+    assert!(bring_old_saves(&old, &new, later).unwrap().is_empty());
+    assert_eq!(
+        read(&new_saves.join("765/player_save_data")),
+        "newer progress"
+    );
+    assert_eq!(read(&new_saves.join("0/settings.json")), "old settings");
+
+    // Another account's progress comes later, and nothing else is replaced.
+    put(&old_saves.join("999/player_save_data"), "other progress");
+    assert_eq!(bring_old_saves(&old, &new, later).unwrap(), ["999"]);
+    assert_eq!(
+        read(&new_saves.join("999/player_save_data")),
+        "other progress"
+    );
+    assert_eq!(
+        read(&new_saves.join("765/player_save_data")),
+        "newer progress"
+    );
+    let dirs = fs::read_dir(new_saves.parent().unwrap()).unwrap().count();
+    assert_eq!(dirs, 2, "only Saves and one backup");
+}
+
+#[test]
+fn copies_old_settings_only_if_ours_has_none() {
+    let home = Folder::new();
+    let (old, new) = (home.0.join("old"), home.0.join("new"));
+    // Without Bridgeplay's drive, there's nothing to do.
+    assert!(
+        bring_old_saves(&old, &new, SystemTime::now())
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!new.exists());
+
+    put(&old.join(SAVES).join("0/settings.json"), "old settings");
+    assert_eq!(
+        bring_old_saves(&old, &new, SystemTime::now()).unwrap(),
+        ["0"]
+    );
+    assert_eq!(
+        read(&new.join(SAVES).join("0/settings.json")),
+        "old settings"
+    );
+    put(&new.join(SAVES).join("0/settings.json"), "new settings");
+    assert!(
+        bring_old_saves(&old, &new, SystemTime::now())
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        read(&new.join(SAVES).join("0/settings.json")),
+        "new settings"
+    );
+
+    // Links aren't followed, so nothing outside the drive is copied.
+    let outside = home.0.join("outside");
+    put(&outside.join("player_save_data"), "not a save");
+    std::os::unix::fs::symlink(&outside, old.join(SAVES).join("777")).unwrap();
+    assert!(
+        bring_old_saves(&old, &new, SystemTime::now())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn dates_backups() {
+    assert_eq!(date_and_time(UNIX_EPOCH), "1970-01-01 00.00.00");
+    let leap_day = UNIX_EPOCH + Duration::from_secs(951_782_400 + 3_661);
+    assert_eq!(date_and_time(leap_day), "2000-02-29 01.01.01");
 }
 
 #[cfg(target_arch = "x86_64")]

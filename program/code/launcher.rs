@@ -4,17 +4,21 @@
 //! Setup sets Steam to act like it's on Windows, so Steam starts the game's
 //! .exe itself. The game's launch option, `"<this program>" %command%`, makes
 //! Steam run this program with the game's command instead. Steams that older
-//! versions of justOnMac set up run this as a compatibility tool, as
-//! `run <verb> <program> ...`, so that works too.
+//! versions of justOnMac set up ran this as a compatibility tool, as
+//! `run <verb> <program> ...`. Setup removes that, but it works too.
+//!
+//! Before the game starts, this copies the player's saves from the C: drive
+//! that Bridgeplay used before v0.6.0, if ours doesn't have them.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString, c_int};
+use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs, thread};
 
 use crate::{GAME_ID, LAUNCHER_TOOL, Result, failed, mac};
@@ -62,6 +66,9 @@ pub enum Request {
         args: Vec<OsString>,
         /// The folder for the game's C: drive.
         drive_c: PathBuf,
+        /// The C: drive that Bridgeplay used, before v0.6.0, which can have
+        /// the player's saves.
+        old_drive_c: PathBuf,
         /// The file that gets what the game prints, which is its log.
         log: PathBuf,
     },
@@ -130,6 +137,7 @@ pub fn request(tool: &Path, args: &[OsString], env: &BTreeMap<OsString, OsString
         program,
         args,
         drive_c: data.join("justonmac/drive_c"),
+        old_drive_c: data.join("pfx/drive_c"),
         log: data.join("justonmac-windows.log"),
     }
 }
@@ -155,16 +163,37 @@ impl Request {
                 program,
                 args,
                 drive_c,
+                old_drive_c,
                 log,
-            } => start(program, args, drive_c, log),
+            } => start(program, args, drive_c, old_drive_c, log),
         }
     }
 }
 
 /// Starts the game's Intel copy and waits for it, like Steam expects.
-fn start(program: &Path, args: &[OsString], drive_c: &Path, log: &Path) -> Result<i32> {
+fn start(
+    program: &Path,
+    args: &[OsString],
+    drive_c: &Path,
+    old_drive_c: &Path,
+    log: &Path,
+) -> Result<i32> {
     fs::create_dir_all(drive_c).map_err(|error| failed("create", drive_c, error))?;
-    let output = fs::File::create(log).map_err(|error| failed("create", log, error))?;
+    let mut output = fs::File::create(log).map_err(|error| failed("create", log, error))?;
+    // Before the game starts, or it would save new progress instead.
+    let brought = bring_old_saves(old_drive_c, drive_c, SystemTime::now()).map_err(|error| {
+        format!(
+            "Your saves from Bridgeplay couldn't be copied, so the game wasn't started. \
+             Nothing was deleted. {error}"
+        )
+    })?;
+    if !brought.is_empty() {
+        let _ = writeln!(
+            output,
+            "justOnMac: copied {} save folders from Bridgeplay",
+            brought.len()
+        );
+    }
     let errors = output
         .try_clone()
         .map_err(|error| failed("open", log, error))?;
@@ -196,6 +225,126 @@ fn start(program: &Path, args: &[OsString], drive_c: &Path, log: &Path) -> Resul
         }
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// The game's saves and settings on its C: drive, in a folder for each
+/// profile. The user folder is windows::kernel32::USER_FOLDER.
+const GAME_SAVES: &str = "users/steamuser/Documents/Square Enix/Just Cause 3/Saves";
+
+/// The file in a profile's folder that has the player's progress.
+const PROGRESS: &str = "player_save_data";
+
+/// Copies the game's saves from Bridgeplay's C: drive, which versions before
+/// v0.6.0 used, so players keep their progress. A profile is copied if it
+/// has progress there but not on our drive. A profile without progress, such
+/// as "0", which has the game's settings, is copied if our drive doesn't
+/// have it, or with the progress if our drive has never had any. Folders
+/// that a copy replaces are moved into a dated backup folder next to Saves,
+/// not into Saves, where the game looks for profiles. Nothing is deleted,
+/// and Bridgeplay's drive isn't changed. Returns the profiles it copied.
+pub fn bring_old_saves(
+    old_drive_c: &Path,
+    drive_c: &Path,
+    now: SystemTime,
+) -> io::Result<Vec<OsString>> {
+    let old = old_drive_c.join(GAME_SAVES);
+    let new = drive_c.join(GAME_SAVES);
+    let Ok(folders) = fs::read_dir(&old) else {
+        return Ok(Vec::new());
+    };
+    // Not links, which could lead anywhere.
+    let mut profiles: Vec<OsString> = folders
+        .flatten()
+        .filter(|folder| folder.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|folder| folder.file_name())
+        .filter(|name| !name.as_bytes().starts_with(b"."))
+        .collect();
+    profiles.sort();
+    let has_progress = |saves: &Path, profile: &OsStr| {
+        fs::symlink_metadata(saves.join(profile).join(PROGRESS)).is_ok()
+    };
+    let needed = profiles
+        .iter()
+        .any(|profile| has_progress(&old, profile) && !has_progress(&new, profile));
+    // Whether our drive has only what runs before the copy saved, such as
+    // settings, and no progress.
+    let fresh = fs::read_dir(&new).map_or(true, |folders| {
+        !folders
+            .flatten()
+            .any(|folder| has_progress(&new, &folder.file_name()))
+    });
+    profiles.retain(|profile| {
+        let missing = fs::symlink_metadata(new.join(profile)).is_err();
+        match has_progress(&old, profile) {
+            true => !has_progress(&new, profile),
+            false => missing || (needed && fresh),
+        }
+    });
+    let backup = new.with_file_name(format!("Saves backup {}", date_and_time(now)));
+    for profile in &profiles {
+        let mut name = OsString::from(".");
+        name.push(profile);
+        name.push(".justonmac-copy");
+        // A copy that was interrupted. The original is still there.
+        let partial = new.join(name);
+        if fs::symlink_metadata(&partial).is_ok() {
+            fs::remove_dir_all(&partial)?;
+        }
+        copy_folder(&old.join(profile), &partial)?;
+        let replaced = new.join(profile);
+        if fs::symlink_metadata(&replaced).is_ok() {
+            fs::create_dir_all(&backup)?;
+            fs::rename(&replaced, backup.join(profile))?;
+        }
+        fs::rename(&partial, &replaced)?;
+    }
+    Ok(profiles)
+}
+
+/// Copies a folder's files and folders, but not its links.
+fn copy_folder(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let target = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy_folder(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Like "2026-12-12 15.04.05", in UTC. Uses dots, because macOS shows colons
+/// in file names as slashes.
+pub fn date_and_time(time: SystemTime) -> String {
+    let seconds = time
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let (days, rest) = (seconds / 86_400, seconds % 86_400);
+    // Howard Hinnant's days_to_civil, for days since 1970-01-01.
+    let days = days as i64 + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}.{:02}.{:02}",
+        rest / 3600,
+        rest / 60 % 60,
+        rest % 60
+    )
 }
 
 /// The command that runs a Windows program with our own Windows code. The
