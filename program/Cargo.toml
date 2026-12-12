@@ -41,6 +41,8 @@ path = "../tests/download.rs"
 [[test]]
 name = "windows_steam"
 path = "../tests/windows_steam.rs"
+name = "windows_audio"
+path = "../tests/windows_audio.rs"
 
 [profile.release]
 strip = true
