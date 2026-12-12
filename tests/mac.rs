@@ -320,6 +320,8 @@ fn opens_a_link_with_an_app_like_open() {
         .is_ok_and(|log| log == "opened\nopened\n")));
 }
 
+/// These would make `open` show a macOS dialog, so only our version is
+/// checked. It doesn't show one.
 #[test]
 fn fails_to_open_what_open_fails_to_open() {
     let folder = Folder::new();
@@ -329,13 +331,8 @@ fn fails_to_open_what_open_fails_to_open() {
     let link = format!("file://{}", text(&note));
     let unknown = "justonmac-no-such-scheme://test";
 
-    let (opened, _) = tool("/usr/bin/open", &["-g", unknown]);
-    assert!(!opened);
     let error = mac::open_url(unknown, None, true).unwrap_err();
     assert!(!error.is_empty());
-
-    let (opened, _) = tool("/usr/bin/open", &["-g", "-a", text(&missing), &link]);
-    assert!(!opened);
     assert!(mac::open_url(&link, Some(&missing), true).is_err());
 
     assert!(mac::open_url("not a link", None, true).is_err());

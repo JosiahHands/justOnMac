@@ -465,6 +465,9 @@ pub fn open_url(url: &str, app: Option<&Path>, in_background: bool) -> Result<()
         let workspace = send!(class("NSWorkspace"), "sharedWorkspace");
         let settings = send!(class("NSWorkspaceOpenConfiguration"), "configuration");
         send!(settings, "setActivates:", !in_background => bool; ());
+        // If nothing can open it, say so in the result instead of asking the
+        // user in a macOS dialog.
+        send!(settings, "setPromptsUserIfNeeded:", false => bool; ());
         let outcome = wait_for_completion(OPEN_TIMEOUT, |handler| match app {
             Some(app) => {
                 let links = send!(class("NSArray"), "arrayWithObject:", link => Id);
