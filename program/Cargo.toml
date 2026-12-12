@@ -38,5 +38,11 @@ path = "../tests/mac.rs"
 name = "download"
 path = "../tests/download.rs"
 
+# AppKit only works on the main thread, so this file runs its own tests.
+[[test]]
+name = "user32"
+path = "../tests/user32.rs"
+harness = false
+
 [profile.release]
 strip = true
