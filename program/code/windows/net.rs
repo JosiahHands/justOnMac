@@ -3889,8 +3889,17 @@ impl Internet {
 
     fn start(&self) -> Arc<Exchange> {
         let outgoing = self.outgoing();
-        // Without the query, which can carry keys or tokens.
+        // Only the scheme, host and path: a user name, password, query or
+        // fragment can carry secrets.
         let url = outgoing.url.split(['?', '#']).next().unwrap_or_default();
+        let url = match url.split_once("://") {
+            Some((scheme, rest)) => {
+                let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+                let host = authority.rsplit('@').next().unwrap_or_default();
+                format!("{scheme}://{host}{path}")
+            }
+            None => String::new(),
+        };
         log!("net: {} {url}", outgoing.method);
         let exchange = start_exchange(outgoing);
         let mut state = self.lock();
