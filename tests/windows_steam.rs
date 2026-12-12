@@ -98,6 +98,12 @@ fn user_methods_reach_mac_steam() {
         let mut id = 0;
         assert_eq!(steam_id(user, &mut id), &mut id as *mut u64);
         assert_eq!(id, 76561197960287930);
+        // CSteamID is packed to 1 byte, so the game's buffer may not be
+        // aligned.
+        let mut buffer = [0u8; 9];
+        let unaligned = buffer.as_mut_ptr().wrapping_add(1).cast::<u64>();
+        assert_eq!(steam_id(user, unaligned), unaligned);
+        assert_eq!(buffer[1..], 76561197960287930u64.to_le_bytes());
 
         // The port and `secure` come with junk above them, as Windows code
         // can leave. They're on the stack, after the four register arguments.
@@ -289,8 +295,27 @@ fn callback_sizes_match_the_sdk() {
 }
 
 #[test]
+fn only_callbacks_that_differ_are_listed() {
+    for id in 0..10_000 {
+        if let Some((mac, windows)) = callback_sizes(id) {
+            assert_ne!(mac, windows, "callback {id}");
+        }
+    }
+    // CSteamID is packed to 1 byte, so these are the same on both.
+    for id in [
+        143,  // ValidateAuthTicketResponse_t
+        203,  // GSClientKick_t
+        1203, // P2PSessionConnectFail_t
+        1800, // GSStatsReceived_t
+    ] {
+        assert_eq!(callback_sizes(id), None, "callback {id}");
+    }
+}
+
+#[test]
 fn callbacks_move_to_windows_places() {
-    // UserStatsReceived_t: game ID, EResult, then the user's CSteamID.
+    // UserStatsReceived_t: game ID, EResult, then the user's CSteamID, which
+    // isn't aligned.
     let mut mac = Vec::new();
     mac.extend(225540u64.to_le_bytes());
     mac.extend(1u32.to_le_bytes());
@@ -299,8 +324,8 @@ fn callbacks_move_to_windows_places() {
     assert_eq!(windows.len(), 24);
     assert_eq!(windows[..8], 225540u64.to_le_bytes());
     assert_eq!(windows[8..12], 1u32.to_le_bytes());
-    assert_eq!(windows[12..16], [0; 4]);
-    assert_eq!(windows[16..], 76561197960287930u64.to_le_bytes());
+    assert_eq!(windows[12..20], 76561197960287930u64.to_le_bytes());
+    assert_eq!(windows[20..], [0; 4]);
 
     // A newer Steam can send more than the game knows about.
     mac.extend([9; 8]);
