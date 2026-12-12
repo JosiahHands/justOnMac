@@ -532,6 +532,36 @@ fn hash_bytes<T: Copy>(value: &T) -> u64 {
     hash_of(bytes)
 }
 
+/// Draws and dispatches since the last Present, for the frame log.
+static FRAME_DRAWS: AtomicU32 = AtomicU32::new(0);
+/// Time the game's threads waited for shaders and pipelines to compile
+/// since the last Present, in nanoseconds.
+static FRAME_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Runs `work`, counting its time as waiting for a compile.
+fn compile_wait<T>(work: impl FnOnce() -> T) -> T {
+    let start = Instant::now();
+    let result = work();
+    FRAME_WAIT_NS.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+    result
+}
+
+/// The frame log that JUSTONMAC_FRAMES names. See frames.rs.
+fn frame_log() -> Option<&'static Mutex<crate::frames::FrameLog>> {
+    static LOG: OnceLock<Option<Mutex<crate::frames::FrameLog>>> = OnceLock::new();
+    LOG.get_or_init(|| {
+        let path = std::env::var_os("JUSTONMAC_FRAMES").filter(|p| !p.is_empty())?;
+        match crate::frames::FrameLog::create(Path::new(&path)) {
+            Ok(log) => Some(Mutex::new(log)),
+            Err(error) => {
+                crate::log!("d3d11: can't write the frame log: {error}");
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
 fn now_ns() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_nanos() as u64
@@ -2128,20 +2158,22 @@ impl Pending {
         if let Some(done) = self.done.get() {
             return done.clone();
         }
-        let mut job = lock(&self.job);
-        if let Some(work) = job.take() {
-            drop(job);
-            return self.run(work);
-        }
-        loop {
-            if let Some(done) = self.done.get() {
-                return done.clone();
+        compile_wait(|| {
+            let mut job = lock(&self.job);
+            if let Some(work) = job.take() {
+                drop(job);
+                return self.run(work);
             }
-            job = self
-                .finished
-                .wait(job)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
+            loop {
+                if let Some(done) = self.done.get() {
+                    return done.clone();
+                }
+                job = self
+                    .finished
+                    .wait(job)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        })
     }
 
     /// Compiles it, unless someone else already started.
@@ -6995,15 +7027,17 @@ impl Exec {
             Some(pipe) => pipe,
             None => {
                 let tessellation = hs.and_then(|hs| hs.shader.tessellation.as_ref());
-                let pipe = make_pipeline(
-                    &self.gpu,
-                    &key,
-                    vs,
-                    tessellation,
-                    ps,
-                    layout.map(|l| &**l),
-                    &blend,
-                )
+                let pipe = compile_wait(|| {
+                    make_pipeline(
+                        &self.gpu,
+                        &key,
+                        vs,
+                        tessellation,
+                        ps,
+                        layout.map(|l| &**l),
+                        &blend,
+                    )
+                })
                 .map(Arc::new);
                 lock(&self.gpu.pipelines).insert(key.clone(), pipe.clone());
                 pipe
@@ -7119,6 +7153,7 @@ impl Exec {
     }
 
     unsafe fn draw(&mut self, state: &State, draw: Draw, indirect: Option<&Ref<Resource>>) {
+        FRAME_DRAWS.fetch_add(1, Relaxed);
         let Some(vs) = state.stages[VS].shader.as_ref().and_then(|s| s.code()) else {
             return;
         };
@@ -7734,6 +7769,7 @@ impl Exec {
         groups: [u32; 3],
         indirect: Option<(&Ref<Resource>, u32)>,
     ) {
+        FRAME_DRAWS.fetch_add(1, Relaxed);
         let Some(cs) = state.stages[CS].shader.as_ref().and_then(|s| s.code()) else {
             return;
         };
@@ -8053,14 +8089,14 @@ unsafe fn make_pipeline(
 
 unsafe fn compute_pipeline(gpu: &Gpu, cs: &Compiled) -> Option<Id> {
     let mut pipelines = lock(&gpu.compute_pipelines);
-    let pipeline = pipelines.entry(cs.key).or_insert_with(|| {
+    let pipeline = pipelines.entry(cs.key).or_insert_with(|| compile_wait(|| {
         let mut error: Id = null_mut();
         let state = msg!(gpu.device, "newComputePipelineStateWithFunction:error:", cs.function.id() => Id, &mut error => *mut Id);
         if state.is_null() {
             crate::log!("d3d11: Metal can't make a compute pipeline: {}\n{}", autoreleasepool(|| error_text(error)), cs.shader.msl);
         }
         Mtl::owned(state)
-    });
+    }));
     pipeline.as_ref().map(Mtl::id)
 }
 
@@ -10594,11 +10630,19 @@ unsafe extern "win64" fn swap_chain_present(this: *mut SwapChain, sync: u32, fla
     };
     let desc = *lock(&chain.desc);
     let latency = chain.device.latency.load(Relaxed);
+    let start = Instant::now();
     autoreleasepool(|| {
         let layer = setup_layer(chain, &desc);
         lock(&chain.device.context().imm).exec(|ex, _| ex.present(&buffer, layer, sync, latency));
     });
     chain.presents.fetch_add(1, Relaxed);
+    let draws = FRAME_DRAWS.swap(0, Relaxed);
+    let wait_ns = FRAME_WAIT_NS.swap(0, Relaxed);
+    if let Some(log) = frame_log() {
+        let now = Instant::now();
+        let present_ms = now.saturating_duration_since(start).as_secs_f64() * 1000.0;
+        lock(log).present(now, present_ms, draws, wait_ns as f64 / 1e6);
+    }
     if super::loader::logging()
         && let Some(rate) = lock(&chain.frame_rate).present(Instant::now())
     {

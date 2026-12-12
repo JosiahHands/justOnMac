@@ -1104,3 +1104,48 @@ fn creates_its_program_folder() {
     install(&mac.paths, approval_is_not_needed).unwrap();
     assert!(mac.paths.program_dir.is_dir());
 }
+
+#[test]
+fn logs_frames_and_their_rates() {
+    use just_on_mac::frames::{self, FrameLog};
+    use std::time::{Duration, Instant};
+
+    let folder = env::temp_dir().join(format!("justonmac-frames-{}", process::id()));
+    fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("frames.csv");
+    let start = Instant::now();
+    {
+        let mut log = FrameLog::create(&file).unwrap();
+        // 99 frames of 5 ms and one of 50 ms, after the first, which only
+        // starts the clock.
+        let mut now = start;
+        log.present(now, 0.0, 0, 0.0);
+        for i in 0..100 {
+            now += Duration::from_millis(if i == 50 { 50 } else { 5 });
+            log.present(now, 1.0, 10, if i == 50 { 40.0 } else { 0.0 });
+        }
+    }
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(text.starts_with(frames::HEADER));
+    let frames = frames::read(&text);
+    assert_eq!(frames.len(), 100);
+    assert_eq!(frames[0].frame_ms, 5.0);
+    assert_eq!(frames[50].frame_ms, 50.0);
+
+    let stats = frames::stats(&frames, 0.0, None).unwrap();
+    assert_eq!(stats.frames, 100);
+    assert!((stats.seconds - 0.545).abs() < 1e-9);
+    assert!((stats.average_fps - 100.0 / 0.545).abs() < 1e-6);
+    // The slowest 1% is the one 50 ms frame.
+    assert!((stats.low_1_fps - 20.0).abs() < 1e-9);
+    assert_eq!(stats.worst_ms, 50.0);
+    assert_eq!(stats.over_10ms, 1);
+    assert_eq!(stats.average_draws, 10.0);
+    assert_eq!(stats.wait_ms, 40.0);
+
+    // Skipping the start leaves out the slow frame.
+    let later = frames::stats(&frames, 0.31, None).unwrap();
+    assert!((later.low_1_fps - 200.0).abs() < 1e-6);
+    assert!(frames::stats(&frames, 10.0, None).is_none());
+    fs::remove_dir_all(&folder).unwrap();
+}
