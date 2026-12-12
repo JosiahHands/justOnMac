@@ -148,19 +148,9 @@ pub fn request(tool: &Path, args: &[OsString], env: &BTreeMap<OsString, OsString
         };
     }
     let program = std::path::absolute(program).unwrap_or_else(|_| program.to_path_buf());
-    let app = [var("SteamAppId"), var("STEAM_COMPAT_APP_ID")]
-        .into_iter()
-        .flatten()
-        .find(|id| id.as_bytes().iter().all(u8::is_ascii_digit))
-        .map_or_else(|| GAME_ID.into(), OsString::clone);
     let data = var("STEAM_COMPAT_DATA_PATH")
         .map(PathBuf::from)
-        .or_else(|| {
-            let steamapps = program
-                .ancestors()
-                .find(|folder| folder.ends_with("steamapps"))?;
-            Some(steamapps.join("compatdata").join(app))
-        })
+        .or_else(|| compat_data(&program, env))
         .unwrap_or_else(|| tool.to_path_buf());
     Request::Start {
         program,
@@ -169,6 +159,34 @@ pub fn request(tool: &Path, args: &[OsString], env: &BTreeMap<OsString, OsString
         old_drive_c: data.join("pfx/drive_c"),
         log: data.join("justonmac-windows.log"),
     }
+}
+
+/// The game's folder in its Steam library's compatdata, which has its C:
+/// drive and the one Bridgeplay used. `None` if `program` isn't in a Steam
+/// library.
+fn compat_data(program: &Path, env: &BTreeMap<OsString, OsString>) -> Option<PathBuf> {
+    let app = ["SteamAppId", "STEAM_COMPAT_APP_ID"]
+        .into_iter()
+        .filter_map(|name| env.get(OsStr::new(name)))
+        .find(|id| !id.is_empty() && id.as_bytes().iter().all(u8::is_ascii_digit))
+        .map_or_else(|| GAME_ID.into(), OsString::clone);
+    let steamapps = program
+        .ancestors()
+        .find(|folder| folder.ends_with("steamapps"))?;
+    Some(steamapps.join("compatdata").join(app))
+}
+
+/// The C: drive for `justOnMac --windows <program>`: JUSTONMAC_DRIVE_C if
+/// it's set, or else the one Steam's Play button uses for a game in a Steam
+/// library, so the game finds the same saves however it's started. `None`
+/// means the loader's default.
+pub fn windows_drive_c(program: &Path, env: &BTreeMap<OsString, OsString>) -> Option<PathBuf> {
+    if let Some(drive) = env.get(OsStr::new("JUSTONMAC_DRIVE_C")) {
+        return Some(drive.into());
+    }
+    let program = std::path::absolute(program).unwrap_or_else(|_| program.to_path_buf());
+    let program = fs::canonicalize(&program).unwrap_or(program);
+    Some(compat_data(&program, env)?.join("justonmac/drive_c"))
 }
 
 impl Request {
@@ -405,12 +423,26 @@ pub fn steam_library(program: &Path) -> PathBuf {
 
 /// `justOnMac --windows <program.exe> [arguments]` runs a Windows program
 /// with our own Windows code. JUSTONMAC_DRIVE_C sets the folder for its C:
-/// drive. On Apple Silicon, this starts the Intel copy, which runs it.
+/// drive, which is otherwise [`windows_drive_c`]'s. On Apple Silicon, this
+/// starts the Intel copy, which runs it.
 pub fn run_windows_program(args: &[OsString]) -> Result<i32> {
     let (program, rest) = args
         .split_first()
         .ok_or("Usage: justOnMac --windows <program.exe> [arguments]")?;
     let program = Path::new(program);
+    let env: BTreeMap<OsString, OsString> = env::vars_os().collect();
+    if !env.contains_key(OsStr::new("JUSTONMAC_DRIVE_C"))
+        && let Some(drive_c) = windows_drive_c(program, &env)
+    {
+        // Like the launcher, bring the saves from Bridgeplay's C: drive.
+        if let Some(data) = drive_c.parent().and_then(Path::parent) {
+            fs::create_dir_all(&drive_c).map_err(|error| failed("create", &drive_c, error))?;
+            bring_old_saves(&data.join("pfx/drive_c"), &drive_c, SystemTime::now())
+                .map_err(|error| failed("copy the saves to", &drive_c, error))?;
+        }
+        // SAFETY: this runs first, before this program starts any threads.
+        unsafe { env::set_var("JUSTONMAC_DRIVE_C", &drive_c) };
+    }
     #[cfg(target_arch = "x86_64")]
     {
         // Not `windows::drives()`, which would fix S: before the loader

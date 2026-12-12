@@ -16,7 +16,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{env, fs, process};
 
-use just_on_mac::launcher::{Request, bring_old_saves, date_and_time, request, steam_library};
+use just_on_mac::launcher::{
+    Request, bring_old_saves, date_and_time, request, steam_library, windows_drive_c,
+};
 
 fn env(items: &[(&str, &str)]) -> BTreeMap<OsString, OsString> {
     items
@@ -102,6 +104,26 @@ fn runs_mac_programs_that_a_launch_option_puts_first() {
             args: args(&["A=1", RUN, GAME]),
         }
     );
+}
+
+#[test]
+fn starting_the_game_directly_uses_the_play_buttons_c_drive() {
+    // So it finds the same saves as when Steam starts it.
+    let drive = PathBuf::from("/lib/steamapps/compatdata/225540/justonmac/drive_c");
+    assert_eq!(windows_drive_c(Path::new(GAME), &env(&[])), Some(drive));
+    let other = env(&[("SteamAppId", "480")]);
+    assert_eq!(
+        windows_drive_c(Path::new(GAME), &other),
+        Some("/lib/steamapps/compatdata/480/justonmac/drive_c".into())
+    );
+    // JUSTONMAC_DRIVE_C chooses another.
+    let chosen = env(&[("JUSTONMAC_DRIVE_C", "/tmp/c")]);
+    assert_eq!(
+        windows_drive_c(Path::new(GAME), &chosen),
+        Some("/tmp/c".into())
+    );
+    // A program outside Steam gets the loader's default.
+    assert_eq!(windows_drive_c(Path::new("/games/x.exe"), &env(&[])), None);
 }
 
 #[test]
