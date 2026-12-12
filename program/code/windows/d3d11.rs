@@ -6251,23 +6251,19 @@ fn bits(mask: u32) -> impl Iterator<Item = u32> {
 /// Metal's topology class (1 points, 2 lines, 3 triangles) of what `vs`
 /// draws, if it writes SV_RenderTargetArrayIndex; otherwise 0. The vertex
 /// function's MSL says so, which covers geometry shaders too.
-fn topology_class(state: &State, mode: u8, vs: &Compiled, hs: Option<&Arc<Compiled>>) -> u8 {
+fn topology_class(state: &State, mode: u8, vs: &Compiled) -> u8 {
     if !vs.shader.msl.contains("[[render_target_array_index]]") {
         return 0;
     }
     match mode {
+        // Its vertex function writes to a buffer and is drawn as points.
+        PIPE_TO_BUFFER => 0,
         PIPE_GEOMETRY => vs
             .shader
             .geometry
             .map_or(3, |g| g.output_primitive.min(3) as u8),
-        PIPE_DOMAIN => match hs
-            .and_then(|hs| hs.shader.tessellation)
-            .map(|t| t.output_primitive)
-        {
-            Some(1) => 1,
-            Some(2) => 2,
-            _ => 3,
-        },
+        // Metal's tessellator only makes triangles.
+        PIPE_DOMAIN => 3,
         _ => match state.topology {
             1 => 1,
             2 | 3 | 10 | 11 => 2,
@@ -6952,7 +6948,7 @@ impl Exec {
                 .chain(pass.depth.iter())
                 .next()
                 .map_or(1, |t| t.samples),
-            topology_class: topology_class(state, mode, vs, hs),
+            topology_class: topology_class(state, mode, vs),
         };
         if let Some((last, pipe)) = &self.last_pipe
             && *last == key
@@ -7234,10 +7230,6 @@ impl Exec {
         }
     }
 
-    /// Draws through hull and domain shaders, or a geometry shader, which
-    /// Metal lacks. As the top of shaders.rs explains, the vertex shader
-    /// writes its vertices to a buffer, a compute kernel runs the hull or
-    /// geometry shader on them, and then Metal draws what that made.
     /// Reads an indirect draw's arguments, for the stages Metal draws in
     /// steps, which need them on the CPU. Waits if the GPU may be writing
     /// them.
@@ -7275,6 +7267,10 @@ impl Exec {
         })
     }
 
+    /// Draws through hull and domain shaders, or a geometry shader, which
+    /// Metal lacks. As the top of shaders.rs explains, the vertex shader
+    /// writes its vertices to a buffer, a compute kernel runs the hull or
+    /// geometry shader on them, and then Metal draws what that made.
     unsafe fn draw_staged(
         &mut self,
         state: &State,
