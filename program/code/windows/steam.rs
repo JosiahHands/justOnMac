@@ -29,7 +29,8 @@
 //! - **Struct packing.** Steam packs its callback structs to 8 bytes on
 //!   Windows and 4 on macOS, so a `uint64` after a `uint32` moves. [`Field`]
 //!   lists describe the structs that differ, and the data is copied field by
-//!   field.
+//!   field. `CSteamID` is packed to 1 byte on both, so it never moves for
+//!   its own sake.
 //! - **Paths.** Steam returns and takes Mac paths, which become Windows paths.
 //! - **Calls back into the game.** Steam's warning hook can run on Steam's own
 //!   threads, so its messages wait for the game's next `Steam_BGetCallback`.
@@ -660,7 +661,8 @@ macro_rules! interfaces {
             out: *mut $ret,
             $($arg: <$ty as Abi>::Raw),*
         ) -> *mut $ret {
-            unsafe { out.write(mac((*this).mac, $(<$ty as Abi>::cook($arg)),*)) };
+            // A CSteamID or CGameID, which Steam packs to 1 byte.
+            unsafe { out.write_unaligned(mac((*this).mac, $(<$ty as Abi>::cook($arg)),*)) };
             out
         }
     };
@@ -1100,6 +1102,9 @@ pub enum Field {
     Array(usize, usize),
     /// A struct inside the struct.
     Struct(&'static [Field]),
+    /// Bytes that are never aligned, such as a `CSteamID` or an array of
+    /// them, which Steam's headers pack to 1 byte.
+    Unaligned(usize),
 }
 
 use Field::{Array as A, Struct as S};
@@ -1107,6 +1112,8 @@ const U8: Field = Field::Scalar(1);
 const U16: Field = Field::Scalar(2);
 const U32: Field = Field::Scalar(4);
 const U64: Field = Field::Scalar(8);
+/// A `CSteamID`.
+const ID: Field = Field::Unaligned(8);
 
 /// Steam's packing for its structs on macOS and on Windows.
 pub const MAC_PACK: usize = 4;
@@ -1120,6 +1127,7 @@ pub fn layout(fields: &[Field], pack: usize) -> (Vec<usize>, usize, usize) {
         let (size, align) = match *field {
             Field::Scalar(size) => (size, size.min(pack)),
             Field::Array(size, count) => (size * count, size.min(pack)),
+            Field::Unaligned(size) => (size, 1),
             Field::Struct(fields) => {
                 let (_, size, align) = layout(fields, pack);
                 (size, align)
@@ -1146,7 +1154,7 @@ pub fn convert(fields: &[Field], from: &[u8], from_pack: usize, to: &mut [u8], t
     to.fill(0);
     for ((field, &source), &target) in fields.iter().zip(&from_offsets).zip(&to_offsets) {
         let size = match *field {
-            Field::Scalar(size) => size,
+            Field::Scalar(size) | Field::Unaligned(size) => size,
             Field::Array(size, count) => size * count,
             Field::Struct(inner) => {
                 let from_size = layout(inner, from_pack).1;
@@ -1210,7 +1218,7 @@ fn api_call_completed_to_windows(mac: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// The structs that methods fill in, whose layouts differ.
-const LEADERBOARD_ENTRY: &[Field] = &[U64, U32, U32, U32, U64]; // Mac 28 bytes, Windows 32
+const LEADERBOARD_ENTRY: &[Field] = &[ID, U32, U32, U32, U64]; // Mac 28 bytes, Windows 32
 const UGC_DETAILS: &[Field] = &[
     U64,
     U32,
@@ -1240,35 +1248,19 @@ const UGC_DETAILS: &[Field] = &[
     U32,
 ]; // Mac 9764 bytes, Windows 9776
 
-/// The callbacks whose layouts differ, by id. The rest are the same on both.
+/// The callbacks whose layouts differ, by id. The rest are the same on both,
+/// such as those whose only 8-byte fields are `CSteamID`s.
 static CALLBACKS: &[(i32, &str, &[Field])] = &[
-    (143, "ValidateAuthTicketResponse_t", &[U64, U32, U64]),
     (152, "MicroTxnAuthorizationResponse_t", &[U32, U64, U8]),
-    (202, "GSClientDeny_t", &[U64, U32, A(1, 128)]),
-    (203, "GSClientKick_t", &[U64, U32]),
     (206, "GSClientAchievementStatus_t", &[U64, A(1, 128), U8]),
-    (208, "GSClientGroupStatus_t", &[U64, U64, U8, U8]),
     (209, "GSReputation_t", &[U32, U32, U8, U32, U16, U64, U32]),
     (304, "PersonaStateChange_t", &[U64, U32]),
-    (334, "AvatarImageLoaded_t", &[U64, U32, U32, U32]),
-    (336, "FriendRichPresenceUpdate_t", &[U64, U32]),
-    (338, "GameConnectedClanChatMsg_t", &[U64, U64, U32]),
-    (340, "GameConnectedChatLeave_t", &[U64, U64, U8, U8]),
-    (342, "JoinClanChatRoomCompletionResult_t", &[U64, U32]),
-    (343, "GameConnectedFriendChatMsg_t", &[U64, U32]),
-    (344, "FriendsGetFollowerCount_t", &[U32, U64, U32]),
-    (345, "FriendsIsFollowing_t", &[U32, U64, U8]),
-    (
-        346,
-        "FriendsEnumerateFollowingList_t",
-        &[U32, A(8, 50), U32, U32],
-    ),
     (504, "LobbyEnter_t", &[U64, U32, U8, U32]),
     (505, "LobbyDataUpdate_t", &[U64, U64, U8]),
     (506, "LobbyChatUpdate_t", &[U64, U64, U64, U32]),
     (512, "LobbyKicked_t", &[U64, U64, U8]),
     (513, "LobbyCreated_t", &[U32, U64]),
-    (1101, "UserStatsReceived_t", &[U64, U32, U64]),
+    (1101, "UserStatsReceived_t", &[U64, U32, ID]),
     (1102, "UserStatsStored_t", &[U64, U32]),
     (
         1103,
@@ -1285,8 +1277,6 @@ static CALLBACKS: &[(i32, &str, &[Field])] = &[
     (1110, "GlobalAchievementPercentagesReady_t", &[U64, U32]),
     (1111, "LeaderboardUGCSet_t", &[U32, U64]),
     (1112, "GlobalStatsReceived_t", &[U64, U32]),
-    (1201, "SocketStatusCallback_t", &[U32, U32, U64, U32]),
-    (1203, "P2PSessionConnectFail_t", &[U64, U8]),
     (
         1303,
         "RemoteStorageAppSyncProgress_t",
@@ -1399,8 +1389,6 @@ static CALLBACKS: &[(i32, &str, &[Field])] = &[
         "RemoteStoragePublishedFileUpdated_t",
         &[U64, U32, U64],
     ),
-    (1800, "GSStatsReceived_t", &[U32, U64]),
-    (1801, "GSStatsStored_t", &[U32, U64]),
     (2101, "HTTPRequestCompleted_t", &[U32, U64, U8, U32]),
     (2102, "HTTPRequestHeadersReceived_t", &[U32, U64]),
     (2103, "HTTPRequestDataReceived_t", &[U32, U64, U32, U32]),

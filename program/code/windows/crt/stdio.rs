@@ -162,6 +162,11 @@ impl Inner {
         }
     }
 
+    /// Whether fclose has closed it. Its FILE may be freed then.
+    fn closed(&self) -> bool {
+        matches!(self.target, Target::Closed)
+    }
+
     fn seek(&mut self, to: SeekFrom) -> Option<u64> {
         match &mut self.target {
             Target::File(file) => file.seek(to).ok(),
@@ -223,6 +228,13 @@ unsafe fn with<R>(file: *mut File, failed: R, op: impl FnOnce(&mut File, &mut In
         return failed;
     };
     stream.lock.lock();
+    // Another thread may have closed it while this one waited.
+    if (*stream.inner.get()).closed() {
+        stream.lock.unlock();
+        set_errno(EINVAL);
+        invalid_parameter();
+        return failed;
+    }
     let result = op(&mut *file, &mut *stream.inner.get());
     stream.lock.unlock();
     result
@@ -589,11 +601,15 @@ pub(super) unsafe fn flush_all() -> i32 {
     let mut count = 0;
     for (file, stream) in all {
         stream.lock.lock();
-        let file = &mut *(file as *mut File);
-        if file.flag & IOWRT != 0 {
-            flush(file, &mut *stream.inner.get());
+        let inner = &mut *stream.inner.get();
+        // fclose may have freed the FILE since the list was made.
+        if !inner.closed() {
+            let file = &mut *(file as *mut File);
+            if file.flag & IOWRT != 0 {
+                flush(file, inner);
+            }
+            count += 1;
         }
-        count += 1;
         stream.lock.unlock();
     }
     count
@@ -738,17 +754,30 @@ unsafe extern "win64" fn tmpfile() -> *mut File {
 }
 
 pub(super) unsafe extern "win64" fn fclose(file: *mut File) -> i32 {
-    let removed = streams()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&(file as usize));
-    let Some(stream) = removed else {
+    let Some(stream) = stream(file) else {
         set_errno(EINVAL);
         invalid_parameter();
         return EOF;
     };
+    // It stays listed until it's locked, so a thread that holds it with
+    // _lock_file can still find it to unlock it.
     stream.lock.lock();
     let inner = &mut *stream.inner.get();
+    if inner.closed() {
+        stream.lock.unlock();
+        set_errno(EINVAL);
+        invalid_parameter();
+        return EOF;
+    }
+    {
+        let mut streams = streams().lock().unwrap_or_else(|e| e.into_inner());
+        if streams
+            .get(&(file as usize))
+            .is_some_and(|listed| Arc::ptr_eq(listed, &stream))
+        {
+            streams.remove(&(file as usize));
+        }
+    }
     let ok = (*file).flag & IOWRT == 0 || flush(&mut *file, inner);
     inner.target = Target::Closed;
     inner.buffer = None;

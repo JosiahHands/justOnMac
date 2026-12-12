@@ -754,9 +754,13 @@ fn prepare(fd: c_int) {
     }
     // A socket with this number may have been closed without closesocket.
     lock(&SOCKETS).remove(&fd);
+    lock(&GAME_SOCKETS).remove(&fd);
 }
 
 static STARTED: AtomicUsize = AtomicUsize::new(0);
+
+/// The sockets the game has open, which the last WSACleanup closes.
+static GAME_SOCKETS: Mutex<BTreeSet<c_int>> = Mutex::new(BTreeSet::new());
 
 pub unsafe extern "win64" fn WSAStartup(version: u16, data: *mut u8) -> i32 {
     if data.is_null() {
@@ -787,9 +791,18 @@ pub unsafe extern "win64" fn WSAStartup(version: u16, data: *mut u8) -> i32 {
 }
 
 pub unsafe extern "win64" fn WSACleanup() -> i32 {
-    let ended = STARTED.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+    let ended = STARTED.try_update(Ordering::AcqRel, Ordering::Relaxed, |count| {
         count.checked_sub(1)
     });
+    if ended == Ok(1) {
+        // The last one ends Winsock: Windows closes the sockets and drops
+        // the lookups that haven't finished, so no more messages come.
+        lock(&LOOKUPS).clear();
+        for fd in std::mem::take(&mut *lock(&GAME_SOCKETS)) {
+            forget(fd);
+            unsafe { sys::close(fd) };
+        }
+    }
     int_result(ended.map(|_| 0).map_err(|_| WSANOTINITIALISED))
 }
 
@@ -851,6 +864,7 @@ fn new_socket(family: i32, kind: i32, protocol: i32) -> usize {
         return INVALID_SOCKET;
     }
     prepare(fd);
+    lock(&GAME_SOCKETS).insert(fd);
     if family == sys::AF_INET6 {
         // Windows' IPv6 sockets don't take IPv4 unless asked to.
         let _ = unsafe { set_int(fd, sys::IPPROTO_IPV6, sys::IPV6_V6ONLY, 1) };
@@ -908,6 +922,7 @@ pub unsafe extern "win64" fn accept(socket: usize, address: *mut u8, length: *mu
             return Err(last_socket_error());
         }
         prepare(new);
+        lock(&GAME_SOCKETS).insert(new);
         let _ = set_blocking(new, is_blocking(fd));
         inherit_watch(fd, new);
         if let Err(error) = put_address(&peer, address, length) {
@@ -1073,6 +1088,7 @@ pub unsafe extern "win64" fn shutdown(socket: usize, how: i32) -> i32 {
 pub unsafe extern "win64" fn closesocket(socket: usize) -> i32 {
     int_result(fd(socket).and_then(|fd| {
         forget(fd);
+        lock(&GAME_SOCKETS).remove(&fd);
         check(unsafe { sys::close(fd) })
     }))
 }
@@ -1184,6 +1200,51 @@ unsafe fn select_sockets(sets: [*mut u8; 3], timeout: *const i32) -> Result<i32,
     if wanted.iter().all(Vec::is_empty) {
         return Err(WSAEINVAL);
     }
+    for set in &wanted {
+        for &socket in set {
+            fd(socket)?;
+        }
+    }
+    // TIMEVAL on Windows is two 32-bit numbers.
+    let end = if timeout.is_null() {
+        None
+    } else {
+        let (seconds, micros) =
+            unsafe { (timeout.read_unaligned(), timeout.add(1).read_unaligned()) };
+        if seconds < 0 || micros < 0 {
+            return Err(WSAEINVAL);
+        }
+        let wait = Duration::from_secs(seconds as u64) + Duration::from_micros(micros as u64);
+        Some(Instant::now() + wait)
+    };
+    loop {
+        let (ready, woke) = select_once(&wanted, end)?;
+        let count = ready.iter().map(Vec::len).sum::<usize>();
+        let timed_out = end.is_some_and(|end| Instant::now() >= end);
+        if count > 0 || timed_out {
+            for (set, ready) in sets.iter().zip(&ready) {
+                unsafe { write_set(*set, ready) };
+            }
+            return Ok(count as i32);
+        }
+        // Something changed that the game didn't ask about, such as a
+        // connection finishing for a socket only in the exception set.
+        // Windows waits on, so this does too.
+        if woke {
+            let left = end.map_or(Duration::MAX, |end| {
+                end.saturating_duration_since(Instant::now())
+            });
+            std::thread::sleep(left.min(Duration::from_millis(10)));
+        }
+    }
+}
+
+/// Waits once, until `end`, for the sockets in the read, write and exception
+/// sets. Returns those that are ready, and whether poll saw anything.
+fn select_once(
+    wanted: &[Vec<usize>; 3],
+    end: Option<Instant>,
+) -> Result<([Vec<usize>; 3], bool), u32> {
     let mut fds: Vec<sys::pollfd> = Vec::new();
     let mut index: BTreeMap<usize, usize> = BTreeMap::new();
     for (which, set) in wanted.iter().enumerate() {
@@ -1206,19 +1267,7 @@ unsafe fn select_sockets(sets: [*mut u8; 3], timeout: *const i32) -> Result<i32,
             };
         }
     }
-    // TIMEVAL on Windows is two 32-bit numbers.
-    let end = if timeout.is_null() {
-        None
-    } else {
-        let (seconds, micros) =
-            unsafe { (timeout.read_unaligned(), timeout.add(1).read_unaligned()) };
-        if seconds < 0 || micros < 0 {
-            return Err(WSAEINVAL);
-        }
-        let wait = Duration::from_secs(seconds as u64) + Duration::from_micros(micros as u64);
-        Some(Instant::now() + wait)
-    };
-    loop {
+    let woke = loop {
         let wait = match end {
             None => -1,
             Some(end) => {
@@ -1226,13 +1275,14 @@ unsafe fn select_sockets(sets: [*mut u8; 3], timeout: *const i32) -> Result<i32,
                 left.as_micros().div_ceil(1000).min(i32::MAX as u128) as c_int
             }
         };
-        if unsafe { sys::poll(fds.as_mut_ptr(), fds.len() as u32, wait) } >= 0 {
-            break;
+        let count = unsafe { sys::poll(fds.as_mut_ptr(), fds.len() as u32, wait) };
+        if count >= 0 {
+            break count > 0;
         }
         if errno() != sys::EINTR {
             return Err(last_socket_error());
         }
-    }
+    };
     let mut failed = BTreeMap::new();
     let mut ready: [Vec<usize>; 3] = Default::default();
     for (which, set) in wanted.iter().enumerate() {
@@ -1254,10 +1304,7 @@ unsafe fn select_sockets(sets: [*mut u8; 3], timeout: *const i32) -> Result<i32,
             }
         }
     }
-    for (set, ready) in sets.iter().zip(&ready) {
-        unsafe { write_set(*set, ready) };
-    }
-    Ok(ready.iter().map(Vec::len).sum::<usize>() as i32)
+    Ok((ready, woke))
 }
 
 /// Whether a socket that was connecting has failed to connect. One that has
@@ -2615,9 +2662,8 @@ struct Outgoing {
     headers: Vec<(String, String)>,
     body: Vec<u8>,
     follow_redirects: bool,
-    /// Accept any certificate, because the game asked to ignore their
-    /// problems.
-    insecure: bool,
+    /// The certificate problems the game asked to ignore: SECURITY_FLAG_*.
+    ignore: u32,
     connect_timeout: Duration,
     receive_timeout: Duration,
 }
@@ -2634,6 +2680,9 @@ struct Progress {
     response: Option<Response>,
     /// What's arrived of the body and not been read yet.
     body: VecDeque<u8>,
+    /// Whether the request has gone, body and all, which a response also
+    /// shows.
+    sent: bool,
     finished: bool,
     failure: Option<Failure>,
     cancelled: bool,
@@ -2658,6 +2707,20 @@ impl Exchange {
                 .unwrap_or_else(PoisonError::into_inner);
         }
         progress
+    }
+
+    /// Waits until the request has gone.
+    fn sent(&self) -> Result<(), Failure> {
+        let progress = self.wait(|progress| progress.sent || progress.response.is_some());
+        match progress.sent || progress.response.is_some() {
+            true => Ok(()),
+            false => Err(progress.failure.unwrap_or(Failure::ConnectionLost)),
+        }
+    }
+
+    fn mark_sent(&self) {
+        self.lock().sent = true;
+        self.changed.notify_all();
     }
 
     fn response(&self) -> Result<Response, Failure> {
@@ -2946,9 +3009,8 @@ fn send_plain(mut request: Outgoing, exchange: Arc<Exchange>) {
     let result = (|| {
         for _ in 0..=10 {
             match plain_once(&request, &exchange)? {
-                Some(location) => {
+                Some((location, status)) => {
                     let to = resolve_url(&request.url, &location);
-                    let status = exchange.lock().response.take().map_or(0, |r| r.status);
                     if status == 303 || (matches!(status, 301 | 302) && request.method == "POST") {
                         request.method = "GET".into();
                         request.body.clear();
@@ -3177,7 +3239,9 @@ fn connect_plain(host: &str, port: u16, request: &Outgoing) -> Result<c_int, Fai
 }
 
 /// Sends the request once. Returns where it's redirected to, if it is.
-fn plain_once(request: &Outgoing, exchange: &Exchange) -> Result<Option<String>, Failure> {
+/// Sends the request once. Returns the redirect to follow, if there is one,
+/// with its status: the game never sees that response.
+fn plain_once(request: &Outgoing, exchange: &Exchange) -> Result<Option<(String, u16)>, Failure> {
     let url = split_url(&request.url).ok_or(Failure::InvalidUrl)?;
     let host = url.host.trim_start_matches('[').trim_end_matches(']');
     let port = url.port_or_default();
@@ -3217,6 +3281,7 @@ fn plain_once(request: &Outgoing, exchange: &Exchange) -> Result<Option<String>,
     head.push_str("Connection: close\r\n\r\n");
     connection.write_all(head.as_bytes())?;
     connection.write_all(&request.body)?;
+    exchange.mark_sent();
 
     let response = loop {
         let response = connection.read_head()?;
@@ -3234,8 +3299,7 @@ fn plain_once(request: &Outgoing, exchange: &Exchange) -> Result<Option<String>,
         && matches!(status, 301 | 302 | 303 | 307 | 308)
         && let Some(location) = location
     {
-        exchange.lock().response = Some(response);
-        return Ok(Some(location));
+        return Ok(Some((location, status)));
     }
     exchange.respond(response);
     if request.method == "HEAD" || status == 204 || status == 304 {
@@ -3265,7 +3329,8 @@ fn plain_once(request: &Outgoing, exchange: &Exchange) -> Result<Option<String>,
 struct Delegated {
     exchange: Arc<Exchange>,
     follow_redirects: bool,
-    insecure: bool,
+    /// SECURITY_FLAG_*, as in [`Outgoing`].
+    ignore: u32,
 }
 
 /// Starts an NSURLSession task for the request.
@@ -3317,7 +3382,7 @@ unsafe fn start_task(request: &Outgoing, exchange: &Arc<Exchange>) -> Result<(),
         *pointer = Arc::into_raw(Arc::new(Delegated {
             exchange: Arc::clone(exchange),
             follow_redirects: request.follow_redirects,
-            insecure: request.insecure,
+            ignore: request.ignore,
         }));
         let queue = send!(class("NSOperationQueue"), "new");
         send!(queue, "setMaxConcurrentOperationCount:", 1 => isize; ());
@@ -3361,7 +3426,12 @@ fn delegate_class() -> Id {
             size.trailing_zeros() as u8,
             c"^v".as_ptr(),
         );
-        let methods: [(&str, *const c_void, &CStr); 6] = [
+        let methods: [(&str, *const c_void, &CStr); 7] = [
+            (
+                "URLSession:task:didSendBodyData:totalBytesSent:totalBytesExpectedToSend:",
+                sent_body as *const c_void,
+                c"v@:@@qqq",
+            ),
             (
                 "URLSession:didReceiveChallenge:completionHandler:",
                 received_challenge as *const c_void,
@@ -3405,15 +3475,24 @@ unsafe fn delegated<'a>(delegate: Id) -> Option<&'a Delegated> {
     unsafe { (*ivar::<*const Delegated>(delegate, delegate_class(), "delegated")).as_ref() }
 }
 
-/// Checks the server. Accepts its certificate if the game asked to ignore
-/// certificate problems, and otherwise lets macOS check it.
+/// Checks the server. If the game asked to ignore some certificate
+/// problems, accepts a certificate whose only problems are those, and
+/// otherwise lets macOS check it.
 extern "C" fn received_challenge(delegate: Id, _: Id, _: Id, challenge: Id, handler: Id) {
     unsafe {
         let space = send!(challenge, "protectionSpace");
         let method = to_string(send!(space, "authenticationMethod"));
-        let insecure = delegated(delegate).is_some_and(|delegated| delegated.insecure);
-        if insecure && method.as_deref() == Some("NSURLAuthenticationMethodServerTrust") {
-            let trust = send!(space, "serverTrust");
+        let ignore = delegated(delegate).map_or(0, |delegated| delegated.ignore);
+        let trust = send!(space, "serverTrust");
+        let accepted = ignore != 0
+            && method.as_deref() == Some("NSURLAuthenticationMethodServerTrust")
+            && !trust.is_null()
+            && accepts_server(
+                ignore,
+                &to_string(send!(space, "host")).unwrap_or_default(),
+                &trust_chain(trust),
+            );
+        if accepted {
             let credential = send!(class("NSURLCredential"), "credentialForTrust:", trust => Id);
             // NSURLSessionAuthChallengeUseCredential
             call_block!(handler, 0 => isize, credential => Id);
@@ -3463,6 +3542,18 @@ extern "C" fn received_response(delegate: Id, _: Id, _: Id, _: Id, response: Id,
         }
         // NSURLSessionResponseAllow
         call_block!(handler, 1 => isize);
+    }
+}
+
+/// NSURLSession tells when a body has gone. Without a body, the request has
+/// gone by the time the response comes.
+extern "C" fn sent_body(delegate: Id, _: Id, _: Id, _: Id, _: i64, sent: i64, expected: i64) {
+    unsafe {
+        if let Some(delegated) = delegated(delegate)
+            && sent >= expected
+        {
+            delegated.exchange.mark_sent();
+        }
     }
 }
 
@@ -3655,22 +3746,39 @@ impl Internet {
         lock(&self.state)
     }
 
-    /// Calls the game's WinHTTP status callback, if it asked for this.
+    /// Calls the game's WinHTTP status callback, if it asked for this. After
+    /// the handle is closed, a call that was still going ends with a
+    /// cancelled REQUEST_ERROR, and HANDLE_CLOSING comes last.
     fn notify(&self, status: u32, info: *mut c_void, length: u32) {
-        let (callback, notifications, context, closed) = {
+        if self.lock().closed {
+            let api = match status {
+                STATUS_SENDREQUEST_COMPLETE => API_SEND_REQUEST,
+                STATUS_HEADERS_AVAILABLE => API_RECEIVE_RESPONSE,
+                STATUS_DATA_AVAILABLE => API_QUERY_DATA_AVAILABLE,
+                STATUS_READ_COMPLETE => API_READ_DATA,
+                STATUS_REQUEST_ERROR => {
+                    // SAFETY: REQUEST_ERROR's information is an AsyncResult.
+                    unsafe { (*info.cast::<AsyncResult>()).api }
+                }
+                STATUS_HANDLE_CLOSING => return self.call_back(status, info, length),
+                _ => return,
+            };
+            let mut result = AsyncResult {
+                api,
+                error: Failure::Cancelled.code(self.api),
+            };
+            let size = size_of::<AsyncResult>() as u32;
+            return self.call_back(STATUS_REQUEST_ERROR, (&raw mut result).cast(), size);
+        }
+        self.call_back(status, info, length);
+    }
+
+    fn call_back(&self, status: u32, info: *mut c_void, length: u32) {
+        let (callback, notifications, context) = {
             let state = self.lock();
-            (
-                state.callback,
-                state.notifications,
-                state.context,
-                state.closed,
-            )
+            (state.callback, state.notifications, state.context)
         };
-        if callback == 0
-            || callback == usize::MAX
-            || notifications & status == 0
-            || (closed && status != STATUS_HANDLE_CLOSING)
-        {
+        if callback == 0 || callback == usize::MAX || notifications & status == 0 {
             return;
         }
         // SAFETY: the game gave a WINHTTP_STATUS_CALLBACK.
@@ -3731,7 +3839,7 @@ impl Internet {
             headers,
             body: request.body.clone(),
             follow_redirects: request.follow_redirects,
-            insecure: state.security_flags & IGNORE_CERTIFICATES != 0,
+            ignore: state.security_flags & IGNORE_CERTIFICATES,
             connect_timeout: milliseconds(state.connect_timeout),
             receive_timeout: milliseconds(state.receive_timeout.max(state.send_timeout)),
         }
@@ -4304,20 +4412,18 @@ pub unsafe extern "win64" fn WinHttpSendRequest(
             };
             state.asynchronous
         };
-        // Waits for the response here, so connection problems show up where
-        // Windows reports them.
+        // Waits until the request has gone, so connection problems show up
+        // where Windows reports them. WinHttpReceiveResponse waits for the
+        // response.
+        let exchange = request.start();
         if !asynchronous {
-            return request
-                .send_and_wait()
+            return exchange
+                .sent()
                 .map_err(|failure| failure.code(Api::WinHttp));
         }
-        let exchange = request.start();
         let handle = Arc::clone(&request);
-        request.later(move || match exchange.response() {
-            Ok(response) => {
-                handle.lock().request.response = Some(response);
-                handle.notify(STATUS_SENDREQUEST_COMPLETE, null_mut(), 0);
-            }
+        request.later(move || match exchange.sent() {
+            Ok(()) => handle.notify(STATUS_SENDREQUEST_COMPLETE, null_mut(), 0),
             Err(failure) => handle.fail_async(API_SEND_REQUEST, failure),
         });
         Ok(())
@@ -5498,12 +5604,29 @@ fn new_certificate(der: &[u8], store: usize) -> Result<*mut Certificate, u32> {
     Ok(pointer)
 }
 
+/// Takes a reference to a certificate. One in a store keeps the store open
+/// too, as Windows does, until it's released.
 fn retain(certificate: *mut Certificate) -> *mut Certificate {
-    unsafe { (*certificate).references.fetch_add(1, Ordering::Relaxed) };
+    unsafe {
+        (*certificate).references.fetch_add(1, Ordering::Relaxed);
+        if let Some(store) = ((*certificate).context.store as *const Store).as_ref() {
+            store.references.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     certificate
 }
 
 fn release(certificate: *mut Certificate) {
+    let store = unsafe { (*certificate).context.store };
+    drop_reference(certificate);
+    if store != 0 {
+        unsafe { release_store(store) };
+    }
+}
+
+/// Takes away a reference to a certificate without its store's: the store's
+/// own one, or one taken with [`retain`] that [`release`] gives back.
+fn drop_reference(certificate: *mut Certificate) {
     unsafe {
         if (*certificate).references.fetch_sub(1, Ordering::AcqRel) != 1 {
             return;
@@ -5539,9 +5662,24 @@ unsafe fn reference(context: *const CertContext) -> Result<*mut Certificate, u32
 }
 
 /// An HCERTSTORE: certificates kept together, each with a reference.
-#[derive(Default)]
 struct Store {
     certificates: Mutex<Vec<usize>>,
+    /// One for the handle and one for each reference to its certificates,
+    /// besides its own: certificates point at their store, so it lasts until
+    /// the game has closed it and let go of them all.
+    references: AtomicUsize,
+}
+
+/// Takes away a reference to a store, and frees it if that was the last.
+unsafe fn release_store(store: usize) {
+    let references = unsafe { &(*(store as *const Store)).references };
+    if references.fetch_sub(1, Ordering::AcqRel) != 1 {
+        return;
+    }
+    let store = unsafe { Box::from_raw(store as *mut Store) };
+    for certificate in std::mem::take(&mut *lock(&store.certificates)) {
+        drop_reference(certificate as *mut Certificate);
+    }
 }
 
 pub unsafe extern "win64" fn CertOpenStore(
@@ -5554,15 +5692,29 @@ pub unsafe extern "win64" fn CertOpenStore(
     // Every kind starts empty. macOS's own certificates are checked when a
     // chain is built, so the system stores, such as "ROOT", need nothing in
     // them.
-    Box::into_raw(Box::new(Store::default())) as usize
+    let store = Store {
+        certificates: Mutex::new(Vec::new()),
+        references: AtomicUsize::new(1),
+    };
+    Box::into_raw(Box::new(store)) as usize
 }
 
-pub unsafe extern "win64" fn CertCloseStore(store: usize, _flags: u32) -> i32 {
-    if store != 0 {
-        let store = unsafe { Box::from_raw(store as *mut Store) };
-        for &certificate in lock(&store.certificates).iter() {
-            release(certificate as *mut Certificate);
-        }
+pub unsafe extern "win64" fn CertCloseStore(store: usize, flags: u32) -> i32 {
+    const CHECK: u32 = 2;
+    const CRYPT_E_PENDING_CLOSE: u32 = 0x8009_200F;
+    if store == 0 {
+        return 1;
+    }
+    // Certificates the game still has keep the store open.
+    let pending = unsafe {
+        (*(store as *const Store))
+            .references
+            .load(Ordering::Acquire)
+    } > 1;
+    unsafe { release_store(store) };
+    if pending && flags & CHECK != 0 {
+        set_last_error(CRYPT_E_PENDING_CLOSE);
+        return 0;
     }
     1
 }
@@ -5613,7 +5765,7 @@ pub unsafe extern "win64" fn CertAddEncodedCertificateToStore(
                 match disposition {
                     ADD_NEW => return Err(CRYPT_E_EXISTS),
                     REPLACE_EXISTING | REPLACE_EXISTING_INHERIT_PROPERTIES => {
-                        release(certificates.remove(at) as *mut Certificate);
+                        drop_reference(certificates.remove(at) as *mut Certificate);
                     }
                     ADD_ALWAYS => {}
                     // USE_EXISTING, and the NEWER ones, as they're the same.
@@ -5792,6 +5944,84 @@ unsafe fn evaluate(
         CFRelease(trust);
         (chain, code)
     })
+}
+
+/// The certificates a server sent, leaf first, as DER.
+unsafe fn trust_chain(trust: Id) -> Vec<Vec<u8>> {
+    let mut chain = Vec::new();
+    unsafe {
+        let list = SecTrustCopyCertificateChain(trust);
+        if list.is_null() {
+            return chain;
+        }
+        for index in 0..CFArrayGetCount(list) {
+            let data = SecCertificateCopyData(CFArrayGetValueAtIndex(list, index));
+            if data.is_null() {
+                continue;
+            }
+            let bytes =
+                slice::from_raw_parts(CFDataGetBytePtr(data), CFDataGetLength(data) as usize);
+            chain.push(bytes.to_vec());
+            CFRelease(data);
+        }
+        CFRelease(list);
+    }
+    chain
+}
+
+/// Whether a server's certificates, leaf first, are good for `host` apart
+/// from the problems `ignore` covers: SECURITY_FLAG_IGNORE_UNKNOWN_CA,
+/// _CERT_CN_INVALID and _CERT_DATE_INVALID, as WinHTTP and WinINet take
+/// them. It's the check Windows makes with CertVerifyCertificateChainPolicy.
+pub fn accepts_server(ignore: u32, host: &str, chain: &[Vec<u8>]) -> bool {
+    const AUTHTYPE_SERVER: u32 = 2;
+    let Some((leaf, rest)) = chain.split_first() else {
+        return false;
+    };
+    unsafe {
+        let store = CertOpenStore(0, 0, 0, 0, null());
+        for der in rest {
+            CertAddEncodedCertificateToStore(
+                store,
+                1,
+                der.as_ptr(),
+                der.len() as u32,
+                4,
+                null_mut(),
+            );
+        }
+        let leaf = CertCreateCertificateContext(1, leaf.as_ptr(), leaf.len() as u32);
+        let mut accepted = false;
+        let mut chain = null();
+        if !leaf.is_null() && get_chain(leaf, null(), store, &mut chain).is_ok() {
+            let name: Vec<u16> = host.encode_utf16().chain([0]).collect();
+            let extra = SslPolicyPara {
+                size: size_of::<SslPolicyPara>() as u32,
+                auth_type: AUTHTYPE_SERVER,
+                checks: ignore,
+                server_name: name.as_ptr(),
+            };
+            let parameters = PolicyPara {
+                size: size_of::<PolicyPara>() as u32,
+                flags: 0,
+                extra: (&raw const extra).cast(),
+            };
+            let mut status = PolicyStatus {
+                size: size_of::<PolicyStatus>() as u32,
+                error: 0,
+                chain_index: 0,
+                element_index: 0,
+                extra: null_mut(),
+            };
+            accepted = verify_policy(CERT_CHAIN_POLICY_SSL, chain, &parameters, &mut status)
+                .is_ok()
+                && status.error == 0;
+            CertFreeCertificateChain(chain);
+        }
+        CertFreeCertificateContext(leaf);
+        CertCloseStore(store, 0);
+        accepted
+    }
 }
 
 fn self_signed(certificate: &Certificate) -> bool {
