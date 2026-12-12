@@ -945,7 +945,9 @@ fn checks_formats_and_features() {
             call!(gfx.device, DEV_CHECK_FEATURE_SUPPORT, 0u32 => u32, threading.as_mut_ptr() => *mut u32, 8u32 => u32; i32),
             0
         );
-        assert_eq!(threading, [1, 0]);
+        // Command lists count as the driver's, so games don't move a
+        // deferred UpdateSubresource's source back by its box's offset.
+        assert_eq!(threading, [1, 1]);
     }
 }
 
@@ -1668,6 +1670,54 @@ fn deferred_contexts_replay_their_commands() {
             .into_iter()
             .chain([list, ps, cb, view, texture, deferred])
         {
+            release(object);
+        }
+    }
+}
+
+/// A deferred UpdateSubresource with a box reads its source from the
+/// pointer given, as Direct3D does when the driver has command lists.
+#[test]
+fn deferred_updates_read_from_the_source_given() {
+    let gfx = Gfx::new();
+    unsafe {
+        let mut deferred = null_mut();
+        assert_eq!(
+            call!(gfx.device, DEV_CREATE_DEFERRED_CONTEXT, 0u32 => u32, &mut deferred => *mut P; i32),
+            0
+        );
+        let buffer = gfx.buffer(&[0u8; 16], BIND_VERTEX_BUFFER, USAGE_DEFAULT, 0);
+        let patch = [1u8, 2, 3, 4];
+        let region = Box3 {
+            left: 8,
+            top: 0,
+            front: 0,
+            right: 12,
+            bottom: 1,
+            back: 1,
+        };
+        call!(deferred, CTX_UPDATE_SUBRESOURCE, buffer => P, 0u32 => u32, &region => *const Box3, patch.as_ptr() => *const u8, 0u32 => u32, 0u32 => u32; ());
+        let mut list = null_mut();
+        assert_eq!(
+            call!(deferred, CTX_FINISH_COMMAND_LIST, 0i32 => i32, &mut list => *mut P; i32),
+            0
+        );
+        call!(gfx.context, CTX_EXECUTE_COMMAND_LIST, list => P, 0i32 => i32; ());
+        let staging = gfx.buffer(&[0u8; 16], 0, USAGE_STAGING, CPU_READ);
+        call!(gfx.context, CTX_COPY_RESOURCE, staging => P, buffer => P; ());
+        let mut mapped = MappedSubresource {
+            pData: null_mut(),
+            RowPitch: 0,
+            DepthPitch: 0,
+        };
+        assert_eq!(
+            call!(gfx.context, CTX_MAP, staging => P, 0u32 => u32, MAP_READ => u32, 0u32 => u32, &mut mapped => *mut MappedSubresource; i32),
+            0
+        );
+        let read = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), 16);
+        assert_eq!(read, &[0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 0, 0, 0, 0]);
+        call!(gfx.context, CTX_UNMAP, staging => P, 0u32 => u32; ());
+        for object in [staging, list, buffer, deferred] {
             release(object);
         }
     }

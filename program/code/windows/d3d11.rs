@@ -3438,10 +3438,13 @@ unsafe extern "win64" fn device_check_feature_support(
     let words = data.cast::<u32>();
     let expect = |want: u32| size == want;
     match feature {
-        // Threading: creating from many threads works, command lists are ours.
+        // Threading: creating from many threads works, and command lists
+        // count as the driver's. Games told they aren't work around an old
+        // runtime bug by moving a deferred UpdateSubresource's source back
+        // by its box's offset, which here would read the wrong memory.
         0 if expect(8) => {
             *words = 1;
-            *words.add(1) = 0;
+            *words.add(1) = 1;
         }
         // Doubles in shaders.
         1 if expect(4) => *words = 0,
