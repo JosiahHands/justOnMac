@@ -1366,9 +1366,10 @@ unsafe fn game_streambuf() -> *mut usize {
         new(this);
         let ours = *this as *const usize;
         let table = *TABLE.get_or_init(|| {
-            let mut table = std::slice::from_raw_parts(ours, 16).to_vec();
+            // MSVCP100's table: no _Xsgetn_s, so sync is 13th.
+            let mut table = std::slice::from_raw_parts(ours, 15).to_vec();
             table[3] = overflow as *const () as usize;
-            table[14] = sync as *const () as usize;
+            table[13] = sync as *const () as usize;
             Box::leak(table.into_boxed_slice()).as_ptr() as usize
         });
         *this = table;
