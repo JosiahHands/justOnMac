@@ -192,11 +192,22 @@ fn reads_a_programs_arguments_and_environment() {
         .unwrap();
     let pid = child.id() as i32;
     let mut found = None;
+    // Just after it starts, macOS can show its name before its arguments.
     wait_until(5, || {
         found = mac::process(pid).filter(|process| process.name == "jom-test-shell");
-        found.is_some()
+        found
+            .as_ref()
+            .is_some_and(|found| !found.arguments.is_empty())
     });
     let found = found.expect("the program wasn't found");
+    // Some Macs, such as GitHub's macOS 15 ones, don't show other programs'
+    // arguments or environments.
+    if found.arguments.is_empty() {
+        child.kill().unwrap();
+        child.wait().unwrap();
+        eprintln!("This Mac doesn't show other programs' arguments, so this wasn't checked.");
+        return;
+    }
     let expected: Vec<OsString> = [
         text(&program),
         "-c",
@@ -741,17 +752,18 @@ fn finds_a_running_program_that_changed_its_arguments_like_wine() {
         process.unwrap()
     };
 
+    // Some Macs, such as GitHub's macOS 15 ones, don't show other programs'
+    // arguments or environments. The same program, without changing its
+    // arguments, shows whether this one does.
+    let unchanged = run(true);
+    if unchanged.arguments.is_empty() || unchanged.environment.is_empty() {
+        eprintln!("This Mac doesn't show other programs' details, so this wasn't checked.");
+        return;
+    }
     let process = run(false);
     assert!(just_on_mac::launcher::is_game(
         process.command_line().as_encoded_bytes()
     ));
-    // Some Macs, such as GitHub's macOS 15 ones, don't show other programs'
-    // environments. The same program, without changing its arguments, shows
-    // whether this one does.
-    if run(true).environment.is_empty() {
-        eprintln!("This Mac doesn't show other programs' environments, so this wasn't checked.");
-        return;
-    }
     let wanted = OsString::from("WINEPREFIX=/games/one/pfx");
     assert!(
         process.environment.contains(&wanted),
