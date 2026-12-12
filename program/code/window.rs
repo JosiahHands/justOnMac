@@ -1,5 +1,5 @@
-//! The app's window. There's only one, and it shows questions, progress and
-//! the result. It uses AppKit, which is part of macOS, so it needs no
+//! The app's window. There's only one, and it shows questions, what setup is
+//! doing, and the result. It uses AppKit, which is part of macOS, so it needs no
 //! libraries. AppKit is written in Objective-C, so this calls it by name.
 
 use std::ffi::c_void;
@@ -45,7 +45,6 @@ struct Window {
     heading: Id,
     text: Id,
     bar: Id,
-    progress: Id,
     buttons: Id,
     no: Id,
     yes: Id,
@@ -88,9 +87,6 @@ pub fn show(heading: &str, message: Message) {
     on_main_thread(|window| match message {
         // SAFETY: this is the main thread.
         Message::Status(text) => unsafe { fill(window, heading, text, None) },
-        Message::Progress(text) => unsafe {
-            send!(window.progress, "setStringValue:", string(text) => Id; ());
-        },
     });
 }
 
@@ -193,10 +189,6 @@ unsafe fn create_window() -> Window {
         let text = label(content_width);
         // Links only work if the text can be selected and has its own styles.
         send!(text, "setAllowsEditingTextAttributes:", true => bool; ());
-        let progress = label(content_width);
-        let gray = send!(class("NSColor"), "secondaryLabelColor");
-        send!(progress, "setTextColor:", gray => Id; ());
-
         let bar = send!(class("NSProgressIndicator"), "new");
         send!(bar, "setIndeterminate:", true => bool; ());
         set_width(bar, content_width);
@@ -226,7 +218,7 @@ unsafe fn create_window() -> Window {
         send!(content, "setSpacing:", 14.0 => f64; ());
         let margins = Insets(MARGIN, MARGIN, MARGIN, MARGIN);
         send!(content, "setEdgeInsets:", margins => Insets; ());
-        for view in [heading, text, bar, progress, buttons] {
+        for view in [heading, text, bar, buttons] {
             send!(content, "addArrangedSubview:", view => Id; ());
         }
         set_width(content, WIDTH);
@@ -249,7 +241,6 @@ unsafe fn create_window() -> Window {
             heading,
             text,
             bar,
-            progress,
             buttons,
             no,
             yes,
@@ -267,7 +258,6 @@ unsafe fn fill(window: &Window, heading: &str, text: &str, buttons: Option<Butto
     unsafe {
         send!(window.heading, "setStringValue:", string(heading) => Id; ());
         send!(window.text, "setAttributedStringValue:", text_with_links(text) => Id; ());
-        send!(window.progress, "setStringValue:", string("") => Id; ());
         if let Some((no, yes)) = buttons {
             send!(window.no, "setTitle:", string(no) => Id; ());
             send!(window.yes, "setTitle:", string(yes.unwrap_or_default()) => Id; ());
@@ -277,11 +267,7 @@ unsafe fn fill(window: &Window, heading: &str, text: &str, buttons: Option<Butto
             send!(window.bar, "startAnimation:", ptr::null_mut() => Id; ());
         }
         let asking = buttons.is_some();
-        for (view, hidden) in [
-            (window.bar, asking),
-            (window.progress, asking),
-            (window.buttons, !asking),
-        ] {
+        for (view, hidden) in [(window.bar, asking), (window.buttons, !asking)] {
             send!(view, "setHidden:", hidden => bool; ());
         }
         // 1 is a title bar, and 2 adds a close button.

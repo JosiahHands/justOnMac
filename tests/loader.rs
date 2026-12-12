@@ -1,5 +1,6 @@
-//! Tests for running Windows programs without Wine: the launcher option that
-//! chooses it, and the loader in program/code/windows/loader.rs.
+//! Tests for running Windows programs with our own Windows code: how the
+//! launcher reads Steam's requests, and the loader in
+//! program/code/windows/loader.rs.
 //!
 //! The loader tests run Windows programs from tests/windows/, which are
 //! built here with Rust's Windows target and its own linker, so they don't
@@ -12,20 +13,13 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use just_on_mac::launcher::{WithoutWine, steam_library, without_wine};
+use just_on_mac::launcher::{Request, request, steam_library};
 
-fn steam_env(extra: &[(&str, &str)]) -> BTreeMap<OsString, OsString> {
-    let mut env = BTreeMap::new();
-    for (name, value) in [
-        ("STEAM_COMPAT_APP_ID", "225540"),
-        ("STEAM_COMPAT_DATA_PATH", "/steam/compatdata/225540"),
-    ]
-    .iter()
-    .chain(extra)
-    {
-        env.insert(name.into(), value.into());
-    }
-    env
+fn env(items: &[(&str, &str)]) -> BTreeMap<OsString, OsString> {
+    items
+        .iter()
+        .map(|(name, value)| (name.into(), value.into()))
+        .collect()
 }
 
 fn args(items: &[&str]) -> Vec<OsString> {
@@ -33,47 +27,77 @@ fn args(items: &[&str]) -> Vec<OsString> {
 }
 
 const GAME: &str = "/lib/steamapps/common/Just Cause 3/JustCause3.exe";
+const TOOL: &str = "/steam/compatibilitytools.d/justonmac-proton";
+const RUN: &str = "/steam/compatibilitytools.d/justonmac-proton/run";
 
-#[test]
-fn bridgeplay_runs_the_game_unless_the_launch_option_is_set() {
-    let tool = Path::new("/tool");
-    let start = args(&["waitforexitandrun", GAME]);
-    assert_eq!(without_wine(tool, &start, &steam_env(&[])), None);
-    let off = steam_env(&[("JUSTONMAC_WITHOUT_WINE", "0")]);
-    assert_eq!(without_wine(tool, &start, &off), None);
-    // Only for this game.
-    let mut other = steam_env(&[("JUSTONMAC_WITHOUT_WINE", "1")]);
-    other.insert("STEAM_COMPAT_APP_ID".into(), "10".into());
-    assert_eq!(without_wine(tool, &start, &other), None);
+fn start(data: &str, extra: &[&str]) -> Request {
+    Request::Start {
+        program: GAME.into(),
+        args: args(extra),
+        drive_c: format!("{data}/justonmac/drive_c").into(),
+        log: format!("{data}/justonmac-windows.log").into(),
+    }
 }
 
 #[test]
-fn the_launch_option_runs_the_game_without_wine() {
-    let tool = Path::new("/tool");
-    let env = steam_env(&[("JUSTONMAC_WITHOUT_WINE", "1")]);
-    let start = args(&["waitforexitandrun", GAME, "-windowed"]);
+fn the_launch_option_starts_the_game_with_our_windows_code() {
+    // Steam acts like it's on Windows, and runs `"<run>" %command%`.
+    let steam = env(&[("SteamAppId", "225540")]);
+    let data = "/lib/steamapps/compatdata/225540";
     assert_eq!(
-        without_wine(tool, &start, &env),
-        Some(WithoutWine::Start {
-            program: GAME.into(),
-            args: args(&["-windowed"]),
-            drive_c: "/steam/compatdata/225540/justonmac/drive_c".into(),
-            log: "/steam/compatdata/225540/justonmac-windows.log".into(),
-        })
+        request(Path::new(TOOL), &args(&[GAME, "-windowed"]), &steam),
+        start(data, &["-windowed"])
     );
+    // Without Steam's details, it's still this game's folder.
+    assert_eq!(
+        request(Path::new(TOOL), &args(&[GAME]), &env(&[])),
+        start(data, &[])
+    );
+}
+
+#[test]
+fn works_as_the_compatibility_tool_that_older_versions_set_up() {
+    let tool = Path::new(TOOL);
+    let steam = env(&[
+        ("STEAM_COMPAT_APP_ID", "225540"),
+        ("STEAM_COMPAT_DATA_PATH", "/steam/compatdata/225540"),
+    ]);
+    let data = "/steam/compatdata/225540";
+    let start_game = args(&["waitforexitandrun", GAME, "-windowed"]);
+    assert_eq!(
+        request(tool, &start_game, &steam),
+        start(data, &["-windowed"])
+    );
+    // Both at once: the launch option runs this as the tool.
+    let both = args(&[RUN, "waitforexitandrun", GAME]);
+    assert_eq!(request(tool, &both, &steam), start(data, &[]));
+    let inside = args(&["waitforexitandrun", RUN, GAME]);
+    assert_eq!(request(tool, &inside, &steam), start(data, &[]));
+
     // Steam's install check has nothing to do.
     let check = args(&[
         "run",
         "/steam/legacycompat/iscriptevaluator.exe",
         "--get-current-step",
     ]);
-    assert_eq!(
-        without_wine(tool, &check, &env),
-        Some(WithoutWine::SkipInstalls)
-    );
-    // Other requests, such as for paths, still go to Bridgeplay.
+    assert_eq!(request(tool, &check, &steam), Request::Nothing);
+    // The game's drives are the Mac's own folders.
     let path = args(&["getcompatpath", GAME]);
-    assert_eq!(without_wine(tool, &path, &env), None);
+    assert_eq!(request(tool, &path, &steam), Request::Path(args(&[GAME])));
+    assert_eq!(request(tool, &[], &steam), Request::Usage);
+}
+
+#[test]
+fn runs_mac_programs_that_a_launch_option_puts_first() {
+    // Such as `/usr/bin/env NAME=value %command%` inside the tool's command.
+    let command = args(&["waitforexitandrun", "/usr/bin/env", "A=1", RUN, GAME]);
+    assert_eq!(
+        request(Path::new(TOOL), &command, &env(&[])),
+        Request::Run {
+            program: "/usr/bin/env".into(),
+            args: args(&["A=1", RUN, GAME]),
+        }
+    );
 }
 
 #[test]
