@@ -2456,6 +2456,62 @@ fn writes_uuids() {
 }
 
 #[test]
+fn lists_ipv4_addresses_with_loopback() {
+    unsafe {
+        let mut size = 0u32;
+        assert_eq!(GetIpAddrTable(null_mut(), &mut size, 1), 122);
+        assert!(size >= 4 + 24, "loopback at least");
+        let mut table = vec![0u8; size as usize];
+        assert_eq!(GetIpAddrTable(table.as_mut_ptr(), &mut size, 1), 0);
+        let count = u32::from_le_bytes(table[..4].try_into().unwrap()) as usize;
+        assert_eq!(4 + count * 24, size as usize);
+        let rows: Vec<&[u8]> = table[4..].chunks(24).collect();
+        let loopback = rows
+            .iter()
+            .find(|row| row[..4] == LOOPBACK)
+            .expect("loopback");
+        assert_eq!(loopback[8..12], [255, 0, 0, 0]);
+        // Sorted by address.
+        let addresses: Vec<u32> = rows
+            .iter()
+            .map(|row| u32::from_be_bytes(row[..4].try_into().unwrap()))
+            .collect();
+        assert!(addresses.is_sorted());
+    }
+}
+
+#[test]
+fn lists_network_adapters() {
+    unsafe {
+        let mut size = 0u32;
+        match GetAdaptersInfo(null_mut(), &mut size) {
+            // ERROR_NO_DATA: this Mac has no network.
+            232 => return,
+            111 => {}
+            other => panic!("GetAdaptersInfo gave {other}"),
+        }
+        assert_eq!(size % 704, 0);
+        // Windows' adapter list is 8-byte aligned.
+        let mut buffer = vec![0u64; size as usize / 8];
+        let info = buffer.as_mut_ptr().cast::<u8>();
+        assert_eq!(GetAdaptersInfo(info, &mut size), 0);
+        let mut adapter = info;
+        let mut count = 0;
+        while !adapter.is_null() {
+            count += 1;
+            let bytes = slice::from_raw_parts(adapter, 704);
+            let name = CStr::from_bytes_until_nul(&bytes[12..]).unwrap();
+            assert!(name.to_str().unwrap().starts_with('{'));
+            let address = CStr::from_bytes_until_nul(&bytes[448..]).unwrap();
+            let address: std::net::Ipv4Addr = address.to_str().unwrap().parse().unwrap();
+            assert!(!address.is_loopback());
+            adapter = (bytes[..8].as_ptr() as *const *mut u8).read_unaligned();
+        }
+        assert_eq!(count * 704, size as usize);
+    }
+}
+
+#[test]
 fn lists_every_imported_function() {
     let exports = just_on_mac::windows::net::exports();
     let has = |dll: &str, name: &str| exports.iter().any(|e| e.dll == dll && e.name == name);
@@ -2524,6 +2580,8 @@ fn lists_every_imported_function() {
         assert!(has("crypt32.dll", name), "{name}");
     }
     assert!(has("rpcrt4.dll", "UuidToStringA") && has("rpcrt4.dll", "RpcStringFreeA"));
+    // The Online Suite loads these itself.
+    assert!(has("iphlpapi.dll", "GetIpAddrTable") && has("iphlpapi.dll", "GetAdaptersInfo"));
     // The names match the numbers.
     let address = |dll: &str, name: &str| {
         exports
