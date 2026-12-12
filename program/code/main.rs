@@ -1,6 +1,7 @@
 mod window;
 
 use std::env;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal, Write};
 use std::process::{self, ExitCode};
 
@@ -13,6 +14,17 @@ use just_on_mac::{
 const LICENSES: &[u8] = include_bytes!("../licenses.html");
 
 fn main() -> ExitCode {
+    // The Intel copy that runs a Windows program, which the launcher starts.
+    if env::args_os().nth(1).as_deref() == Some(OsStr::new("--windows")) {
+        let args: Vec<OsString> = env::args_os().skip(2).collect();
+        return match launcher::run_windows_program(&args) {
+            Ok(code) => process::exit(code),
+            Err(error) => {
+                eprintln!("justOnMac: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     // Steam starts the game with a copy of this program.
     if let Some(tool) = env::current_exe()
         .ok()

@@ -2,5 +2,5 @@
 channel = "1.100.1"
 profile = "minimal"
 components = ["rustfmt", "clippy"]
-# Apple Silicon and Intel
-targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+# Apple Silicon and Intel, and Windows for the loader's test programs
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-pc-windows-msvc"]

@@ -50,5 +50,9 @@ path = "../tests/windows_audio.rs"
 name = "shaders"
 path = "../tests/shaders.rs"
 
+[[test]]
+name = "loader"
+path = "../tests/loader.rs"
+
 [profile.release]
 strip = true
