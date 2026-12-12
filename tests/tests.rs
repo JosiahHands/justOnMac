@@ -1,7 +1,6 @@
 //! These tests use temporary folders, never the real Steam or program folder.
 //! They replace `open` and `pgrep` with scripts, so they can't open, close or
-//! change any real apps. They never run the real program. The installer's
-//! tests replace its download, so they never use the internet.
+//! change any real apps. They never run the real program.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -1420,80 +1419,6 @@ fn creates_its_program_folder() {
 
     install(&mac.paths, approval_is_not_needed).unwrap();
     assert!(mac.paths.program_dir.is_dir());
-}
-
-// ---- Installer ----
-
-/// Runs the installer with a fake home folder and a fake download.
-fn run_installer(mac: &FakeMac, curl: &str) -> process::Output {
-    write_script(&mac.home.join("bin/curl"), curl);
-    let path = env::var("PATH").unwrap();
-    Command::new("/bin/bash")
-        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/install.sh"))
-        .env("HOME", &mac.home)
-        .env("PATH", format!("{}/bin:{path}", mac.home.display()))
-        .stdin(Stdio::null())
-        .output()
-        .unwrap()
-}
-
-/// Saves a program that prints its version and uses its own exit code. Like
-/// the real curl, it saves to the file named after --output.
-const FAKE_CURL: &str = r#"
-while [ "$1" != "--output" ]; do shift; done
-printf '#!/bin/sh\necho "new version"\nexit 3\n' > "$2"
-"#;
-
-#[test]
-fn installer_installs_updates_and_runs_in_the_same_window() {
-    let mac = FakeMac::new();
-    let program = mac.home.join("justOnMac/justOnMac");
-    let saved = mac.home.join("justOnMac/program/backups/steam_dev.cfg");
-    write_script(&program, "echo old version");
-    write(&saved, FORCE_WINDOWS);
-
-    // The second time is an update. Both run the new version, return its
-    // exit code, and leave everything else alone.
-    for _ in 0..2 {
-        let output = run_installer(&mac, FAKE_CURL);
-        let printed = String::from_utf8(output.stdout).unwrap();
-        assert!(printed.ends_with("new version\n"), "{printed}");
-        assert_eq!(output.status.code(), Some(3));
-        assert_eq!(fs::read_to_string(&saved).unwrap(), FORCE_WINDOWS);
-        assert!(!program.with_extension("new").exists());
-    }
-
-    // It also works the first time, with no folder.
-    fs::remove_dir_all(program.parent().unwrap()).unwrap();
-    assert_eq!(run_installer(&mac, FAKE_CURL).status.code(), Some(3));
-}
-
-#[test]
-fn installer_keeps_the_old_copy_if_the_download_fails() {
-    let mac = FakeMac::new();
-    let program = mac.home.join("justOnMac/justOnMac");
-    write_script(&program, "echo old version");
-
-    let output = run_installer(&mac, &format!("{FAKE_CURL}\nexit 22"));
-    assert_eq!(output.status.code(), Some(22));
-    let printed = String::from_utf8(output.stdout).unwrap();
-    assert!(!printed.contains("version"), "{printed}");
-    assert!(
-        fs::read_to_string(&program)
-            .unwrap()
-            .contains("old version")
-    );
-}
-
-#[test]
-fn installer_changes_nothing_if_macos_is_too_old() {
-    let mac = FakeMac::new();
-    for (version, works) in [("10.15.7", false), ("11.7", false), ("12.0", true)] {
-        write_script(&mac.home.join("bin/sw_vers"), &format!("echo {version}"));
-        let output = run_installer(&mac, FAKE_CURL);
-        assert_eq!(output.status.code(), Some(if works { 3 } else { 1 }));
-        assert_eq!(mac.home.join("justOnMac").exists(), works, "{version}");
-    }
 }
 
 #[test]

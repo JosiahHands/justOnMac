@@ -1,5 +1,5 @@
 #!/bin/bash
-# Publishes the program, the app and the installer as a GitHub release. Only GitHub Actions runs this.
+# Publishes the program and the app as a GitHub release. Only GitHub Actions runs this.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -39,5 +39,5 @@ if head -n 1 program/release-notes.md 2>/dev/null | grep -qF " $tag:"; then
 fi
 
 echo "Publishing $tag"
-gh release create "$tag" run/justOnMac.zip run/justOnMac program/install.sh \
+gh release create "$tag" run/justOnMac.zip run/justOnMac \
     --target "$GITHUB_SHA" --title "justOnMac $tag" --generate-notes ${notes[@]+"${notes[@]}"}

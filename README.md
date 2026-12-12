@@ -40,7 +40,7 @@ unzip it if needed, and open it. If macOS blocks it and you trust it, click
 **Terminal:**
 
 ```bash
-/bin/bash -c "$(curl -fsSL https://github.com/JosiahHands/justOnMac/releases/latest/download/install.sh)"
+mkdir -p ~/justOnMac && cd ~/justOnMac && curl -fL --proto =https -o justOnMac.new https://github.com/JosiahHands/justOnMac/releases/latest/download/justOnMac && chmod +x justOnMac.new && mv justOnMac.new justOnMac && ./justOnMac
 ```
 
 Both ask before changing anything. They turn off the Windows setting from step
