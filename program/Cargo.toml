@@ -43,6 +43,8 @@ name = "windows_steam"
 path = "../tests/windows_steam.rs"
 name = "windows_audio"
 path = "../tests/windows_audio.rs"
+name = "shaders"
+path = "../tests/shaders.rs"
 
 [profile.release]
 strip = true
