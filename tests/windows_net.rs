@@ -216,6 +216,22 @@ fn cleanup_alone() {
         );
         // The lookup was dropped, so it's too late to cancel it.
         assert_eq!(WSACancelAsyncRequest(lookup), SOCKET_ERROR);
+
+        // Closing the socket now, as a closesocket racing that WSACleanup
+        // might, mustn't close what has its number since.
+        let mut others = Vec::new();
+        let reused = loop {
+            let other = TcpListener::bind("127.0.0.1:0").unwrap();
+            if std::os::fd::AsRawFd::as_raw_fd(&other) as usize == server {
+                break other;
+            }
+            assert!(others.len() < 200, "the socket's number wasn't reused");
+            others.push(other);
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(closesocket(server), SOCKET_ERROR);
+        expect_error(WSAENOTSOCK);
+        assert!(reused.local_addr().is_ok());
     }
 }
 
@@ -1471,6 +1487,71 @@ fn closing_cancels_what_is_still_going() {
     });
 }
 
+/// The statuses each request got, for [`closing_while_calling`].
+static STATUSES: Mutex<BTreeMap<usize, Vec<u32>>> = Mutex::new(BTreeMap::new());
+
+unsafe extern "win64" fn record(handle: usize, _: usize, status: u32, _: *mut c_void, _: u32) {
+    STATUSES
+        .lock()
+        .unwrap()
+        .entry(handle)
+        .or_default()
+        .push(status);
+}
+
+#[test]
+fn closing_while_calling() {
+    // A call that succeeds while the handle is being closed still finishes,
+    // with a callback, before HANDLE_CLOSING. One that's too late fails.
+    let port = closed_port();
+    let mut succeeded = 0;
+    for attempt in 0..300 {
+        // WINHTTP_FLAG_ASYNC, and WINHTTP_FLAG_SECURE, whose requests take a
+        // while to start.
+        let session = unsafe { WinHttpOpen(null(), 0, null(), null(), 0x1000_0000) };
+        let connect = unsafe { WinHttpConnect(session, w("127.0.0.1").as_ptr(), port, 0) };
+        let path = w("/");
+        let request = unsafe {
+            WinHttpOpenRequest(
+                connect,
+                null(),
+                path.as_ptr(),
+                null(),
+                null(),
+                null(),
+                0x80_0000,
+            )
+        };
+        unsafe { WinHttpSetStatusCallback(request, record as *const () as usize, u32::MAX, 0) };
+        let closer = thread::spawn(move || {
+            let wait = Instant::now() + Duration::from_micros(attempt as u64 % 30 * 50);
+            while Instant::now() < wait {}
+            assert_eq!(unsafe { WinHttpCloseHandle(request) }, 1);
+        });
+        let sent = unsafe { WinHttpSendRequest(request, null(), 0, null(), 0, 0, 0) };
+        closer.join().unwrap();
+        let closed = || {
+            STATUSES
+                .lock()
+                .unwrap()
+                .get(&request)?
+                .contains(&0x800)
+                .then_some(())
+        };
+        wait_until(|| closed().is_some());
+        let statuses = STATUSES.lock().unwrap().remove(&request).unwrap();
+        assert_eq!(statuses.last(), Some(&0x800));
+        // SENDREQUEST_COMPLETE or REQUEST_ERROR
+        let finished = statuses.iter().any(|&s| s == 0x40_0000 || s == 0x20_0000);
+        assert_eq!(finished, sent == 1, "{attempt}: {statuses:x?}");
+        succeeded += sent;
+        for handle in [connect, session] {
+            assert_eq!(unsafe { WinHttpCloseHandle(handle) }, 1);
+        }
+    }
+    assert!(succeeded > 0);
+}
+
 #[test]
 fn fails_asynchronously_with_winhttp() {
     let handles = send_async(closed_port(), "/", 0, 2);
@@ -1810,11 +1891,40 @@ fn gets_https_with_winhttp_and_wininet() {
     }
 }
 
+#[test]
+#[ignore = "uses the internet"]
+fn sends_https_without_waiting_for_the_response() {
+    // WinHTTP here can't be told to accept a certificate this Mac doesn't
+    // trust, so this needs a real server: one that answers after 3 seconds.
+    unsafe {
+        let session = WinHttpOpen(w("justOnMac test").as_ptr(), 0, null(), null(), 0);
+        let connect = WinHttpConnect(session, w("httpbin.org").as_ptr(), 0, 0);
+        let request = WinHttpOpenRequest(
+            connect,
+            null(),
+            w("/delay/3").as_ptr(),
+            null(),
+            null(),
+            null(),
+            0x0080_0000,
+        );
+        let start = Instant::now();
+        assert_eq!(WinHttpSendRequest(request, null(), 0, null(), 0, 0, 0), 1);
+        let sent = start.elapsed();
+        assert!(sent < Duration::from_millis(2500), "{sent:?}");
+        assert_eq!(WinHttpReceiveResponse(request, null_mut()), 1);
+        assert!(start.elapsed() >= Duration::from_secs(3));
+        assert_eq!(winhttp_number(request, 19), 200);
+        close_all([session, connect, request]);
+    }
+}
+
 // ---- crypt32 ----
 
 // Made for these tests with OpenSSL: a test CA, a certificate it signed for
-// test.example, *.wild.example and 127.0.0.1 from 2020 to 2120, and the same
-// one valid only in 2000.
+// test.example, *.wild.example and 127.0.0.1 from 2020 to 2120, the same
+// one valid only in 2000, and one that signed itself for test.example and
+// 127.0.0.1 from 2020 to 2120 that's only for TLS clients.
 const CA: &str = "\
 3082019f30820145a00302010202143e98bc7c3507d2a749221e804ec7e4426f76c115300a06082a8648ce3d04030230
 1c311a301806035504030c116a7573744f6e4d616320546573742043413020170d3230303130313030303030305a180f
@@ -1847,6 +1957,15 @@ cf657ac4cc1ff4030ff0f2510e0ba381a230819f30090603551d1304023000300e0603551d0f0101
 e927301f0603551d23041830168014703d5976304438f19371a19bcf6ec7ffcc3064de300a06082a8648ce3d04030203
 49003046022100ac50dca11137da484568b030707d6a9d67e4ad843ebe8eafdc1be33698e58f25022100b029d4484e0c
 bf5f7b39fb7cf9d34f8a0d2c7f97c2c37186f0e788df083be8bc";
+const CLIENT_ONLY: &str = "\
+3082017030820116a003020102020101300a06082a8648ce3d04030230173115301306035504030c0c746573742e6578
+616d706c653020170d3230303130313030303030305a180f32313230303130313030303030305a301731153013060355
+04030c0c746573742e6578616d706c653059301306072a8648ce3d020106082a8648ce3d03010703420004e7cdf54f0e
+292a93cec681b3207b9f7c0b2b8d4fa962b8e6f0e37c4b918d12177fca6ab6603f407faf7785237b94159a9f0d277cd8
+71432a119983649e38ff5ea351304f30090603551d1304023000300e0603551d0f0101ff04040302078030130603551d
+25040c300a06082b06010505070302301d0603551d1104163014820c746573742e6578616d706c6587047f000001300a
+06082a8648ce3d0403020348003045022100b419c4b69b539ac89ca2b037c3ae57c488c2e0482e87bbb5078e962700cb
+75f102205ee294aee1f49dcdd3f3e8bdba663d3d2c8c09f174e42838005a2559b260f350";
 
 fn certificate(der: &[u8]) -> *const CertContext {
     let context = unsafe { CertCreateCertificateContext(1, der.as_ptr(), der.len() as u32) };
@@ -2164,6 +2283,62 @@ fn ignores_only_the_certificate_problems_asked_for() {
         );
     }
     assert!(!accepts_server(CA_FLAG, "test.example", &[]));
+}
+
+/// [`LEAF`], with its signature spoiled.
+fn badly_signed() -> String {
+    let mut der = hex(LEAF);
+    let at = der.len() - 10;
+    der[at] ^= 0x55;
+    der.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[test]
+fn keeps_problems_apart_from_an_unknown_ca() {
+    // SECURITY_FLAG_IGNORE_UNKNOWN_CA, _WRONG_USAGE, _CERT_CN_INVALID and
+    // _CERT_DATE_INVALID
+    const CA_FLAG: u32 = 0x100;
+    const USAGE: u32 = 0x200;
+    const ALL: u32 = 0x3300;
+    // macOS doesn't finish a chain whose CA didn't sign it, but its
+    // signature is the problem, not the CA.
+    let bad = badly_signed();
+    let chain = build_chain(&bad, &[CA], None);
+    let found = elements(chain);
+    assert_ne!(found[0].status.error & CERT_TRUST_IS_NOT_SIGNATURE_VALID, 0);
+    assert_eq!(found[0].status.error & CERT_TRUST_IS_PARTIAL_CHAIN, 0);
+    let ssl = CERT_CHAIN_POLICY_SSL;
+    assert_eq!(
+        verify(chain, ssl, 0, Some(("test.example", ALL))),
+        (TRUST_E_CERT_SIGNATURE, 0)
+    );
+    unsafe { CertFreeCertificateChain(chain) };
+    assert!(!accepts_server(ALL, "test.example", &[hex(&bad), hex(CA)]));
+
+    // A server is checked as one, so a certificate only for clients needs
+    // _WRONG_USAGE as well.
+    let client = [hex(CLIENT_ONLY)];
+    for (ignore, host, accepted) in [
+        (CA_FLAG, "test.example", false),
+        (USAGE, "test.example", false),
+        (CA_FLAG | USAGE, "test.example", true),
+        (CA_FLAG | USAGE, "127.0.0.1", true),
+        (CA_FLAG | USAGE, "other.example", false),
+    ] {
+        assert_eq!(
+            accepts_server(ignore, host, &client),
+            accepted,
+            "{ignore:#x} {host}"
+        );
+    }
+    // CertGetCertificateChain isn't told what it's for, as Windows' isn't
+    // here.
+    let chain = build_chain(CLIENT_ONLY, &[], None);
+    assert_eq!(
+        unsafe { (*chain).status.error },
+        CERT_TRUST_IS_UNTRUSTED_ROOT
+    );
+    unsafe { CertFreeCertificateChain(chain) };
 }
 
 #[test]
