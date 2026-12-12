@@ -38,5 +38,9 @@ path = "../tests/mac.rs"
 name = "download"
 path = "../tests/download.rs"
 
+[[test]]
+name = "windows_steam"
+path = "../tests/windows_steam.rs"
+
 [profile.release]
 strip = true
