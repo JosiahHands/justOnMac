@@ -3,8 +3,9 @@
 //!
 //! The loader tests run Windows programs from tests/windows/, which are
 //! built here with Rust's Windows target and its own linker, so they don't
-//! need Windows or its SDK. They only use the functions the loader itself
-//! provides. The loader is Intel code, so those tests only run with
+//! need Windows or its SDK. They mostly use the functions the loader itself
+//! provides, and a few checks use kernel32's and the C runtime's, as the
+//! game does. The loader is Intel code, so those tests only run with
 //! `--target x86_64-apple-darwin`, which Rosetta runs on Apple Silicon.
 
 use std::collections::BTreeMap;
@@ -156,6 +157,19 @@ mod loader {
                     "-Clink-arg=/export:helper_forwarded=kernel32.GetLastError",
                 ],
             );
+            // It forwards to a copy of the helper that nothing has loaded.
+            build(
+                "helper.rs",
+                "forwarder.dll",
+                &[
+                    "--crate-type=cdylib",
+                    "-Clink-arg=/entry:DllMain",
+                    "-Clink-arg=/base:0x140000000",
+                    "-Clink-arg=/export:helper_forwarded=kernel32.GetLastError",
+                    "-Clink-arg=/export:fwd_event_count=helper3.helper_event_count",
+                ],
+            );
+            fs::copy(folder.join("helper.dll"), folder.join("helper3.dll")).unwrap();
             for program in ["basics", "exceptions"] {
                 build(
                     &format!("{program}.rs"),
@@ -228,6 +242,28 @@ mod loader {
         assert!(
             stderr(&output).contains("missing justonmac_no_such_dll.dll!FromADllThatIsntThere")
         );
+    }
+
+    #[test]
+    fn programs_get_their_command_line_and_s_drive() {
+        assert_exits(&run("basics.exe", "command-line"), 0);
+    }
+
+    #[test]
+    fn waiting_for_the_first_thread_ends_when_it_calls_exit_thread() {
+        assert_exits(&run("basics.exe", "exit-main-thread"), 0);
+    }
+
+    #[test]
+    fn a_forwarded_export_starts_its_dll_first() {
+        assert_exits(&run("basics.exe", "forwarder"), 0);
+    }
+
+    #[test]
+    fn the_c_runtime_handler_can_catch_exceptions() {
+        // __C_specific_handler is Rust, which Windows code can't unwind
+        // through, so RtlUnwindEx must start from the handler's frame.
+        assert_exits(&run("exceptions.exe", "c-handler"), 0);
     }
 
     #[test]
@@ -329,11 +365,200 @@ mod loader {
         assert_eq!(events.iter().filter(|&&event| event == 2).count(), 5);
         assert_eq!(events.iter().filter(|&&event| event == 3).count(), 5);
 
+        // SAFETY: these are kernel32's functions, with these types.
+        let kernel = |name: &str| loader::proc_address(kernel32, name).expect(name);
+        // Moved modules are on 64 KB boundaries, like Windows', and an
+        // address inside one finds it.
+        assert_eq!(helper % 0x10000, 0);
+        let add = get("helper_add");
+        let mut found = 0;
+        let module_handle_ex: unsafe extern "win64" fn(u32, usize, *mut usize) -> i32 =
+            unsafe { mem::transmute(kernel("GetModuleHandleExW")) };
+        // SAFETY: GetModuleHandleExW with FROM_ADDRESS and UNCHANGED_REFCOUNT.
+        assert_eq!(unsafe { module_handle_ex(6, add, &mut found) }, 1);
+        assert_eq!(found, helper);
+        // Without UNCHANGED_REFCOUNT, it counts as another use.
+        let name: Vec<u16> = "helper.dll\0".encode_utf16().collect();
+        // SAFETY: GetModuleHandleExW with a name.
+        assert_eq!(
+            unsafe { module_handle_ex(0, name.as_ptr() as usize, &mut found) },
+            1
+        );
+        assert_eq!(found, helper);
+        assert!(loader::free_library(helper));
+        // Its code is part of its image.
+        let virtual_query: unsafe extern "win64" fn(usize, *mut u8, usize) -> usize =
+            unsafe { mem::transmute(kernel("VirtualQuery")) };
+        let mut info = [0u8; 48];
+        // SAFETY: room for a MEMORY_BASIC_INFORMATION.
+        assert_eq!(unsafe { virtual_query(add, info.as_mut_ptr(), 48) }, 48);
+        let allocation = usize::from_le_bytes(info[8..16].try_into().unwrap());
+        let kind = u32::from_le_bytes(info[40..44].try_into().unwrap());
+        assert_eq!((allocation, kind), (helper, 0x100_0000)); // MEM_IMAGE
+
         // Loaded twice, so it needs freeing twice.
         assert!(loader::free_library(helper));
         assert_eq!(loader::module_handle(Some("helper.dll")), Some(helper));
         assert!(loader::free_library(helper));
         assert_eq!(loader::module_handle(Some("helper.dll")), None);
         assert!(!loader::free_library(helper));
+
+        critical_sections_say_which_thread_has_them(kernel32);
+        suspending_and_resuming_never_loses_a_thread(kernel32);
+        broken_dlls_are_refused(folder);
+        load_library_keeps_the_folder(folder, kernel32);
+    }
+
+    fn kernel32_function<F: Copy>(kernel32: usize, name: &str) -> F {
+        let address = loader::proc_address(kernel32, name).expect(name);
+        assert_eq!(mem::size_of::<F>(), mem::size_of::<usize>());
+        // SAFETY: the caller asks for the function's real type.
+        unsafe { mem::transmute_copy(&address) }
+    }
+
+    fn critical_sections_say_which_thread_has_them(kernel32: usize) {
+        type Section = unsafe extern "win64" fn(*mut u8);
+        let initialize: Section = kernel32_function(kernel32, "InitializeCriticalSection");
+        let enter: Section = kernel32_function(kernel32, "EnterCriticalSection");
+        let leave: Section = kernel32_function(kernel32, "LeaveCriticalSection");
+        let mut section = [0u64; 5];
+        let section = section.as_mut_ptr().cast::<u8>();
+        // SAFETY: room for a CRITICAL_SECTION.
+        unsafe {
+            initialize(section);
+            enter(section);
+            // OwningThread, like Windows, is the thread's ID.
+            assert_eq!(
+                *(section.add(0x10) as *const usize),
+                loader::thread_id() as usize
+            );
+            leave(section);
+            assert_eq!(*(section.add(0x10) as *const usize), 0);
+        }
+    }
+
+    static SPINS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    unsafe extern "win64" fn spin(_: usize) -> u32 {
+        use std::sync::atomic::Ordering::SeqCst;
+        while !STOP.load(SeqCst) {
+            SPINS.fetch_add(1, SeqCst);
+            std::hint::spin_loop();
+        }
+        0
+    }
+
+    /// One thread suspends while another resumes whenever it's suspended.
+    /// Afterwards, with nothing suspending it, the thread must still run.
+    fn suspending_and_resuming_never_loses_a_thread(kernel32: usize) {
+        use std::sync::atomic::Ordering::SeqCst;
+        type CreateThread =
+            unsafe extern "win64" fn(usize, usize, usize, usize, u32, *mut u32) -> usize;
+        type Count = unsafe extern "win64" fn(usize) -> u32;
+        let create: CreateThread = kernel32_function(kernel32, "CreateThread");
+        let suspend: Count = kernel32_function(kernel32, "SuspendThread");
+        let resume: Count = kernel32_function(kernel32, "ResumeThread");
+        // SAFETY: spin is a thread function.
+        let thread =
+            unsafe { create(0, 0, spin as *const () as usize, 0, 0, std::ptr::null_mut()) };
+        assert_ne!(thread, 0);
+        while SPINS.load(SeqCst) == 0 {
+            std::thread::yield_now();
+        }
+        let resumer = std::thread::spawn(move || {
+            for _ in 0..20_000 {
+                // SAFETY: the thread's handle.
+                unsafe { resume(thread) };
+            }
+        });
+        for _ in 0..20_000 {
+            // SAFETY: the thread's handle.
+            unsafe { suspend(thread) };
+        }
+        resumer.join().unwrap();
+        // SAFETY: the thread's handle.
+        while unsafe { resume(thread) } > 1 {}
+        let before = SPINS.load(SeqCst);
+        let start = std::time::Instant::now();
+        while SPINS.load(SeqCst) == before {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "the thread stayed suspended"
+            );
+            std::thread::yield_now();
+        }
+        STOP.store(true, SeqCst);
+    }
+
+    /// A copy of the helper with one thing in its headers changed.
+    fn broken_helper(folder: &Path, name: &str, change: impl FnOnce(&mut Vec<u8>)) -> String {
+        let mut file = fs::read(folder.join("helper.dll")).unwrap();
+        change(&mut file);
+        fs::write(folder.join(name), file).unwrap();
+        format!("S:\\{name}")
+    }
+
+    fn u32_at(file: &[u8], at: usize) -> usize {
+        u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize
+    }
+
+    fn broken_dlls_are_refused(folder: &Path) {
+        let headers = |file: &[u8]| {
+            let pe = u32_at(file, 0x3c);
+            let optional = pe + 24;
+            let optional_size = u16::from_le_bytes([file[pe + 20], file[pe + 21]]) as usize;
+            let count = u16::from_le_bytes([file[pe + 6], file[pe + 7]]) as usize;
+            (optional, optional + optional_size, count)
+        };
+        // A section that goes past the end of the image.
+        let path = broken_helper(folder, "bad_section.dll", |file| {
+            let (optional, sections, _) = headers(file);
+            let image_size = u32_at(file, optional + 56) as u32;
+            file[sections + 12..sections + 16].copy_from_slice(&image_size.to_le_bytes());
+        });
+        assert_eq!(loader::load_library(&path), None);
+        // A relocation that points outside the image. The DLL asks for an
+        // address that's taken, so the loader has to move it.
+        let taken = loader::module_handle(Some("kernel32.dll")).unwrap();
+        let path = broken_helper(folder, "bad_relocation.dll", |file| {
+            let (optional, sections, count) = headers(file);
+            file[optional + 24..optional + 32].copy_from_slice(&(taken as u64).to_le_bytes());
+            let relocations = u32_at(file, optional + 112 + 5 * 8);
+            assert_ne!(relocations, 0);
+            let offset = (0..count)
+                .map(|index| sections + index * 40)
+                .find_map(|at| {
+                    let (address, size) = (u32_at(file, at + 12), u32_at(file, at + 16));
+                    (address..address + size)
+                        .contains(&relocations)
+                        .then(|| u32_at(file, at + 20) + relocations - address)
+                })
+                .unwrap();
+            file[offset..offset + 4].copy_from_slice(&0x7000_0000u32.to_le_bytes());
+        });
+        assert_eq!(loader::load_library(&path), None);
+    }
+
+    fn load_library_keeps_the_folder(folder: &Path, kernel32: usize) {
+        fs::create_dir_all(folder.join("sub")).unwrap();
+        fs::copy(folder.join("helper.dll"), folder.join("sub/helper2.dll")).unwrap();
+        type Text = unsafe extern "win64" fn(*const u16) -> usize;
+        let set_folder: Text = kernel32_function(kernel32, "SetCurrentDirectoryW");
+        let load: Text = kernel32_function(kernel32, "LoadLibraryW");
+        let free: unsafe extern "win64" fn(usize) -> i32 =
+            kernel32_function(kernel32, "FreeLibrary");
+        let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        // SAFETY: null-terminated text.
+        unsafe {
+            assert_ne!(set_folder(wide("S:\\").as_ptr()), 0);
+            let module = load(wide("sub\\helper2.dll").as_ptr());
+            assert_ne!(module, 0);
+            assert_eq!(
+                loader::module_path(module).map(|path| fs::canonicalize(path).unwrap()),
+                Some(fs::canonicalize(folder.join("sub/helper2.dll")).unwrap())
+            );
+            assert_ne!(free(module), 0);
+        }
     }
 }

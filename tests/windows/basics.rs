@@ -25,6 +25,33 @@ unsafe extern "system" {
 unsafe extern "system" {
     /// Nobody has this, so calling it stops the program.
     fn JustOnMacMissingFunction() -> u32;
+    // These are kernel32.rs's, not the loader's.
+    fn GetCommandLineW() -> *const u16;
+    fn GetModuleFileNameW(module: usize, buffer: *mut u16, size: u32) -> u32;
+    fn GetCurrentProcess() -> usize;
+    fn GetCurrentThread() -> usize;
+    fn DuplicateHandle(
+        from: usize,
+        handle: usize,
+        to: usize,
+        copy: *mut usize,
+        access: u32,
+        inherit: i32,
+        options: u32,
+    ) -> i32;
+    fn CreateThread(
+        attributes: usize,
+        stack: usize,
+        start: unsafe extern "system" fn(usize) -> u32,
+        parameter: usize,
+        flags: u32,
+        id: *mut u32,
+    ) -> usize;
+    fn WaitForSingleObject(handle: usize, timeout: u32) -> u32;
+    fn GetExitCodeThread(handle: usize, code: *mut u32) -> i32;
+    fn LoadLibraryA(name: *const u8) -> usize;
+    fn GetModuleHandleExW(flags: u32, name: usize, module: *mut usize) -> i32;
+    fn GetProcAddress(module: usize, name: *const u8) -> usize;
 }
 
 #[link(name = "justonmac_no_such_dll", kind = "raw-dylib")]
@@ -95,9 +122,67 @@ unsafe fn find_module(name: &str) -> usize {
     }
 }
 
+/// Whether a null-terminated UTF-16 string is `text`, or ends with it.
+unsafe fn wide_is(string: *const u16, text: &str, whole: bool) -> bool {
+    unsafe {
+        let mut length = 0;
+        // Volatile, or the compiler calls wcslen, which nobody has here.
+        while core::ptr::read_volatile(string.add(length)) != 0 {
+            length += 1;
+        }
+        if length < text.len() || whole && length != text.len() {
+            return false;
+        }
+        let start = length - text.len();
+        text.bytes()
+            .enumerate()
+            .all(|(index, byte)| *string.add(start + index) == byte as u16)
+    }
+}
+
+/// Waits for the program's first thread, which calls ExitThread.
+unsafe extern "system" fn wait_for_main(main: usize) -> u32 {
+    unsafe {
+        check(WaitForSingleObject(main, 5000) == 0, 9);
+        let mut code = 0;
+        check(GetExitCodeThread(main, &mut code) != 0 && code == 43, 10);
+        ExitProcess(0)
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn start(peb_argument: usize) -> u32 {
     unsafe {
+        if last_argument_is("command-line") {
+            // S: is the folder it's in, and it gets its arguments.
+            let mut path = [0u16; 260];
+            check(GetModuleFileNameW(0, path.as_mut_ptr(), 260) != 0, 2);
+            check(wide_is(path.as_ptr(), "S:\\basics.exe", true), 3);
+            check(wide_is(GetCommandLineW(), " command-line", false), 4);
+            return 0;
+        }
+        if last_argument_is("exit-main-thread") {
+            // Another thread waits for this one to end with ExitThread.
+            let mut main = 0;
+            let process = GetCurrentProcess();
+            check(
+                DuplicateHandle(process, GetCurrentThread(), process, &mut main, 0, 0, 2) != 0,
+                5,
+            );
+            check(CreateThread(0, 0, wait_for_main, main, 0, core::ptr::null_mut()) != 0, 6);
+            ExitThread(43);
+        }
+        if last_argument_is("forwarder") {
+            // forwarder.dll forwards to helper3.dll, which nothing has loaded
+            // yet. Its DllMain and TLS callback must run before it's used.
+            let forwarder = LoadLibraryA(c"forwarder.dll".as_ptr().cast());
+            check(forwarder != 0, 2);
+            let count = GetProcAddress(forwarder, c"fwd_event_count".as_ptr().cast());
+            check(count != 0, 3);
+            let count: unsafe extern "system" fn() -> u32 = core::mem::transmute(count);
+            check(count() == 2, 4);
+            return 0;
+        }
         if last_argument_is("missing") {
             return JustOnMacMissingFunction();
         }
@@ -148,6 +233,15 @@ pub unsafe extern "system" fn start(peb_argument: usize) -> u32 {
         check(
             RtlPcToFileHeader(helper_add as *const () as usize, &mut base) == helper_base,
             27,
+        );
+        // Moved to a 64 KB boundary, like Windows does, where kernel32 finds
+        // it from an address inside it.
+        check(helper_base % 0x10000 == 0, 28);
+        let mut found = 0;
+        check(
+            GetModuleHandleExW(6, helper_add as *const () as usize, &mut found) != 0
+                && found == helper_base,
+            29,
         );
 
         // The DLL: relocated, started, and its TLS callback first.

@@ -241,12 +241,57 @@ av_fixed:
 av_fixed_at:
     movq 0x10, %rax
     ret
+
+    # u64 c_try(fn(usize) -> u64, usize): like C's __try around fn(arg),
+    # with __except (EXCEPTION_EXECUTE_HANDLER), using the C runtime's __C_specific_handler, which is Rust code. It
+    # returns the exception's code if it catches one.
+    .globl c_try
+    .def c_try; .scl 2; .type 32; .endef
+    .seh_proc c_try
+c_try:
+    push %rbp
+    .seh_pushreg %rbp
+    sub $32, %rsp
+    .seh_stackalloc 32
+    .seh_endprologue
+    mov %rcx, %rax
+    mov %rdx, %rcx
+c_try_begin:
+    call *%rax
+    nop
+c_try_end:
+    add $32, %rsp
+    pop %rbp
+    ret
+c_try_except:
+    add $32, %rsp
+    pop %rbp
+    ret
+    .seh_handler __C_specific_handler, @except
+    .seh_handlerdata
+    .long 1
+    .rva c_try_begin
+    .rva c_try_end
+    .long 1
+    .rva c_try_except
+    .text
+    .seh_endproc
 "#,
     options(att_syntax)
 );
 
+#[link(name = "msvcrt", kind = "raw-dylib")]
+unsafe extern "C" {
+    /// The C runtime's handler for `__try`, which c_try uses.
+    fn __C_specific_handler();
+}
+
+#[used]
+static C_SPECIFIC_HANDLER: unsafe extern "C" fn() = __C_specific_handler;
+
 unsafe extern "system" {
     fn seh_try(function: unsafe extern "system" fn(usize) -> u64, argument: usize) -> u64;
+    fn c_try(function: unsafe extern "system" fn(usize) -> u64, argument: usize) -> u64;
     fn seh_finally(function: unsafe extern "system" fn(usize) -> u64, argument: usize) -> u64;
     fn check_nonvolatile(function: unsafe extern "system" fn(usize) -> u64, argument: usize)
     -> u64;
@@ -387,6 +432,10 @@ unsafe extern "system" fn raise(argument: usize) -> u64 {
     0x5555
 }
 
+unsafe extern "system" fn no_exception(_: usize) -> u64 {
+    0x77
+}
+
 unsafe extern "system" fn raise_inside_finally(argument: usize) -> u64 {
     unsafe { seh_finally(raise, argument) }
 }
@@ -518,6 +567,15 @@ pub unsafe extern "system" fn start(_peb: usize) -> u32 {
             SetUnhandledExceptionFilter(Some(filter_continues));
             RaiseException(0xe000_8888, 0, 0, core::ptr::null());
             ExitProcess(78);
+        }
+        if last_argument_is("c-handler") {
+            // The C runtime's handler, which is Rust, catches the exception
+            // and unwinds to the __except block.
+            check(c_try(raise, 4) == 0xe000_1234, 2);
+            check(c_try(deep_crash, 3) == STATUS_ACCESS_VIOLATION as u64, 3);
+            // Nothing to catch.
+            check(c_try(no_exception, 0) == 0x77, 4);
+            return 0;
         }
         if last_argument_is("crash") {
             return core::ptr::read_volatile(core::hint::black_box(8usize) as *const u32);

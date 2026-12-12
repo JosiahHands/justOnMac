@@ -222,7 +222,9 @@ pub fn run_windows_program(args: &[OsString]) -> Result<i32> {
     let program = Path::new(program);
     #[cfg(target_arch = "x86_64")]
     {
-        let drive_c = crate::windows::drives().c.clone();
+        // Not `windows::drives()`, which would fix S: before the loader
+        // sets it to the game's Steam library.
+        let drive_c = crate::windows::loader::default_drive_c();
         let _ = fs::create_dir_all(&drive_c);
         let drives = crate::windows::Drives {
             c: drive_c,

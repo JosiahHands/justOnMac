@@ -32,7 +32,7 @@
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::arch::{asm, global_asm, naked_asm};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{c_int, c_void};
 use std::io::{self, Write};
@@ -212,17 +212,25 @@ pub fn exports() -> Vec<Export> {
     list
 }
 
-/// Where Windows paths point on this Mac. `start` sets this once.
+/// The folder for C: when nobody chooses one: JUSTONMAC_DRIVE_C, or
+/// justOnMac's folder in Application Support.
+pub fn default_drive_c() -> PathBuf {
+    env::var_os("JUSTONMAC_DRIVE_C").map_or_else(
+        || {
+            let home = env::home_dir().unwrap_or_else(env::temp_dir);
+            home.join("Library/Application Support/justOnMac/drive_c")
+        },
+        PathBuf::from,
+    )
+}
+
+/// Where Windows paths point on this Mac. `start` sets this once. Asking
+/// before `start` fixes the drives for good, so code that runs before it
+/// uses [`default_drive_c`] instead.
 pub fn drives() -> &'static Drives {
-    DRIVES.get_or_init(|| {
-        let home = env::home_dir().unwrap_or_else(env::temp_dir);
-        Drives {
-            c: env::var_os("JUSTONMAC_DRIVE_C").map_or_else(
-                || home.join("Library/Application Support/justOnMac/drive_c"),
-                PathBuf::from,
-            ),
-            s: PathBuf::from("/"),
-        }
+    DRIVES.get_or_init(|| Drives {
+        c: default_drive_c(),
+        s: PathBuf::from("/"),
     })
 }
 
@@ -283,11 +291,15 @@ pub fn new_thread(
     // Our own code also runs on this stack, so it gets some extra room.
     let reserve = STACK_RESERVE.load(Relaxed).max(1 << 20);
     let size = (stack_size.max(reserve) + (256 << 10)).next_multiple_of(64 << 10);
+    STARTING.fetch_add(1, SeqCst);
     let thread = thread::Builder::new()
         .name(format!("Windows thread {id:#x}"))
         .stack_size(size)
         // SAFETY: the caller gives a Windows thread function.
-        .spawn(move || unsafe { run_windows_thread(id, start, parameter) })?;
+        .spawn(move || unsafe { run_windows_thread(id, start, parameter) })
+        .inspect_err(|_| {
+            STARTING.fetch_sub(1, SeqCst);
+        })?;
     Ok((id, thread))
 }
 
@@ -296,6 +308,14 @@ pub fn thread_id() -> u32 {
     ensure_windows_thread();
     // SAFETY: this thread has a TEB now.
     unsafe { read::<u32>(current_teb() + TEB_THREAD_ID) }
+}
+
+/// The ID of the Windows thread this runs on, if it is one. Unlike
+/// [`thread_id`], this doesn't give a Mac thread a Windows environment.
+pub fn current_thread_id() -> Option<u32> {
+    let teb = current_teb();
+    // SAFETY: a TEB is mapped while its thread runs.
+    (teb != 0).then(|| unsafe { read::<u32>(teb + TEB_THREAD_ID) })
 }
 
 /// Gives the thread this runs on a Windows thread environment, if it doesn't
@@ -354,7 +374,22 @@ pub fn module_handle(name: Option<&str>) -> Option<usize> {
 /// A function or data that a loaded module exports, by name or "#ordinal".
 pub fn proc_address(module: usize, name: &str) -> Option<usize> {
     let module = module_by_base(module)?;
+    if module.builtin {
+        let found = resolve(&module, name);
+        if found.is_none() {
+            crate::log!("GetProcAddress: {}!{name} is missing", module.name);
+        }
+        return found;
+    }
+    // A forwarded export can load another DLL, which must be started before
+    // anyone calls into it.
+    ensure_windows_thread();
+    let _lock = loader_lock();
     let found = resolve(&module, name);
+    if let Err(error) = finish_loads(0) {
+        crate::log!("GetProcAddress: {}!{name}: {error}", module.name);
+        return None;
+    }
     if found.is_none() {
         crate::log!("GetProcAddress: {}!{name} is missing", module.name);
     }
@@ -365,6 +400,31 @@ pub fn proc_address(module: usize, name: &str) -> Option<usize> {
 /// `windows/system32` folder, even though they aren't files.
 pub fn module_path(module: usize) -> Option<std::path::PathBuf> {
     module_by_base(module).map(|module| module.path.clone())
+}
+
+/// The module that has `address` in its image, by its handle.
+pub fn module_containing(address: usize) -> Option<usize> {
+    module_at(address).map(|module| module.base)
+}
+
+/// The start and size of the module image that has `address`.
+pub fn module_range(address: usize) -> Option<(usize, usize)> {
+    module_at(address).map(|module| (module.base, module.size))
+}
+
+/// Counts another use of a module, like `GetModuleHandleEx` does, so it
+/// needs one more `free_library`. `pin` keeps it loaded for good instead.
+pub fn add_reference(module: usize, pin: bool) -> bool {
+    let Some(module) = module_by_base(module) else {
+        return false;
+    };
+    match pin {
+        true => module.pinned.store(true, Relaxed),
+        false => {
+            module.refs.fetch_add(1, Relaxed);
+        }
+    }
+    true
 }
 
 /// Frees a module loaded with `load_library`.
@@ -381,7 +441,13 @@ pub fn free_library(module: usize) -> bool {
 /// thread's environment. Only the first call does anything, so its drives
 /// are the ones used.
 pub fn start(drives: Drives) {
-    let _ = DRIVES.set(drives);
+    if let Err(drives) = DRIVES.set(drives)
+        && DRIVES
+            .get()
+            .is_some_and(|set| set.c != drives.c || set.s != drives.s)
+    {
+        eprintln!("justOnMac: the Windows drives were already chosen, so {drives:?} isn't used");
+    }
     START.call_once(|| {
         // SAFETY: this runs once, before any Windows code.
         unsafe {
@@ -439,8 +505,11 @@ pub fn run(exe: &Path, args: &[String], drives: Drives) -> ! {
     // SAFETY: this thread's info stays until it ends.
     if unsafe { (*info).exited } {
         // The main thread called ExitThread, so the program runs until its
-        // other threads end.
-        while THREADS.lock().unwrap_or_else(|e| e.into_inner()).len() > 1 {
+        // other threads end. Threads waiting for this one wake now.
+        super::kernel32::thread_ended(thread_id(), code);
+        while THREADS.lock().unwrap_or_else(|e| e.into_inner()).len() > 1
+            || STARTING.load(SeqCst) > 0
+        {
             thread::sleep(Duration::from_millis(20));
         }
     }
@@ -692,6 +761,9 @@ static LOGGING: AtomicU8 = AtomicU8::new(0);
 static PEB: AtomicUsize = AtomicUsize::new(0);
 static STACK_RESERVE: AtomicUsize = AtomicUsize::new(0);
 static NEXT_THREAD_ID: AtomicU32 = AtomicU32::new(0x100);
+/// Threads from `new_thread` that haven't set up their environment yet, so
+/// they aren't in THREADS.
+static STARTING: AtomicUsize = AtomicUsize::new(0);
 static EXITING: AtomicBool = AtomicBool::new(false);
 static EXIT_CODE: AtomicI32 = AtomicI32::new(0);
 /// Folders that LoadLibrary searches, after ours. The game's folder first.
@@ -795,6 +867,27 @@ fn process_parameters(exe: Option<&Path>, args: &[String]) -> usize {
     parameters
 }
 
+/// The program's command line, such as `"S:\...\JustCause3.exe" -arg`, once
+/// `run` has started it.
+pub fn command_line() -> Option<String> {
+    let peb = PEB.load(Acquire);
+    if peb == 0 {
+        return None;
+    }
+    // SAFETY: the PEB's parameters and their strings stay for good.
+    unsafe {
+        let line = read::<usize>(peb + PEB_PARAMETERS) + 0x70;
+        let length = read::<u16>(line) as usize / 2;
+        let buffer = read::<usize>(line + 8) as *const u16;
+        if length == 0 || buffer.is_null() {
+            return None;
+        }
+        Some(String::from_utf16_lossy(std::slice::from_raw_parts(
+            buffer, length,
+        )))
+    }
+}
+
 /// Quotes an argument the way Windows programs split their command line.
 fn quote_argument(arg: &str) -> String {
     if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
@@ -875,6 +968,8 @@ struct Module {
     entry: usize,
     tls: Option<TlsTemplate>,
     refs: AtomicUsize,
+    /// GetModuleHandleEx's PIN flag: it stays until the process ends.
+    pinned: AtomicBool,
     /// The PE modules this one's imports loaded.
     deps: Mutex<Vec<Arc<Module>>>,
     /// Its LDR_DATA_TABLE_ENTRY, in the PEB's lists.
@@ -1097,6 +1192,7 @@ fn empty_builtin(key: &str) -> Arc<Module> {
         entry: 0,
         tls: None,
         refs: AtomicUsize::new(1),
+        pinned: AtomicBool::new(false),
         deps: Mutex::new(Vec::new()),
         ldr: map_zeroed(0x120),
         no_thread_calls: AtomicBool::new(true),
@@ -1181,7 +1277,7 @@ fn parse_headers(file: &[u8]) -> Result<Image, String> {
             flags: u32_at(at + 36)?,
         });
     }
-    Ok(Image {
+    let image = Image {
         entry: u32_at(optional + 16)? as usize,
         image_base: u64_at(optional + 24)? as usize,
         section_alignment: u32_at(optional + 32)? as usize,
@@ -1191,7 +1287,39 @@ fn parse_headers(file: &[u8]) -> Result<Image, String> {
         characteristics,
         sections,
         dirs,
-    })
+    };
+    check_layout(&image)?;
+    Ok(image)
+}
+
+/// Windows refuses an image whose sections or tables are outside it, and so
+/// does this: the loader writes to them.
+fn check_layout(image: &Image) -> Result<(), String> {
+    let size = image.size.next_multiple_of(PAGE);
+    if image.size == 0 || image.size > 1 << 31 || image.headers_size > size {
+        return Err("its size is wrong".into());
+    }
+    for section in &image.sections {
+        let room = match section.virtual_size {
+            0 => section.raw_size,
+            virtual_size => virtual_size,
+        };
+        if section.address + room > size {
+            return Err(format!(
+                "a section at {:#x} is outside the image",
+                section.address
+            ));
+        }
+    }
+    // The tables that the loader reads or changes: exports, imports,
+    // exceptions, relocations, TLS and delay-loaded imports.
+    for index in [0, 1, 3, 5, 9, 13] {
+        let (rva, length) = image.dirs[index];
+        if rva != 0 && rva as usize + length as usize > size {
+            return Err(format!("its table {index} is outside the image"));
+        }
+    }
+    Ok(())
 }
 
 /// A data directory of a mapped module: its address and size.
@@ -1217,21 +1345,8 @@ fn map_pe(path: &Path, is_exe: bool) -> Result<Arc<Module>, String> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let file = fs::read(path).map_err(|error| format!("couldn't read {name}: {error}"))?;
     let image = parse_headers(&file).map_err(|error| format!("{name}: {error}"))?;
-    if image.size == 0 || image.size > 1 << 31 {
-        return Err(format!("{name} has a bad size"));
-    }
     let size = image.size.next_multiple_of(PAGE);
-    // SAFETY: this asks for new memory at the preferred address, if free.
-    let base = unsafe {
-        sys::mmap(
-            image.image_base as *mut c_void,
-            size,
-            sys::PROT_READ | sys::PROT_WRITE,
-            sys::MAP_PRIVATE | sys::MAP_ANON,
-            -1,
-            0,
-        )
-    } as usize;
+    let base = map_image(image.image_base, size);
     if base == usize::MAX {
         return Err(format!("not enough memory for {name}"));
     }
@@ -1248,7 +1363,9 @@ fn map_pe(path: &Path, is_exe: bool) -> Result<Arc<Module>, String> {
             let count = count
                 .min(file.len().saturating_sub(from))
                 .min(size.saturating_sub(to));
-            ptr::copy_nonoverlapping(file.as_ptr().add(from), (base + to) as *mut u8, count);
+            if count > 0 {
+                ptr::copy_nonoverlapping(file.as_ptr().add(from), (base + to) as *mut u8, count);
+            }
         };
         copy(0, 0, image.headers_size.max(PAGE));
         for section in &image.sections {
@@ -1264,7 +1381,7 @@ fn map_pe(path: &Path, is_exe: bool) -> Result<Arc<Module>, String> {
             );
         }
         if base != image.image_base {
-            if let Err(error) = relocate(base, base.wrapping_sub(image.image_base)) {
+            if let Err(error) = relocate(base, size, base.wrapping_sub(image.image_base)) {
                 sys::munmap(base as *mut c_void, size);
                 return Err(format!("{name}: {error}"));
             }
@@ -1307,6 +1424,7 @@ fn map_pe(path: &Path, is_exe: bool) -> Result<Arc<Module>, String> {
         },
         tls,
         refs: AtomicUsize::new(1),
+        pinned: AtomicBool::new(false),
         deps: Mutex::new(Vec::new()),
         ldr: map_zeroed(0x120),
         no_thread_calls: AtomicBool::new(false),
@@ -1334,29 +1452,91 @@ fn map_pe(path: &Path, is_exe: bool) -> Result<Arc<Module>, String> {
     Ok(module)
 }
 
-/// Applies the base relocations for an image that moved by `delta`.
+/// Windows puts modules on 64 KB boundaries, and programs rely on it.
+const ALLOCATION_GRANULARITY: usize = 0x10000;
+
+/// Maps `size` bytes of new memory for an image: at `preferred` if it's
+/// free, or else at another 64 KB boundary. Returns `usize::MAX` if there's
+/// no room.
+fn map_image(preferred: usize, size: usize) -> usize {
+    let map = |at: usize, size: usize| {
+        // SAFETY: new memory, which macOS puts elsewhere if `at` is taken.
+        unsafe {
+            sys::mmap(
+                at as *mut c_void,
+                size,
+                sys::PROT_READ | sys::PROT_WRITE,
+                sys::MAP_PRIVATE | sys::MAP_ANON,
+                -1,
+                0,
+            ) as usize
+        }
+    };
+    let base = map(preferred, size);
+    if base == usize::MAX || base == preferred || base % ALLOCATION_GRANULARITY == 0 {
+        return base;
+    }
+    // SAFETY: this memory was just mapped, and nothing uses it.
+    unsafe { sys::munmap(base as *mut c_void, size) };
+    let total = size + ALLOCATION_GRANULARITY;
+    let start = map(0, total);
+    if start == usize::MAX {
+        return start;
+    }
+    let base = start.next_multiple_of(ALLOCATION_GRANULARITY);
+    // SAFETY: the parts before and after the aligned image are ours, and
+    // unused.
+    unsafe {
+        if base > start {
+            sys::munmap(start as *mut c_void, base - start);
+        }
+        if start + total > base + size {
+            sys::munmap((base + size) as *mut c_void, start + total - base - size);
+        }
+    }
+    base
+}
+
+/// Applies the base relocations for an image that moved by `delta`. Each
+/// block and each address it changes must be inside the image.
 ///
 /// # Safety
-/// `base` must be a mapped, writable PE image.
-unsafe fn relocate(base: usize, delta: usize) -> Result<(), String> {
-    // SAFETY: the caller checks `base`; blocks are checked to fit.
+/// `base` must be a mapped, writable PE image of `size` bytes.
+unsafe fn relocate(base: usize, size: usize, delta: usize) -> Result<(), String> {
+    // SAFETY: the caller checks `base`; every read and write is checked to
+    // be inside the image.
     unsafe {
-        let (start, size) = data_dir(base, 5);
+        let (start, length) = data_dir(base, 5);
+        let end = start + length;
+        if start < base || end > base + size {
+            return Err("its relocations are outside the image".into());
+        }
         let mut block = start;
-        while block + 8 <= start + size {
-            let page = base + read::<u32>(block) as usize;
+        while block + 8 <= end {
+            let page = read::<u32>(block) as usize;
             let length = read::<u32>(block + 4) as usize;
-            if length < 8 {
+            if length == 0 {
                 break;
             }
-            for entry in (block + 8..block + length).step_by(2) {
+            if length < 8 || block + length > end {
+                return Err(format!("a relocation block has the wrong size, {length}"));
+            }
+            for entry in (block + 8..block + length - 1).step_by(2) {
                 let entry = read::<u16>(entry);
-                let at = page + (entry & 0xfff) as usize;
-                match entry >> 12 {
-                    0 => {}
-                    3 => write::<u32>(at, read::<u32>(at).wrapping_add(delta as u32)),
-                    10 => write::<u64>(at, read::<u64>(at).wrapping_add(delta as u64)),
+                let offset = page + (entry & 0xfff) as usize;
+                let width = match entry >> 12 {
+                    0 => continue,
+                    3 => 4,
+                    10 => 8,
                     kind => return Err(format!("it has relocations of type {kind}")),
+                };
+                if offset + width > size {
+                    return Err(format!("a relocation at {offset:#x} is outside the image"));
+                }
+                let at = base + offset;
+                match width {
+                    4 => write::<u32>(at, read::<u32>(at).wrapping_add(delta as u32)),
+                    _ => write::<u64>(at, read::<u64>(at).wrapping_add(delta as u64)),
                 }
             }
             block += length;
@@ -1621,7 +1801,7 @@ fn finish_loads(reserved: usize) -> Result<(), String> {
 
 /// Lowers a module's count, and unloads it when nothing uses it.
 fn free_module(module: &Arc<Module>) {
-    if module.builtin || module.is_exe {
+    if module.builtin || module.is_exe || module.pinned.load(Relaxed) {
         return;
     }
     if module.refs.fetch_sub(1, Relaxed) > 1 {
@@ -2292,6 +2472,69 @@ global_asm!(
     "ret",
 );
 
+thread_local! {
+    /// The handlers running on this thread through [`call_with_frame`],
+    /// innermost last: where on the stack each was called from, and the
+    /// context that unwinding out of it continues with.
+    static HANDLER_FRAMES: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Calls a Windows handler through `jom_call_with_frame`, and remembers its
+/// frame while it runs. Our Rust handlers, such as `__CxxFrameHandler3`,
+/// have no unwind information, so when one calls RtlUnwindEx the unwind
+/// starts from this frame instead of from the Rust code.
+///
+/// # Safety
+/// As `jom_call_with_frame`.
+unsafe fn call_with_frame(
+    function: usize,
+    a: usize,
+    b: usize,
+    c: usize,
+    d: usize,
+    frame: *const Context,
+) -> usize {
+    let marker = 0u8;
+    let here = &raw const marker as usize;
+    let _ = HANDLER_FRAMES.try_with(|frames| {
+        if let Ok(mut frames) = frames.try_borrow_mut() {
+            frames.push((here, frame as usize));
+        }
+    });
+    // SAFETY: the caller checks the function and frame.
+    let result = unsafe { jom_call_with_frame(function, a, b, c, d, frame) };
+    // This one, and any that an unwind jumped out of without returning.
+    forget_handler_frames(here);
+    result
+}
+
+/// The frame of the innermost handler that's still running on this
+/// thread's stack, which is above `rsp`.
+fn innermost_handler_frame(rsp: usize) -> Option<*const Context> {
+    HANDLER_FRAMES
+        .try_with(|frames| {
+            frames
+                .try_borrow()
+                .ok()?
+                .iter()
+                .filter(|&&(at, _)| at > rsp)
+                .min_by_key(|&&(at, _)| at)
+                .map(|&(_, frame)| frame as *const Context)
+        })
+        .ok()
+        .flatten()
+}
+
+/// Forgets handlers whose frames are below `rsp`, which a thread continuing
+/// at `rsp` has left for good.
+fn forget_handler_frames(rsp: usize) {
+    let _ = HANDLER_FRAMES.try_with(|frames| {
+        if let Ok(mut frames) = frames.try_borrow_mut() {
+            frames.retain(|&(at, _)| at > rsp);
+        }
+    });
+}
+
 /// Makes a Windows function that gets its caller's registers as a fifth
 /// argument, which functions such as RaiseException need.
 macro_rules! with_caller_context {
@@ -2584,20 +2827,22 @@ unsafe fn run_windows_thread(id: u32, start: usize, parameter: usize) -> u32 {
         let info = {
             let _lock = loader_lock();
             let info = setup_thread(id, false);
+            STARTING.fetch_sub(1, SeqCst);
             thread_attach_all();
             info
         };
         let code = jom_call_entry(start, parameter, &raw mut (*info).exit_rsp);
-        end_thread(info);
+        end_thread(info, code);
         code
     }
 }
 
 /// Tells the DLLs the thread is ending, runs its FLS callbacks and frees it.
+/// Its handles are signalled with `code`.
 ///
 /// # Safety
 /// It must be the current thread's info, from `setup_thread`.
-unsafe fn end_thread(info: *mut ThreadInfo) {
+unsafe fn end_thread(info: *mut ThreadInfo, code: u32) {
     // SAFETY: the thread's TEB is still there for its last Windows calls.
     unsafe {
         if !EXITING.load(Relaxed) {
@@ -2610,6 +2855,7 @@ unsafe fn end_thread(info: *mut ThreadInfo) {
             }
         }
         run_fls_callbacks((*info).teb);
+        super::kernel32::thread_ended(read::<u32>((*info).teb + TEB_THREAD_ID), code);
         free_thread(info);
     }
 }
@@ -2798,26 +3044,30 @@ unsafe extern "win64" fn fls_alloc(callback: usize) -> u32 {
 
 unsafe extern "win64" fn fls_free(index: u32) -> i32 {
     let index = index as usize;
-    let callback = {
+    // The slot stays taken until every thread's value is out of it, so
+    // FlsAlloc can't hand it out again and have the new value cleared.
+    let (callback, values) = {
         let mut slots = lock(&FLS_CALLBACKS);
-        match slots.get_mut(index) {
-            Some(slot @ Some(_)) if index != 0 => slot.take().unwrap_or(0),
+        let callback = match slots.get(index) {
+            Some(&Some(callback)) if index != 0 => callback,
             _ => {
                 set_last_error(ERROR_INVALID_PARAMETER);
                 return 0;
             }
-        }
-    };
-    let mut values = Vec::new();
-    for &info in lock(&THREADS).iter() {
-        // SAFETY: listed threads are alive.
-        unsafe {
-            let array = fls_array((*(info as *mut ThreadInfo)).teb, false);
-            if !array.is_null() {
-                values.push(mem::replace(&mut *array.add(index), 0));
+        };
+        let mut values = Vec::new();
+        for &info in lock(&THREADS).iter() {
+            // SAFETY: listed threads are alive.
+            unsafe {
+                let array = fls_array((*(info as *mut ThreadInfo)).teb, false);
+                if !array.is_null() {
+                    values.push(mem::replace(&mut *array.add(index), 0));
+                }
             }
         }
-    }
+        slots[index] = None;
+        (callback, values)
+    };
     if callback != 0 {
         for value in values.into_iter().filter(|&value| value != 0) {
             // SAFETY: the game gave this callback for these values.
@@ -2868,15 +3118,23 @@ unsafe fn run_fls_callbacks(teb: usize) {
         if array.is_null() {
             return;
         }
-        let callbacks = lock(&FLS_CALLBACKS).clone();
-        for (index, callback) in callbacks.iter().enumerate().skip(1) {
-            let value = mem::replace(&mut *array.add(index), 0);
-            if let Some(callback) = *callback
-                && callback != 0
-                && value != 0
-            {
-                mem::transmute::<usize, unsafe extern "win64" fn(usize)>(callback)(value);
-            }
+        // The values come out with the slots locked, so FlsFree on another
+        // thread can't take the same value too.
+        let taken: Vec<(usize, usize)> = {
+            let callbacks = lock(&FLS_CALLBACKS);
+            callbacks
+                .iter()
+                .enumerate()
+                .skip(1)
+                .filter_map(|(index, callback)| {
+                    let value = mem::replace(&mut *array.add(index), 0);
+                    let callback = (*callback)?;
+                    (callback != 0 && value != 0).then_some((callback, value))
+                })
+                .collect()
+        };
+        for (callback, value) in taken {
+            mem::transmute::<usize, unsafe extern "win64" fn(usize)>(callback)(value);
         }
     }
 }
@@ -2922,7 +3180,7 @@ unsafe extern "win64" fn exit_thread(code: u32) -> ! {
         // A macOS thread that we adopted: there's nowhere to return to.
         crate::log!("ExitThread on an adopted thread");
         ADOPTED.with(|adopted| adopted.0.set(0));
-        end_thread(info);
+        end_thread(info, code);
         sys::pthread_exit(ptr::null_mut())
     }
 }
@@ -3394,7 +3652,7 @@ unsafe fn call_vectored(
     for (_, handler) in handlers {
         // SAFETY: the game gave the handler, and the context is real.
         let result =
-            unsafe { jom_call_with_frame(handler, &raw mut pointers as usize, 0, 0, 0, context) };
+            unsafe { call_with_frame(handler, &raw mut pointers as usize, 0, 0, 0, context) };
         if result as i32 == FILTER_CONTINUE_EXECUTION {
             return true;
         }
@@ -3428,7 +3686,7 @@ unsafe fn dispatch_exception(record: *mut ExceptionRecord, context: *mut Context
             }
             if dispatch.language_handler != 0 {
                 dispatch.context_record = &raw mut frame_context;
-                let result = jom_call_with_frame(
+                let result = call_with_frame(
                     dispatch.language_handler,
                     record as usize,
                     frame,
@@ -3504,7 +3762,7 @@ unsafe fn unhandled(record: *mut ExceptionRecord, context: *mut Context) -> ! {
         let filter = FILTER.load(Relaxed);
         if filter != 0 {
             let mut pointers = ExceptionPointers { record, context };
-            let result = jom_call_with_frame(filter, &raw mut pointers as usize, 0, 0, 0, context);
+            let result = call_with_frame(filter, &raw mut pointers as usize, 0, 0, 0, context);
             match result as i32 {
                 FILTER_CONTINUE_EXECUTION => restore(context),
                 FILTER_EXECUTE_HANDLER => exit_now((*record).code as i32),
@@ -3578,6 +3836,7 @@ unsafe fn restore(context: *const Context) -> ! {
     // SAFETY: the caller checks the context.
     unsafe {
         let mut copy = *context;
+        forget_handler_frames(copy.rsp());
         if copy.flags & CONTEXT_FLOATING_POINT == 0 {
             asm!(
                 "stmxcsr [{0}]",
@@ -3881,6 +4140,15 @@ unsafe fn unwind(
         }
         let (low, high) = stack_bounds();
         let mut context = *start;
+        let mut base = 0;
+        if lookup_function(start.rip as usize, &mut base).is_null()
+            && !in_windows_code(start.rip as usize)
+            && let Some(frame) = innermost_handler_frame(start.rsp())
+        {
+            // Our Rust code called this, from a handler: Windows code can't
+            // unwind through Rust, so start from the handler's frame.
+            context = *frame;
+        }
         loop {
             let mut caller = context;
             let mut dispatch = DispatcherContext::new();
@@ -3908,7 +4176,7 @@ unsafe fn unwind(
                 dispatch.target_ip = target_ip;
                 dispatch.history_table = history;
                 dispatch.context_record = &raw mut context;
-                let result = jom_call_with_frame(
+                let result = call_with_frame(
                     dispatch.language_handler,
                     record as usize,
                     frame,
@@ -4001,7 +4269,7 @@ unsafe extern "win64" fn rtl_restore_context(
                 }
                 STATUS_UNWIND_CONSOLIDATE => {
                     let callback = (*record).info[0];
-                    let target = jom_call_with_frame(callback, record as usize, 0, 0, 0, &copy);
+                    let target = call_with_frame(callback, record as usize, 0, 0, 0, &copy);
                     copy.rip = target as u64;
                 }
                 _ => {}
@@ -4180,7 +4448,7 @@ unsafe extern "win64" fn unhandled_exception_filter(pointers: *mut ExceptionPoin
         let filter = FILTER.load(Relaxed);
         if filter != 0 {
             let context = (*pointers).context;
-            let result = jom_call_with_frame(filter, pointers as usize, 0, 0, 0, context) as i32;
+            let result = call_with_frame(filter, pointers as usize, 0, 0, 0, context) as i32;
             if result != 0 {
                 return result;
             }

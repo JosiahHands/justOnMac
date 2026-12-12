@@ -1,6 +1,7 @@
 //! Shared by the Windows test programs. They don't use Rust's standard
-//! library or a C runtime, only the Windows functions that the loader
-//! itself provides, so they test the loader on its own.
+//! library or a C runtime. Most checks use only the Windows functions that
+//! the loader itself provides, so they test the loader on its own; the rest
+//! say which of our other DLLs they use.
 
 #![allow(
     dead_code,
