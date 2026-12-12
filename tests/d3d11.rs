@@ -1,0 +1,1327 @@
+//! Tests for windows/d3d11.rs. They call our Direct3D 11 and DXGI objects
+//! through their method tables, by the numbers in Microsoft's headers, as the
+//! game does, and check what Metal drew by reading the pixels back.
+//!
+//! Shaders are Metal source here, through a test translator, so these don't
+//! depend on the DXBC translator.
+
+#![cfg(target_arch = "x86_64")]
+
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::ptr::{null, null_mut};
+use std::sync::OnceLock;
+
+use just_on_mac::objc::{self, Id};
+use just_on_mac::send;
+use just_on_mac::windows::d3d11::{self, *};
+use just_on_mac::windows::shaders::{Buffer, Geometry, Signature, Stage, Tessellation, Translated};
+
+type P = *mut c_void;
+
+/// Calls method `index` of a COM object.
+macro_rules! call {
+    ($object:expr, $index:expr $(, $argument:expr => $type:ty)*; $result:ty) => {{
+        let object: P = $object as P;
+        assert!(!object.is_null(), "calling method {} of null", $index);
+        let vtbl = *(object as *const *const usize);
+        let method: unsafe extern "win64" fn(P $(, $type)*) -> $result = std::mem::transmute(*vtbl.add($index));
+        method(object $(, $argument)*)
+    }};
+}
+
+// Method numbers, from d3d11.h and dxgi.h.
+const QUERY_INTERFACE: usize = 0;
+const ADD_REF: usize = 1;
+const RELEASE: usize = 2;
+const CHILD_GET_DEVICE: usize = 3;
+const CHILD_GET_PRIVATE_DATA: usize = 4;
+const CHILD_SET_PRIVATE_DATA: usize = 5;
+const RESOURCE_GET_TYPE: usize = 7;
+const RESOURCE_GET_DESC: usize = 10;
+const VIEW_GET_RESOURCE: usize = 7;
+
+const DEV_CREATE_BUFFER: usize = 3;
+const DEV_CREATE_TEXTURE2D: usize = 5;
+const DEV_CREATE_SRV: usize = 7;
+const DEV_CREATE_UAV: usize = 8;
+const DEV_CREATE_RTV: usize = 9;
+const DEV_CREATE_DSV: usize = 10;
+const DEV_CREATE_INPUT_LAYOUT: usize = 11;
+const DEV_CREATE_VERTEX_SHADER: usize = 12;
+const DEV_CREATE_GEOMETRY_SHADER: usize = 13;
+const DEV_CREATE_PIXEL_SHADER: usize = 15;
+const DEV_CREATE_HULL_SHADER: usize = 16;
+const DEV_CREATE_DOMAIN_SHADER: usize = 17;
+const DEV_CREATE_COMPUTE_SHADER: usize = 18;
+const DEV_CREATE_BLEND_STATE: usize = 20;
+const DEV_CREATE_DEPTH_STENCIL_STATE: usize = 21;
+const DEV_CREATE_RASTERIZER_STATE: usize = 22;
+const DEV_CREATE_SAMPLER_STATE: usize = 23;
+const DEV_CREATE_QUERY: usize = 24;
+const DEV_CREATE_DEFERRED_CONTEXT: usize = 27;
+const DEV_CHECK_FORMAT_SUPPORT: usize = 29;
+const DEV_CHECK_MULTISAMPLE_QUALITY_LEVELS: usize = 30;
+const DEV_CHECK_FEATURE_SUPPORT: usize = 33;
+const DEV_GET_FEATURE_LEVEL: usize = 37;
+const DEV_GET_IMMEDIATE_CONTEXT: usize = 40;
+
+const CTX_PS_SET_SHADER_RESOURCES: usize = 8;
+const CTX_PS_SET_SHADER: usize = 9;
+const CTX_PS_SET_SAMPLERS: usize = 10;
+const CTX_VS_SET_SHADER: usize = 11;
+const CTX_DRAW_INDEXED: usize = 12;
+const CTX_DRAW: usize = 13;
+const CTX_MAP: usize = 14;
+const CTX_UNMAP: usize = 15;
+const CTX_PS_SET_CONSTANT_BUFFERS: usize = 16;
+const CTX_IA_SET_INPUT_LAYOUT: usize = 17;
+const CTX_IA_SET_VERTEX_BUFFERS: usize = 18;
+const CTX_IA_SET_INDEX_BUFFER: usize = 19;
+const CTX_GS_SET_SHADER: usize = 23;
+const CTX_IA_SET_PRIMITIVE_TOPOLOGY: usize = 24;
+const CTX_BEGIN: usize = 27;
+const CTX_END: usize = 28;
+const CTX_GET_DATA: usize = 29;
+const CTX_OM_SET_RENDER_TARGETS: usize = 33;
+const CTX_OM_SET_BLEND_STATE: usize = 35;
+const CTX_OM_SET_DEPTH_STENCIL_STATE: usize = 36;
+const CTX_DISPATCH: usize = 41;
+const CTX_RS_SET_STATE: usize = 43;
+const CTX_RS_SET_VIEWPORTS: usize = 44;
+const CTX_RS_SET_SCISSOR_RECTS: usize = 45;
+const CTX_COPY_SUBRESOURCE_REGION: usize = 46;
+const CTX_COPY_RESOURCE: usize = 47;
+const CTX_UPDATE_SUBRESOURCE: usize = 48;
+const CTX_COPY_STRUCTURE_COUNT: usize = 49;
+const CTX_CLEAR_RENDER_TARGET_VIEW: usize = 50;
+const CTX_CLEAR_UAV_UINT: usize = 51;
+const CTX_CLEAR_DEPTH_STENCIL_VIEW: usize = 53;
+const CTX_GENERATE_MIPS: usize = 54;
+const CTX_EXECUTE_COMMAND_LIST: usize = 58;
+const CTX_HS_SET_SHADER: usize = 60;
+const CTX_DS_SET_SHADER: usize = 64;
+const CTX_CS_SET_SHADER_RESOURCES: usize = 67;
+const CTX_CS_SET_UAVS: usize = 68;
+const CTX_CS_SET_SHADER: usize = 69;
+const CTX_VS_GET_CONSTANT_BUFFERS: usize = 72;
+const CTX_PS_GET_SHADER: usize = 74;
+const CTX_OM_GET_RENDER_TARGETS: usize = 89;
+const CTX_RS_GET_VIEWPORTS: usize = 95;
+const CTX_CLEAR_STATE: usize = 110;
+const CTX_FLUSH: usize = 111;
+const CTX_GET_TYPE: usize = 112;
+const CTX_CS_SET_CONSTANT_BUFFERS: usize = 71;
+const CTX_FINISH_COMMAND_LIST: usize = 114;
+
+const DXGI_GET_PARENT: usize = 6;
+const FACTORY_ENUM_ADAPTERS: usize = 7;
+const FACTORY_CREATE_SWAP_CHAIN: usize = 10;
+const FACTORY_ENUM_ADAPTERS1: usize = 12;
+const FACTORY_IS_CURRENT: usize = 13;
+const ADAPTER_ENUM_OUTPUTS: usize = 7;
+const ADAPTER_GET_DESC1: usize = 10;
+const OUTPUT_GET_DESC: usize = 7;
+const OUTPUT_GET_DISPLAY_MODE_LIST: usize = 8;
+const OUTPUT_FIND_CLOSEST_MATCHING_MODE: usize = 9;
+const DXGI_DEVICE_GET_ADAPTER: usize = 7;
+const DXGI_DEVICE_SET_MAXIMUM_FRAME_LATENCY: usize = 12;
+const DXGI_DEVICE_GET_MAXIMUM_FRAME_LATENCY: usize = 13;
+const SWAP_GET_DEVICE: usize = 7;
+const SWAP_PRESENT: usize = 8;
+const SWAP_GET_BUFFER: usize = 9;
+const SWAP_GET_DESC: usize = 12;
+const SWAP_RESIZE_BUFFERS: usize = 13;
+const SWAP_GET_LAST_PRESENT_COUNT: usize = 17;
+
+const RGBA8: u32 = 28;
+const BGRA8: u32 = 87;
+const R32G32B32A32_FLOAT: u32 = 2;
+const D32_FLOAT: u32 = 40;
+const D24_UNORM_S8_UINT: u32 = 45;
+const R16_UINT: u32 = 57;
+
+const BIND_VERTEX_BUFFER: u32 = 0x1;
+const BIND_INDEX_BUFFER: u32 = 0x2;
+const BIND_CONSTANT_BUFFER: u32 = 0x4;
+const BIND_SHADER_RESOURCE: u32 = 0x8;
+const BIND_RENDER_TARGET: u32 = 0x20;
+const BIND_DEPTH_STENCIL: u32 = 0x40;
+const BIND_UNORDERED_ACCESS: u32 = 0x80;
+const USAGE_DEFAULT: u32 = 0;
+const USAGE_DYNAMIC: u32 = 2;
+const USAGE_STAGING: u32 = 3;
+const CPU_WRITE: u32 = 0x10000;
+const CPU_READ: u32 = 0x20000;
+const MAP_READ: u32 = 1;
+const MAP_WRITE_DISCARD: u32 = 4;
+const TRIANGLE_LIST: u32 = 4;
+const PATCH_LIST_3: u32 = 35;
+const MISC_BUFFER_STRUCTURED: u32 = 0x40;
+const UAV_FLAG_COUNTER: u32 = 4;
+
+/// Turns the tests' shaders into what d3d11.rs expects from the DXBC
+/// translator. Each is a header, then `---`, then Metal source. The header's
+/// first line is the stage, the function and, for compute shaders, the
+/// thread group size. Each later line is a vertex input (semantic, index
+/// and register), or starts with a word saying what else it sets:
+///
+/// - `buffer Kind N slot`, or `buffer Kind slot` for kinds without a
+///   number, such as `buffer Uav 0 29` or `buffer Params 30`
+/// - `cb slot bytes`, a constant buffer the shader reads
+/// - `extra name`, the `buffer_entry` or `draw_entry`
+/// - `outputs N`, the `output_registers`
+/// - `geometry inputs primitive vertices instances`
+/// - `tessellation domain partitioning primitive inputs outputs max patch`
+fn translator(code: &[u8]) -> Result<Translated, String> {
+    let text = std::str::from_utf8(code).map_err(|e| e.to_string())?;
+    let (header, msl) = text.split_once("\n---\n").ok_or("no header")?;
+    let mut lines = header.lines();
+    let first: Vec<&str> = lines.next().ok_or("empty")?.split_whitespace().collect();
+    let stage = match first[0] {
+        "vertex" => Stage::Vertex,
+        "pixel" => Stage::Pixel,
+        "compute" => Stage::Compute,
+        "geometry" => Stage::Geometry,
+        "hull" => Stage::Hull,
+        "domain" => Stage::Domain,
+        other => return Err(format!("unknown stage {other}")),
+    };
+    let threads = if first.len() == 5 {
+        [first[2].parse().unwrap(), first[3].parse().unwrap(), first[4].parse().unwrap()]
+    } else {
+        [1, 1, 1]
+    };
+    let mut translated = Translated {
+        stage,
+        msl: msl.into(),
+        entry: first[1].into(),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        threads,
+        buffers: Vec::new(),
+        constant_buffers: Vec::new(),
+        buffer_entry: None,
+        draw_entry: None,
+        output_registers: 0,
+        tessellation: None,
+        geometry: None,
+        early_depth: false,
+    };
+    for line in lines {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        let n = |i: usize| -> u32 { parts[i].parse().unwrap() };
+        match parts[0] {
+            "buffer" => {
+                let kind = match parts[1] {
+                    "Resource" => Buffer::Resource(n(2)),
+                    "Uav" => Buffer::Uav(n(2)),
+                    "Counter" => Buffer::Counter(n(2)),
+                    "Sizes" => Buffer::Sizes,
+                    "Params" => Buffer::Params,
+                    "Indices" => Buffer::Indices,
+                    "StageIn" => Buffer::StageIn,
+                    "StageOut" => Buffer::StageOut,
+                    "Patches" => Buffer::Patches,
+                    "TessFactors" => Buffer::TessFactors,
+                    "Counts" => Buffer::Counts,
+                    other => return Err(format!("unknown buffer {other}")),
+                };
+                translated.buffers.push((kind, n(parts.len() - 1)));
+            }
+            "cb" => translated.constant_buffers.push((n(1), n(2))),
+            "extra" if stage == Stage::Vertex => translated.buffer_entry = Some(parts[1].into()),
+            "extra" => translated.draw_entry = Some(parts[1].into()),
+            "outputs" => translated.output_registers = n(1),
+            "geometry" => {
+                translated.geometry = Some(Geometry { input_vertices: n(1), output_primitive: n(2), vertices: n(3), instances: n(4) })
+            }
+            "tessellation" => {
+                translated.tessellation = Some(Tessellation {
+                    domain: n(1),
+                    partitioning: n(2),
+                    output_primitive: n(3),
+                    input_points: n(4),
+                    output_points: n(5),
+                    max_factor: n(6) as f32,
+                    patch_registers: n(7),
+                })
+            }
+            _ => translated.inputs.push(Signature { semantic: parts[0].into(), index: n(1), register: n(2), mask: 15 }),
+        }
+    }
+    Ok(translated)
+}
+
+const COMMON: &str = "#include <metal_stdlib>\nusing namespace metal;\n\
+    struct Out { float4 position [[position]]; float4 color [[user(COLOR0)]]; };\n";
+
+fn vertex_shader() -> Vec<u8> {
+    format!(
+        "vertex vs_main\nPOSITION 0 0\nCOLOR 0 1\n---\n{COMMON}\
+         struct In {{ float4 position [[attribute(0)]]; float4 color [[attribute(1)]]; }};\n\
+         vertex Out vs_main(In input [[stage_in]]) {{ Out o; o.position = input.position; o.color = input.color; return o; }}\n"
+    )
+    .into_bytes()
+}
+
+/// Multiplies the vertex color by constant buffer 0.
+fn tint_shader() -> Vec<u8> {
+    format!(
+        "pixel ps_main\n---\n{COMMON}\
+         fragment float4 ps_main(Out input [[stage_in]], constant float4& tint [[buffer(0)]]) {{ return input.color * tint; }}\n"
+    )
+    .into_bytes()
+}
+
+/// Samples texture 0 at the vertex color's red and green.
+fn texture_shader() -> Vec<u8> {
+    format!(
+        "pixel ps_texture\n---\n{COMMON}\
+         fragment float4 ps_texture(Out input [[stage_in]], texture2d<float> image [[texture(0)]], sampler s [[sampler(0)]]) {{\n\
+         return image.sample(s, input.color.xy); }}\n"
+    )
+    .into_bytes()
+}
+
+/// Writes each pixel's position into UAV 0.
+fn compute_shader() -> Vec<u8> {
+    "compute cs_main 4 4 1\n---\n#include <metal_stdlib>\nusing namespace metal;\n\
+     kernel void cs_main(texture2d<float, access::write> output [[texture(64)]], uint2 id [[thread_position_in_grid]]) {\n\
+     output.write(float4(float(id.x) / 255.0, float(id.y) / 255.0, 1, 1), id); }\n"
+        .as_bytes()
+        .to_vec()
+}
+
+/// Passes the vertex color through.
+fn color_shader() -> Vec<u8> {
+    format!("pixel ps_color\n---\n{COMMON}fragment float4 ps_color(Out input [[stage_in]]) {{ return input.color; }}\n").into_bytes()
+}
+
+/// shaders.rs's `StageParams`, as the shaders below see it.
+const STAGE_PARAMS: &str = "struct StageParams { uint input_stride; uint index_size; uint first; int base_vertex; \
+    uint count; uint vertices; uint instances; uint patch_stride; uint strip; };\n\
+    static inline uint d3d_vertex(constant StageParams& p, const device uchar* indices, uint position) {\n\
+    if (p.index_size == 2u) return uint(int(((const device ushort*)indices)[p.first + position]) + p.base_vertex);\n\
+    if (p.index_size == 4u) return uint(int(((const device uint*)indices)[p.first + position]) + p.base_vertex);\n\
+    return p.first + position; }\n";
+
+/// A vertex shader that can also write its positions to a buffer, for a
+/// hull or geometry shader, as shaders.rs's do.
+fn staged_vertex_shader() -> Vec<u8> {
+    format!(
+        "vertex vs_main\nPOSITION 0 0\nCOLOR 0 1\noutputs 1\nextra vs_buffer\nbuffer Params 30\nbuffer StageOut 29\n---\n{COMMON}{STAGE_PARAMS}\
+         struct In {{ float4 position [[attribute(0)]]; float4 color [[attribute(1)]]; }};\n\
+         vertex Out vs_main(In input [[stage_in]]) {{ Out o; o.position = input.position; o.color = input.color; return o; }}\n\
+         vertex void vs_buffer(In input [[stage_in]], uint vid [[vertex_id]], uint iid [[instance_id]], uint base_instance [[base_instance]],\n\
+             constant StageParams& params [[buffer(30)]], device uint4* stage_out [[buffer(29)]]) {{\n\
+             stage_out[(iid - base_instance) * params.vertices + vid] = as_type<uint4>(input.position); }}\n"
+    )
+    .into_bytes()
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Vertex {
+    position: [f32; 4],
+    color: [f32; 4],
+}
+
+/// Two triangles covering a rectangle in clip space.
+fn quad(left: f32, top: f32, right: f32, bottom: f32, z: f32, color: [f32; 4]) -> Vec<Vertex> {
+    let v = |x, y| Vertex { position: [x, y, z, 1.0], color };
+    vec![v(left, top), v(right, top), v(left, bottom), v(left, bottom), v(right, top), v(right, bottom)]
+}
+
+fn bytes_of<T>(items: &[T]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(items.as_ptr().cast(), std::mem::size_of_val(items)) }
+}
+
+fn guid_of(text: &str) -> [u8; 16] {
+    let hex: String = text.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    let byte = |i: usize| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap();
+    let mut guid = [0u8; 16];
+    for (i, slot) in [3, 2, 1, 0, 5, 4, 7, 6].iter().enumerate() {
+        guid[i] = byte(*slot);
+    }
+    for (i, slot) in guid.iter_mut().enumerate().skip(8) {
+        *slot = byte(i);
+    }
+    guid
+}
+
+/// A device and its immediate context.
+struct Gfx {
+    device: P,
+    context: P,
+}
+
+impl Gfx {
+    fn new() -> Gfx {
+        set_translator(translator);
+        let mut device = null_mut();
+        let mut context = null_mut();
+        let mut level = 0u32;
+        let levels = [0xb000u32, 0xa100, 0xa000];
+        let result = unsafe {
+            D3D11CreateDevice(null_mut(), 1, 0, 0, levels.as_ptr(), 3, 7, &mut device, &mut level, &mut context)
+        };
+        assert_eq!(result, 0);
+        assert_eq!(level, 0xb000);
+        Gfx { device: device.cast(), context: context.cast() }
+    }
+
+    fn buffer(&self, bytes: &[u8], bind: u32, usage: u32, cpu: u32) -> P {
+        let desc = BufferDesc { ByteWidth: bytes.len() as u32, Usage: usage, BindFlags: bind, CPUAccessFlags: cpu, MiscFlags: 0, StructureByteStride: 0 };
+        let init = SubresourceData { pSysMem: bytes.as_ptr().cast(), SysMemPitch: 0, SysMemSlicePitch: 0 };
+        let mut out = null_mut();
+        let result = unsafe { call!(self.device, DEV_CREATE_BUFFER, &desc => *const BufferDesc, &init => *const SubresourceData, &mut out => *mut P; i32) };
+        assert_eq!(result, 0);
+        out
+    }
+
+    fn buffer_desc(&self, desc: BufferDesc, bytes: &[u8]) -> P {
+        let init = SubresourceData { pSysMem: bytes.as_ptr().cast(), SysMemPitch: 0, SysMemSlicePitch: 0 };
+        let mut out = null_mut();
+        let result = unsafe { call!(self.device, DEV_CREATE_BUFFER, &desc => *const BufferDesc, &init => *const SubresourceData, &mut out => *mut P; i32) };
+        assert_eq!(result, 0);
+        out
+    }
+
+    /// Reads back a buffer's first `size` bytes as `u32`s.
+    fn read_buffer(&self, buffer: P, size: u32) -> Vec<u32> {
+        let desc = BufferDesc { ByteWidth: size, Usage: USAGE_STAGING, BindFlags: 0, CPUAccessFlags: CPU_READ, MiscFlags: 0, StructureByteStride: 0 };
+        let staging = self.buffer_desc(desc, &vec![0; size as usize]);
+        unsafe {
+            let region = Box3 { left: 0, top: 0, front: 0, right: size, bottom: 1, back: 1 };
+            call!(self.context, CTX_COPY_SUBRESOURCE_REGION, staging => P, 0u32 => u32, 0u32 => u32, 0u32 => u32, 0u32 => u32,
+                buffer => P, 0u32 => u32, &region => *const Box3; ());
+            let mut mapped = MappedSubresource { pData: null_mut(), RowPitch: 0, DepthPitch: 0 };
+            let result = call!(self.context, CTX_MAP, staging => P, 0u32 => u32, MAP_READ => u32, 0u32 => u32, &mut mapped => *mut MappedSubresource; i32);
+            assert_eq!(result, 0, "Map");
+            let values = std::slice::from_raw_parts(mapped.pData.cast::<u32>(), size as usize / 4).to_vec();
+            call!(self.context, CTX_UNMAP, staging => P, 0u32 => u32; ());
+            release(staging);
+            values
+        }
+    }
+
+    fn texture(&self, desc: Texture2DDesc, init: &[SubresourceData]) -> P {
+        let mut out = null_mut();
+        let init = if init.is_empty() { null() } else { init.as_ptr() };
+        let result = unsafe { call!(self.device, DEV_CREATE_TEXTURE2D, &desc => *const Texture2DDesc, init => *const SubresourceData, &mut out => *mut P; i32) };
+        assert_eq!(result, 0, "CreateTexture2D");
+        out
+    }
+
+    fn target(&self, width: u32, height: u32, format: u32) -> (P, P) {
+        let texture = self.texture(tex_desc(width, height, format, BIND_RENDER_TARGET | BIND_SHADER_RESOURCE, USAGE_DEFAULT, 0), &[]);
+        let mut view = null_mut();
+        let result = unsafe { call!(self.device, DEV_CREATE_RTV, texture => P, null::<c_void>() => *const c_void, &mut view => *mut P; i32) };
+        assert_eq!(result, 0);
+        (texture, view)
+    }
+
+    /// Reads back a 2D texture's first subresource, rows packed together.
+    fn read(&self, texture: P, width: u32, height: u32, format: u32, pixel_bytes: usize) -> Vec<u8> {
+        self.read_sub(texture, 0, width, height, format, pixel_bytes, 1)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_sub(&self, texture: P, sub: u32, width: u32, height: u32, format: u32, pixel_bytes: usize, mips: u32) -> Vec<u8> {
+        unsafe {
+            let mut desc = tex_desc(width, height, format, 0, USAGE_STAGING, CPU_READ);
+            desc.MipLevels = mips;
+            let staging = self.texture(desc, &[]);
+            if mips == 1 && sub == 0 {
+                call!(self.context, CTX_COPY_RESOURCE, staging => P, texture => P; ());
+            } else {
+                call!(self.context, CTX_COPY_SUBRESOURCE_REGION, staging => P, 0u32 => u32, 0u32 => u32, 0u32 => u32, 0u32 => u32,
+                    texture => P, sub => u32, null::<Box3>() => *const Box3; ());
+            }
+            let mut mapped = MappedSubresource { pData: null_mut(), RowPitch: 0, DepthPitch: 0 };
+            let result = call!(self.context, CTX_MAP, staging => P, 0u32 => u32, MAP_READ => u32, 0u32 => u32, &mut mapped => *mut MappedSubresource; i32);
+            assert_eq!(result, 0, "Map");
+            let row = width as usize * pixel_bytes;
+            let mut pixels = Vec::new();
+            for y in 0..height as usize {
+                let start = mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize);
+                pixels.extend_from_slice(std::slice::from_raw_parts(start, row));
+            }
+            call!(self.context, CTX_UNMAP, staging => P, 0u32 => u32; ());
+            release(staging);
+            pixels
+        }
+    }
+
+    fn shader(&self, method: usize, code: &[u8]) -> P {
+        let mut out = null_mut();
+        let result = unsafe { call!(self.device, method, code.as_ptr() => *const u8, code.len() => usize, null_mut::<c_void>() => P, &mut out => *mut P; i32) };
+        assert_eq!(result, 0);
+        out
+    }
+
+    /// Sets up the vertex shader, input layout and vertex buffer for `vertices`.
+    fn geometry(&self, context: P, vertices: &[Vertex]) -> Vec<P> {
+        self.geometry_with(context, vertices, &vertex_shader())
+    }
+
+    /// The same with another vertex shader, which reads the same inputs.
+    fn geometry_with(&self, context: P, vertices: &[Vertex], vs_code: &[u8]) -> Vec<P> {
+        unsafe {
+            let vs = self.shader(DEV_CREATE_VERTEX_SHADER, vs_code);
+            let elements = [
+                InputElementDesc { SemanticName: c"POSITION".as_ptr(), SemanticIndex: 0, Format: R32G32B32A32_FLOAT, InputSlot: 0, AlignedByteOffset: 0, InputSlotClass: 0, InstanceDataStepRate: 0 },
+                InputElementDesc { SemanticName: c"color".as_ptr(), SemanticIndex: 0, Format: R32G32B32A32_FLOAT, InputSlot: 0, AlignedByteOffset: u32::MAX, InputSlotClass: 0, InstanceDataStepRate: 0 },
+            ];
+            let mut layout = null_mut();
+            let result = call!(self.device, DEV_CREATE_INPUT_LAYOUT, elements.as_ptr() => *const InputElementDesc, 2u32 => u32,
+                vs_code.as_ptr() => *const u8, vs_code.len() => usize, &mut layout => *mut P; i32);
+            assert_eq!(result, 0);
+            let vb = self.buffer(bytes_of(vertices), BIND_VERTEX_BUFFER, USAGE_DEFAULT, 0);
+            let stride = size_of::<Vertex>() as u32;
+            let offset = 0u32;
+            call!(context, CTX_VS_SET_SHADER, vs => P, null::<P>() => *const P, 0u32 => u32; ());
+            call!(context, CTX_IA_SET_INPUT_LAYOUT, layout => P; ());
+            call!(context, CTX_IA_SET_VERTEX_BUFFERS, 0u32 => u32, 1u32 => u32, &vb => *const P, &stride => *const u32, &offset => *const u32; ());
+            call!(context, CTX_IA_SET_PRIMITIVE_TOPOLOGY, TRIANGLE_LIST => u32; ());
+            vec![vs, layout, vb]
+        }
+    }
+
+    fn viewport(&self, context: P, width: u32, height: u32) {
+        let viewport = Viewport { TopLeftX: 0.0, TopLeftY: 0.0, Width: width as f32, Height: height as f32, MinDepth: 0.0, MaxDepth: 1.0 };
+        unsafe { call!(context, CTX_RS_SET_VIEWPORTS, 1u32 => u32, &viewport => *const Viewport; ()) };
+    }
+}
+
+fn tex_desc(width: u32, height: u32, format: u32, bind: u32, usage: u32, cpu: u32) -> Texture2DDesc {
+    Texture2DDesc {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: format,
+        SampleCount: 1,
+        SampleQuality: 0,
+        Usage: usage,
+        BindFlags: bind,
+        CPUAccessFlags: cpu,
+        MiscFlags: 0,
+    }
+}
+
+fn release(object: P) -> u32 {
+    unsafe { call!(object, RELEASE; u32) }
+}
+
+fn pixel(pixels: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+    let i = (y * width + x) as usize * 4;
+    [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+}
+
+#[test]
+fn structs_match_windows_sizes() {
+    assert_eq!(size_of::<BufferDesc>(), 24);
+    assert_eq!(size_of::<SubresourceData>(), 16);
+    assert_eq!(size_of::<Texture1DDesc>(), 32);
+    assert_eq!(size_of::<Texture2DDesc>(), 44);
+    assert_eq!(size_of::<Texture3DDesc>(), 36);
+    assert_eq!(size_of::<Box3>(), 24);
+    assert_eq!(size_of::<MappedSubresource>(), 16);
+    assert_eq!(size_of::<BlendDesc>(), 264);
+    assert_eq!(size_of::<DepthStencilDesc>(), 52);
+    assert_eq!(size_of::<RasterizerDesc>(), 40);
+    assert_eq!(size_of::<SamplerDesc>(), 52);
+    assert_eq!(size_of::<InputElementDesc>(), 32);
+    assert_eq!(size_of::<Viewport>(), 24);
+    assert_eq!(size_of::<Rect>(), 16);
+    assert_eq!(size_of::<ModeDesc>(), 28);
+    assert_eq!(size_of::<SwapChainDesc>(), 72);
+    assert_eq!(size_of::<AdapterDesc1>(), 312);
+    assert_eq!(size_of::<OutputDesc>(), 96);
+}
+
+#[test]
+fn interface_ids_match_the_headers() {
+    let known = [
+        (IID_D3D11_DEVICE, "db6f6ddb-ac77-4e88-8253-819df9bbf140"),
+        (IID_D3D11_DEVICE_CONTEXT, "c0bfa96c-e089-44fb-8eaf-26f8796190da"),
+        (IID_D3D11_TEXTURE2D, "6f15aaf2-d208-4e89-9ab4-489535d34f9c"),
+        (IID_D3D11_TEXTURE3D, "037e866e-f56d-4357-a8af-9dabbe6e250e"),
+        (IID_D3D11_TEXTURE1D, "f8fb5c27-c6b3-4f75-a4c8-439af2ef564c"),
+        (IID_D3D11_BUFFER, "48570b85-d1ee-4fcd-a250-eb350722b037"),
+        (IID_D3D11_RESOURCE, "dc8e63f3-d12b-4952-b47b-5e45026a862d"),
+        (IID_DXGI_FACTORY, "7b7166ec-21c7-44ae-b21a-c9ae321ae369"),
+        (IID_DXGI_FACTORY1, "770aae78-f26f-4dba-a829-253c83d1b387"),
+        (IID_DXGI_DEVICE, "54ec77fa-1377-44e6-8c32-88fd5f44c84c"),
+        (IID_DXGI_DEVICE1, "77db970f-6276-48ba-ba28-070143b4392c"),
+        (IID_DXGI_ADAPTER1, "29038f61-3839-4626-91fd-086879011a05"),
+        (IID_DXGI_SWAP_CHAIN, "310d36a0-d2e7-4c0a-aa04-6a9d23b8886a"),
+        (IID_IUNKNOWN, "00000000-0000-0000-c000-000000000046"),
+    ];
+    for (iid, text) in known {
+        assert_eq!(iid, guid_of(text), "{text}");
+    }
+}
+
+#[test]
+fn exports_what_the_game_imports() {
+    let exports = d3d11::exports();
+    for (dll, name) in [
+        ("d3d11.dll", "D3D11CreateDevice"),
+        ("dxgi.dll", "CreateDXGIFactory"),
+        ("dxgi.dll", "CreateDXGIFactory1"),
+        ("d3d9.dll", "D3DPERF_SetOptions"),
+    ] {
+        let export = exports.iter().find(|e| e.dll == dll && e.name == name).unwrap_or_else(|| panic!("{dll}!{name}"));
+        assert_ne!(export.address, 0);
+    }
+}
+
+#[test]
+fn makes_a_device_and_finds_its_adapter_and_display() {
+    let gfx = Gfx::new();
+    unsafe {
+        assert_eq!(call!(gfx.device, DEV_GET_FEATURE_LEVEL; u32), 0xb000);
+        assert_eq!(call!(gfx.context, CTX_GET_TYPE; u32), 0);
+        let mut context = null_mut();
+        call!(gfx.device, DEV_GET_IMMEDIATE_CONTEXT, &mut context => *mut P; ());
+        assert_eq!(context, gfx.context);
+        release(context);
+
+        // The game's path: device -> IDXGIDevice1 -> adapter -> factory.
+        let mut dxgi = null_mut();
+        assert_eq!(call!(gfx.device, QUERY_INTERFACE, &IID_DXGI_DEVICE1 => *const [u8; 16], &mut dxgi => *mut P; i32), 0);
+        let mut back = null_mut();
+        assert_eq!(call!(dxgi, QUERY_INTERFACE, &IID_IUNKNOWN => *const [u8; 16], &mut back => *mut P; i32), 0);
+        assert_eq!(back, gfx.device, "IUnknown is the same object");
+        release(back);
+        assert_eq!(call!(dxgi, DXGI_DEVICE_SET_MAXIMUM_FRAME_LATENCY, 2u32 => u32; i32), 0);
+        let mut latency = 0u32;
+        call!(dxgi, DXGI_DEVICE_GET_MAXIMUM_FRAME_LATENCY, &mut latency => *mut u32; i32);
+        assert_eq!(latency, 2);
+        let mut adapter = null_mut();
+        assert_eq!(call!(dxgi, DXGI_DEVICE_GET_ADAPTER, &mut adapter => *mut P; i32), 0);
+        let mut factory = null_mut();
+        assert_eq!(call!(adapter, DXGI_GET_PARENT, &IID_DXGI_FACTORY1 => *const [u8; 16], &mut factory => *mut P; i32), 0);
+        assert_eq!(call!(factory, FACTORY_IS_CURRENT; i32), 1);
+
+        let mut desc: AdapterDesc1 = std::mem::zeroed();
+        assert_eq!(call!(adapter, ADAPTER_GET_DESC1, &mut desc => *mut AdapterDesc1; i32), 0);
+        let name = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_string();
+        assert!(!name.is_empty());
+        assert!(desc.DedicatedVideoMemory > 0);
+
+        let mut output = null_mut();
+        assert_eq!(call!(adapter, ADAPTER_ENUM_OUTPUTS, 0u32 => u32, &mut output => *mut P; i32), 0);
+        let mut none = null_mut();
+        assert_ne!(call!(adapter, ADAPTER_ENUM_OUTPUTS, 1u32 => u32, &mut none => *mut P; i32), 0);
+        let mut output_desc: OutputDesc = std::mem::zeroed();
+        assert_eq!(call!(output, OUTPUT_GET_DESC, &mut output_desc => *mut OutputDesc; i32), 0);
+        assert!(output_desc.DesktopCoordinates[2] > 0);
+        let mut count = 0u32;
+        assert_eq!(call!(output, OUTPUT_GET_DISPLAY_MODE_LIST, RGBA8 => u32, 0u32 => u32, &mut count => *mut u32, null_mut::<ModeDesc>() => *mut ModeDesc; i32), 0);
+        assert!(count > 0);
+        let mut modes = vec![ModeDesc::default(); count as usize];
+        assert_eq!(call!(output, OUTPUT_GET_DISPLAY_MODE_LIST, RGBA8 => u32, 0u32 => u32, &mut count => *mut u32, modes.as_mut_ptr() => *mut ModeDesc; i32), 0);
+        assert!(modes.iter().all(|m| m.Width > 0 && m.Height > 0 && m.Format == RGBA8));
+        let want = ModeDesc { Width: 1280, Height: 720, RefreshNumerator: 60, RefreshDenominator: 1, Format: RGBA8, ..ModeDesc::default() };
+        let mut closest = ModeDesc::default();
+        assert_eq!(call!(output, OUTPUT_FIND_CLOSEST_MATCHING_MODE, &want => *const ModeDesc, &mut closest => *mut ModeDesc, null_mut::<c_void>() => P; i32), 0);
+        assert!(closest.Width > 0);
+
+        for object in [output, factory, adapter, dxgi] {
+            release(object);
+        }
+    }
+}
+
+#[test]
+fn factory_lists_one_adapter() {
+    unsafe {
+        let mut factory = null_mut();
+        assert_eq!(CreateDXGIFactory1(&IID_DXGI_FACTORY1, &mut factory), 0);
+        let mut adapter = null_mut();
+        assert_eq!(call!(factory, FACTORY_ENUM_ADAPTERS1, 0u32 => u32, &mut adapter => *mut P; i32), 0);
+        let mut second = null_mut();
+        assert_eq!(call!(factory, FACTORY_ENUM_ADAPTERS, 1u32 => u32, &mut second => *mut P; i32), 0x887A0002u32 as i32);
+        // The game may make its device on the adapter it found.
+        let mut device = null_mut();
+        let mut context = null_mut();
+        assert_eq!(D3D11CreateDevice(adapter.cast(), 0, 0, 0, null(), 0, 7, &mut device, null_mut(), &mut context), 0);
+        let mut wrong = null_mut();
+        assert_eq!(CreateDXGIFactory(&IID_D3D11_DEVICE, &mut wrong), 0x80004002u32 as i32);
+        for object in [context.cast(), device.cast(), adapter, factory] {
+            release(object);
+        }
+    }
+}
+
+#[test]
+fn checks_formats_and_features() {
+    let gfx = Gfx::new();
+    unsafe {
+        let mut support = 0u32;
+        assert_eq!(call!(gfx.device, DEV_CHECK_FORMAT_SUPPORT, RGBA8 => u32, &mut support => *mut u32; i32), 0);
+        assert_ne!(support & 0x4000, 0, "render target");
+        assert_ne!(support & 0x20, 0, "texture 2D");
+        assert_eq!(call!(gfx.device, DEV_CHECK_FORMAT_SUPPORT, D24_UNORM_S8_UINT => u32, &mut support => *mut u32; i32), 0);
+        assert_ne!(support & 0x10000, 0, "depth stencil");
+        let mut levels = 0u32;
+        call!(gfx.device, DEV_CHECK_MULTISAMPLE_QUALITY_LEVELS, RGBA8 => u32, 4u32 => u32, &mut levels => *mut u32; i32);
+        assert_eq!(levels, 1);
+        let mut threading = [7u32; 2];
+        assert_eq!(call!(gfx.device, DEV_CHECK_FEATURE_SUPPORT, 0u32 => u32, threading.as_mut_ptr() => *mut u32, 8u32 => u32; i32), 0);
+        assert_eq!(threading, [1, 0]);
+    }
+}
+
+#[test]
+fn buffers_update_copy_and_read_back() {
+    let gfx = Gfx::new();
+    unsafe {
+        let data: Vec<u8> = (0..64).collect();
+        let buffer = gfx.buffer(&data, BIND_VERTEX_BUFFER, USAGE_DEFAULT, 0);
+        let mut desc = BufferDesc::default();
+        call!(buffer, RESOURCE_GET_DESC, &mut desc => *mut BufferDesc; ());
+        assert_eq!(desc.ByteWidth, 64);
+        let mut dim = 0u32;
+        call!(buffer, RESOURCE_GET_TYPE, &mut dim => *mut u32; ());
+        assert_eq!(dim, 1);
+
+        let patch = [0xAAu8; 8];
+        let region = Box3 { left: 8, top: 0, front: 0, right: 16, bottom: 1, back: 1 };
+        call!(gfx.context, CTX_UPDATE_SUBRESOURCE, buffer => P, 0u32 => u32, &region => *const Box3, patch.as_ptr() => *const u8, 0u32 => u32, 0u32 => u32; ());
+
+        let staging = gfx.buffer(&[0u8; 64], 0, USAGE_STAGING, CPU_READ);
+        let from = Box3 { left: 4, top: 0, front: 0, right: 20, bottom: 1, back: 1 };
+        call!(gfx.context, CTX_COPY_SUBRESOURCE_REGION, staging => P, 0u32 => u32, 32u32 => u32, 0u32 => u32, 0u32 => u32,
+            buffer => P, 0u32 => u32, &from => *const Box3; ());
+        let mut mapped = MappedSubresource { pData: null_mut(), RowPitch: 0, DepthPitch: 0 };
+        assert_eq!(call!(gfx.context, CTX_MAP, staging => P, 0u32 => u32, MAP_READ => u32, 0u32 => u32, &mut mapped => *mut MappedSubresource; i32), 0);
+        let read = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), 64);
+        let mut want = data[4..20].to_vec();
+        want[4..12].fill(0xAA);
+        assert_eq!(&read[32..48], &want[..]);
+        assert_eq!(&read[..32], &[0u8; 32]);
+        call!(gfx.context, CTX_UNMAP, staging => P, 0u32 => u32; ());
+        release(staging);
+        assert_eq!(release(buffer), 0);
+    }
+}
+
+#[test]
+fn textures_upload_and_read_back() {
+    let gfx = Gfx::new();
+    let (width, height) = (5u32, 3u32);
+    // Rows with padding the texture must skip.
+    let pitch = 32usize;
+    let mut data = vec![0xEEu8; pitch * height as usize];
+    for y in 0..height as usize {
+        for x in 0..width as usize {
+            data[y * pitch + x * 4..y * pitch + x * 4 + 4].copy_from_slice(&[x as u8, y as u8, 7, 255]);
+        }
+    }
+    let init = [SubresourceData { pSysMem: data.as_ptr().cast(), SysMemPitch: pitch as u32, SysMemSlicePitch: 0 }];
+    let texture = gfx.texture(tex_desc(width, height, RGBA8, BIND_SHADER_RESOURCE, USAGE_DEFAULT, 0), &init);
+    let pixels = gfx.read(texture, width, height, RGBA8, 4);
+    for y in 0..height {
+        for x in 0..width {
+            assert_eq!(pixel(&pixels, width, x, y), [x as u8, y as u8, 7, 255]);
+        }
+    }
+    // Change one pixel with UpdateSubresource.
+    let region = Box3 { left: 2, top: 1, front: 0, right: 3, bottom: 2, back: 1 };
+    let red = [255u8, 0, 0, 255];
+    unsafe {
+        call!(gfx.context, CTX_UPDATE_SUBRESOURCE, texture => P, 0u32 => u32, &region => *const Box3, red.as_ptr() => *const u8, 4u32 => u32, 4u32 => u32; ());
+    }
+    let pixels = gfx.read(texture, width, height, RGBA8, 4);
+    assert_eq!(pixel(&pixels, width, 2, 1), red);
+    assert_eq!(pixel(&pixels, width, 1, 1), [1, 1, 7, 255]);
+}
+
+#[test]
+fn clears_color_and_depth() {
+    let gfx = Gfx::new();
+    unsafe {
+        let (texture, view) = gfx.target(8, 8, BGRA8);
+        let color = [1.0f32, 0.5, 0.0, 1.0];
+        call!(gfx.context, CTX_CLEAR_RENDER_TARGET_VIEW, view => P, &color => *const [f32; 4]; ());
+        let pixels = gfx.read(texture, 8, 8, BGRA8, 4);
+        assert_eq!(pixel(&pixels, 8, 3, 3), [0, 128, 255, 255]);
+
+        for (format, check) in [(D32_FLOAT, 0u8), (D24_UNORM_S8_UINT, 1)] {
+            let depth = gfx.texture(tex_desc(4, 4, format, BIND_DEPTH_STENCIL, USAGE_DEFAULT, 0), &[]);
+            let mut dsv = null_mut();
+            assert_eq!(call!(gfx.device, DEV_CREATE_DSV, depth => P, null::<c_void>() => *const c_void, &mut dsv => *mut P; i32), 0);
+            call!(gfx.context, CTX_CLEAR_DEPTH_STENCIL_VIEW, dsv => P, 3u32 => u32, 0.25f32 => f32, 9u8 => u8; ());
+            let pixels = gfx.read(depth, 4, 4, format, 4);
+            let value = u32::from_le_bytes([pixels[0], pixels[1], pixels[2], pixels[3]]);
+            if check == 0 {
+                assert_eq!(f32::from_bits(value), 0.25);
+            } else {
+                let unorm = value & 0xffffff;
+                assert!((unorm as f32 / 16777215.0 - 0.25).abs() < 1e-4, "{unorm:x}");
+            }
+            release(dsv);
+            release(depth);
+        }
+        release(view);
+        release(texture);
+    }
+}
+
+#[test]
+fn draws_with_constant_buffers_discarded_between_draws() {
+    let gfx = Gfx::new();
+    unsafe {
+        let (texture, view) = gfx.target(16, 16, RGBA8);
+        let white = [1.0f32; 4];
+        let mut vertices = quad(-1.0, 1.0, 0.0, -1.0, 0.5, white);
+        vertices.extend(quad(0.0, 1.0, 1.0, -1.0, 0.5, white));
+        let objects = gfx.geometry(gfx.context, &vertices);
+        let ps = gfx.shader(DEV_CREATE_PIXEL_SHADER, &tint_shader());
+        let cb = gfx.buffer(&[0u8; 16], BIND_CONSTANT_BUFFER, USAGE_DYNAMIC, CPU_WRITE);
+        call!(gfx.context, CTX_PS_SET_SHADER, ps => P, null::<P>() => *const P, 0u32 => u32; ());
+        call!(gfx.context, CTX_PS_SET_CONSTANT_BUFFERS, 0u32 => u32, 1u32 => u32, &cb => *const P; ());
+        call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &view => *const P, null_mut::<c_void>() => P; ());
+        gfx.viewport(gfx.context, 16, 16);
+        let black = [0.0f32, 0.0, 0.0, 1.0];
+        call!(gfx.context, CTX_CLEAR_RENDER_TARGET_VIEW, view => P, &black => *const [f32; 4]; ());
+        for (i, tint) in [[1.0f32, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]].iter().enumerate() {
+            let mut mapped = MappedSubresource { pData: null_mut(), RowPitch: 0, DepthPitch: 0 };
+            assert_eq!(call!(gfx.context, CTX_MAP, cb => P, 0u32 => u32, MAP_WRITE_DISCARD => u32, 0u32 => u32, &mut mapped => *mut MappedSubresource; i32), 0);
+            std::ptr::copy_nonoverlapping(tint.as_ptr(), mapped.pData.cast::<f32>(), 4);
+            call!(gfx.context, CTX_UNMAP, cb => P, 0u32 => u32; ());
+            call!(gfx.context, CTX_DRAW, 6u32 => u32, (i * 6) as u32 => u32; ());
+        }
+        let pixels = gfx.read(texture, 16, 16, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 16, 3, 8), [255, 0, 0, 255], "left half");
+        assert_eq!(pixel(&pixels, 16, 12, 8), [0, 255, 0, 255], "right half");
+
+        // The getters return what was bound.
+        let mut bound = null_mut();
+        call!(gfx.context, CTX_VS_GET_CONSTANT_BUFFERS, 0u32 => u32, 1u32 => u32, &mut bound => *mut P; ());
+        assert!(bound.is_null());
+        let mut shader = null_mut();
+        call!(gfx.context, CTX_PS_GET_SHADER, &mut shader => *mut P, null_mut::<P>() => *mut P, null_mut::<u32>() => *mut u32; ());
+        assert_eq!(shader, ps);
+        release(shader);
+        let mut targets = [null_mut(); 2];
+        let mut dsv = null_mut();
+        call!(gfx.context, CTX_OM_GET_RENDER_TARGETS, 2u32 => u32, targets.as_mut_ptr() => *mut P, &mut dsv => *mut P; ());
+        assert_eq!(targets, [view, null_mut()]);
+        assert!(dsv.is_null());
+        release(targets[0]);
+        let mut count = 0u32;
+        call!(gfx.context, CTX_RS_GET_VIEWPORTS, &mut count => *mut u32, null_mut::<Viewport>() => *mut Viewport; ());
+        assert_eq!(count, 1);
+        call!(gfx.context, CTX_CLEAR_STATE; ());
+        call!(gfx.context, CTX_PS_GET_SHADER, &mut shader => *mut P, null_mut::<P>() => *mut P, null_mut::<u32>() => *mut u32; ());
+        assert!(shader.is_null());
+        for object in objects.into_iter().chain([ps, cb, view, texture]) {
+            release(object);
+        }
+    }
+}
+
+#[test]
+fn indexed_draws_depth_test_blend_and_scissor() {
+    let gfx = Gfx::new();
+    unsafe {
+        let (texture, view) = gfx.target(16, 16, RGBA8);
+        let depth = gfx.texture(tex_desc(16, 16, D24_UNORM_S8_UINT, BIND_DEPTH_STENCIL, USAGE_DEFAULT, 0), &[]);
+        let mut dsv = null_mut();
+        assert_eq!(call!(gfx.device, DEV_CREATE_DSV, depth => P, null::<c_void>() => *const c_void, &mut dsv => *mut P; i32), 0);
+        // A near green quad on the left, then a far red one over everything.
+        let near = quad(-1.0, 1.0, 0.0, -1.0, 0.2, [0.0, 1.0, 0.0, 1.0]);
+        let far = quad(-1.0, 1.0, 1.0, -1.0, 0.8, [1.0, 0.0, 0.0, 1.0]);
+        let corners = |q: &[Vertex]| [q[0], q[1], q[2], q[5]];
+        let vertices: Vec<Vertex> = [corners(&near), corners(&far)].concat();
+        let objects = gfx.geometry(gfx.context, &vertices);
+        let indices: [u16; 12] = [0, 1, 2, 2, 1, 3, 0, 1, 2, 2, 1, 3];
+        let ib = gfx.buffer(bytes_of(&indices), BIND_INDEX_BUFFER, USAGE_DEFAULT, 0);
+        call!(gfx.context, CTX_IA_SET_INDEX_BUFFER, ib => P, R16_UINT => u32, 0u32 => u32; ());
+        let ps = gfx.shader(DEV_CREATE_PIXEL_SHADER, &tint_shader());
+        let cb = gfx.buffer(bytes_of(&[1.0f32; 4]), BIND_CONSTANT_BUFFER, USAGE_DEFAULT, 0);
+        call!(gfx.context, CTX_PS_SET_SHADER, ps => P, null::<P>() => *const P, 0u32 => u32; ());
+        call!(gfx.context, CTX_PS_SET_CONSTANT_BUFFERS, 0u32 => u32, 1u32 => u32, &cb => *const P; ());
+        let rs_desc = RasterizerDesc { FillMode: 3, CullMode: 1, DepthClipEnable: 1, ScissorEnable: 1, ..RasterizerDesc::default() };
+        let mut rs = null_mut();
+        assert_eq!(call!(gfx.device, DEV_CREATE_RASTERIZER_STATE, &rs_desc => *const RasterizerDesc, &mut rs => *mut P; i32), 0);
+        call!(gfx.context, CTX_RS_SET_STATE, rs => P; ());
+        // Leave the bottom row of pixels out.
+        let scissor = Rect { left: 0, top: 0, right: 16, bottom: 15 };
+        call!(gfx.context, CTX_RS_SET_SCISSOR_RECTS, 1u32 => u32, &scissor => *const Rect; ());
+        call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &view => *const P, dsv => P; ());
+        gfx.viewport(gfx.context, 16, 16);
+        let blue = [0.0f32, 0.0, 1.0, 1.0];
+        call!(gfx.context, CTX_CLEAR_RENDER_TARGET_VIEW, view => P, &blue => *const [f32; 4]; ());
+        call!(gfx.context, CTX_CLEAR_DEPTH_STENCIL_VIEW, dsv => P, 1u32 => u32, 1.0f32 => f32, 0u8 => u8; ());
+        call!(gfx.context, CTX_DRAW_INDEXED, 6u32 => u32, 0u32 => u32, 0i32 => i32; ());
+        call!(gfx.context, CTX_DRAW_INDEXED, 6u32 => u32, 6u32 => u32, 4i32 => i32; ());
+        let pixels = gfx.read(texture, 16, 16, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 16, 4, 8), [0, 255, 0, 255], "the near quad stays in front");
+        assert_eq!(pixel(&pixels, 16, 12, 8), [255, 0, 0, 255], "the far quad fills the rest");
+        assert_eq!(pixel(&pixels, 16, 12, 15), [0, 0, 255, 255], "the scissor keeps the clear");
+
+        // Additive blending adds red to the green.
+        let mut blend_desc = BlendDesc::default();
+        blend_desc.RenderTarget[0] = RenderTargetBlendDesc {
+            BlendEnable: 1,
+            SrcBlend: 2,
+            DestBlend: 2,
+            BlendOp: 1,
+            SrcBlendAlpha: 2,
+            DestBlendAlpha: 2,
+            BlendOpAlpha: 1,
+            RenderTargetWriteMask: 0xf,
+        };
+        let mut blend = null_mut();
+        assert_eq!(call!(gfx.device, DEV_CREATE_BLEND_STATE, &blend_desc => *const BlendDesc, &mut blend => *mut P; i32), 0);
+        let ds_desc = DepthStencilDesc { DepthEnable: 0, DepthWriteMask: 0, DepthFunc: 8, ..DepthStencilDesc::default() };
+        let mut ds = null_mut();
+        assert_eq!(call!(gfx.device, DEV_CREATE_DEPTH_STENCIL_STATE, &ds_desc => *const DepthStencilDesc, &mut ds => *mut P; i32), 0);
+        call!(gfx.context, CTX_OM_SET_BLEND_STATE, blend => P, null::<[f32; 4]>() => *const [f32; 4], u32::MAX => u32; ());
+        call!(gfx.context, CTX_OM_SET_DEPTH_STENCIL_STATE, ds => P, 0u32 => u32; ());
+        call!(gfx.context, CTX_DRAW_INDEXED, 6u32 => u32, 6u32 => u32, 4i32 => i32; ());
+        let pixels = gfx.read(texture, 16, 16, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 16, 4, 8), [255, 255, 0, 255]);
+        for object in objects.into_iter().chain([ib, ps, cb, rs, blend, ds, dsv, depth, view, texture]) {
+            release(object);
+        }
+    }
+}
+
+#[test]
+fn samples_textures_and_makes_mipmaps() {
+    let gfx = Gfx::new();
+    unsafe {
+        // A 4x4 texture: left half red, right half blue, with 3 mip levels.
+        let mut data = [0u8; 4 * 4 * 4];
+        for y in 0..4 {
+            for x in 0..4 {
+                let color = if x < 2 { [255, 0, 0, 255] } else { [0, 0, 255, 255] };
+                data[(y * 4 + x) * 4..(y * 4 + x) * 4 + 4].copy_from_slice(&color);
+            }
+        }
+        let mut desc = tex_desc(4, 4, RGBA8, BIND_SHADER_RESOURCE | BIND_RENDER_TARGET, USAGE_DEFAULT, 0);
+        desc.MipLevels = 0;
+        desc.MiscFlags = 1;
+        let init: Vec<SubresourceData> = (0..3).map(|_| SubresourceData { pSysMem: data.as_ptr().cast(), SysMemPitch: 16, SysMemSlicePitch: 0 }).collect();
+        let image = gfx.texture(desc, &init);
+        let mut got = Texture2DDesc::default();
+        call!(image, RESOURCE_GET_DESC, &mut got => *mut Texture2DDesc; ());
+        assert_eq!(got.MipLevels, 3);
+        let mut srv = null_mut();
+        assert_eq!(call!(gfx.device, DEV_CREATE_SRV, image => P, null::<c_void>() => *const c_void, &mut srv => *mut P; i32), 0);
+        let mut resource = null_mut();
+        call!(srv, VIEW_GET_RESOURCE, &mut resource => *mut P; ());
+        assert_eq!(resource, image);
+        release(resource);
+        call!(gfx.context, CTX_GENERATE_MIPS, srv => P; ());
+        let smallest = gfx.read_sub(image, 2, 1, 1, RGBA8, 4, 3);
+        assert!((smallest[0] as i32 - 128).abs() <= 2 && (smallest[2] as i32 - 128).abs() <= 2, "{smallest:?}");
+
+        let sampler_desc = SamplerDesc { Filter: 0, AddressU: 3, AddressV: 3, AddressW: 3, MaxAnisotropy: 1, ComparisonFunc: 1, MaxLOD: 0.0, ..SamplerDesc::default() };
+        let mut sampler = null_mut();
+        assert_eq!(call!(gfx.device, DEV_CREATE_SAMPLER_STATE, &sampler_desc => *const SamplerDesc, &mut sampler => *mut P; i32), 0);
+        let (texture, view) = gfx.target(8, 8, RGBA8);
+        // Each quad samples the texture at the coordinate in its color.
+        let mut vertices = quad(-1.0, 1.0, 0.0, -1.0, 0.0, [0.1, 0.5, 0.0, 1.0]);
+        vertices.extend(quad(0.0, 1.0, 1.0, -1.0, 0.0, [0.9, 0.5, 0.0, 1.0]));
+        let objects = gfx.geometry(gfx.context, &vertices);
+        let ps = gfx.shader(DEV_CREATE_PIXEL_SHADER, &texture_shader());
+        call!(gfx.context, CTX_PS_SET_SHADER, ps => P, null::<P>() => *const P, 0u32 => u32; ());
+        call!(gfx.context, CTX_PS_SET_SHADER_RESOURCES, 0u32 => u32, 1u32 => u32, &srv => *const P; ());
+        call!(gfx.context, CTX_PS_SET_SAMPLERS, 0u32 => u32, 1u32 => u32, &sampler => *const P; ());
+        call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &view => *const P, null_mut::<c_void>() => P; ());
+        gfx.viewport(gfx.context, 8, 8);
+        call!(gfx.context, CTX_DRAW, 12u32 => u32, 0u32 => u32; ());
+        let pixels = gfx.read(texture, 8, 8, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 8, 1, 4), [255, 0, 0, 255]);
+        assert_eq!(pixel(&pixels, 8, 6, 4), [0, 0, 255, 255]);
+        for object in objects.into_iter().chain([ps, sampler, srv, view, texture, image]) {
+            release(object);
+        }
+    }
+}
+
+#[test]
+fn queries_answer_after_the_gpu_finishes() {
+    let gfx = Gfx::new();
+    unsafe {
+        let (texture, view) = gfx.target(8, 8, RGBA8);
+        let objects = gfx.geometry(gfx.context, &quad(-1.0, 1.0, 0.0, 0.0, 0.0, [1.0; 4]));
+        let ps = gfx.shader(DEV_CREATE_PIXEL_SHADER, &tint_shader());
+        let cb = gfx.buffer(bytes_of(&[1.0f32; 4]), BIND_CONSTANT_BUFFER, USAGE_DEFAULT, 0);
+        call!(gfx.context, CTX_PS_SET_SHADER, ps => P, null::<P>() => *const P, 0u32 => u32; ());
+        call!(gfx.context, CTX_PS_SET_CONSTANT_BUFFERS, 0u32 => u32, 1u32 => u32, &cb => *const P; ());
+        call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &view => *const P, null_mut::<c_void>() => P; ());
+        gfx.viewport(gfx.context, 8, 8);
+
+        let make = |ty: u32| {
+            let desc = [ty, 0u32];
+            let mut query = null_mut();
+            assert_eq!(call!(gfx.device, DEV_CREATE_QUERY, &desc => *const [u32; 2], &mut query => *mut P; i32), 0);
+            query
+        };
+        let occlusion = make(1);
+        let event = make(0);
+        call!(gfx.context, CTX_BEGIN, occlusion => P; ());
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        call!(gfx.context, CTX_END, occlusion => P; ());
+        call!(gfx.context, CTX_END, event => P; ());
+        let mut done = 0u32;
+        let mut tries = 0;
+        while call!(gfx.context, CTX_GET_DATA, event => P, (&mut done as *mut u32).cast::<c_void>() => P, 4u32 => u32, 0u32 => u32; i32) != 0 {
+            tries += 1;
+            assert!(tries < 100_000, "the event never finished");
+            std::thread::yield_now();
+        }
+        assert_eq!(done, 1);
+        let mut samples = 0u64;
+        while call!(gfx.context, CTX_GET_DATA, occlusion => P, (&mut samples as *mut u64).cast::<c_void>() => P, 8u32 => u32, 0u32 => u32; i32) != 0 {
+            std::thread::yield_now();
+        }
+        // The quad covers a quarter of the 64 pixels.
+        assert_eq!(samples, 16);
+        call!(gfx.context, CTX_FLUSH; ());
+        for object in objects.into_iter().chain([occlusion, event, ps, cb, view, texture]) {
+            release(object);
+        }
+    }
+}
+
+#[test]
+fn deferred_contexts_replay_their_commands() {
+    let gfx = Gfx::new();
+    unsafe {
+        let mut deferred = null_mut();
+        assert_eq!(call!(gfx.device, DEV_CREATE_DEFERRED_CONTEXT, 0u32 => u32, &mut deferred => *mut P; i32), 0);
+        assert_eq!(call!(deferred, CTX_GET_TYPE; u32), 1);
+        let (texture, view) = gfx.target(8, 8, RGBA8);
+        let objects = gfx.geometry(deferred, &quad(-1.0, 1.0, 0.0, -1.0, 0.0, [1.0; 4]));
+        let ps = gfx.shader(DEV_CREATE_PIXEL_SHADER, &tint_shader());
+        let cb = gfx.buffer(&[0u8; 16], BIND_CONSTANT_BUFFER, USAGE_DYNAMIC, CPU_WRITE);
+        call!(deferred, CTX_PS_SET_SHADER, ps => P, null::<P>() => *const P, 0u32 => u32; ());
+        call!(deferred, CTX_PS_SET_CONSTANT_BUFFERS, 0u32 => u32, 1u32 => u32, &cb => *const P; ());
+        call!(deferred, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &view => *const P, null_mut::<c_void>() => P; ());
+        gfx.viewport(deferred, 8, 8);
+        let black = [0.0f32, 0.0, 0.0, 1.0];
+        call!(deferred, CTX_CLEAR_RENDER_TARGET_VIEW, view => P, &black => *const [f32; 4]; ());
+        let mut mapped = MappedSubresource { pData: null_mut(), RowPitch: 0, DepthPitch: 0 };
+        assert_eq!(call!(deferred, CTX_MAP, cb => P, 0u32 => u32, MAP_WRITE_DISCARD => u32, 0u32 => u32, &mut mapped => *mut MappedSubresource; i32), 0);
+        std::ptr::copy_nonoverlapping([0.0f32, 0.0, 1.0, 1.0].as_ptr(), mapped.pData.cast::<f32>(), 4);
+        call!(deferred, CTX_UNMAP, cb => P, 0u32 => u32; ());
+        call!(deferred, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        let mut list = null_mut();
+        assert_eq!(call!(deferred, CTX_FINISH_COMMAND_LIST, 0i32 => i32, &mut list => *mut P; i32), 0);
+        // Nothing happened yet.
+        let pixels = gfx.read(texture, 8, 8, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 8, 2, 2), [0, 0, 0, 0]);
+        call!(gfx.context, CTX_EXECUTE_COMMAND_LIST, list => P, 0i32 => i32; ());
+        let pixels = gfx.read(texture, 8, 8, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 8, 2, 2), [0, 0, 255, 255]);
+        assert_eq!(pixel(&pixels, 8, 6, 2), [0, 0, 0, 255]);
+        // Running it again draws again.
+        call!(gfx.context, CTX_EXECUTE_COMMAND_LIST, list => P, 0i32 => i32; ());
+        for object in objects.into_iter().chain([list, ps, cb, view, texture, deferred]) {
+            release(object);
+        }
+    }
+}
+
+#[test]
+fn compute_shaders_write_and_clear_uavs() {
+    let gfx = Gfx::new();
+    unsafe {
+        let texture = gfx.texture(tex_desc(8, 8, RGBA8, BIND_UNORDERED_ACCESS | BIND_SHADER_RESOURCE, USAGE_DEFAULT, 0), &[]);
+        let mut uav = null_mut();
+        assert_eq!(call!(gfx.device, DEV_CREATE_UAV, texture => P, null::<c_void>() => *const c_void, &mut uav => *mut P; i32), 0);
+        let cs = gfx.shader(DEV_CREATE_COMPUTE_SHADER, &compute_shader());
+        call!(gfx.context, CTX_CS_SET_SHADER, cs => P, null::<P>() => *const P, 0u32 => u32; ());
+        call!(gfx.context, CTX_CS_SET_UAVS, 0u32 => u32, 1u32 => u32, &uav => *const P, null::<u32>() => *const u32; ());
+        call!(gfx.context, CTX_DISPATCH, 2u32 => u32, 2u32 => u32, 1u32 => u32; ());
+        let pixels = gfx.read(texture, 8, 8, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 8, 5, 3), [5, 3, 255, 255]);
+        let values = [9u32, 8, 7, 6];
+        call!(gfx.context, CTX_CLEAR_UAV_UINT, uav => P, &values => *const [u32; 4]; ());
+        let pixels = gfx.read(texture, 8, 8, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 8, 5, 3), [9, 8, 7, 6]);
+        for object in [cs, uav, texture] {
+            release(object);
+        }
+    }
+}
+
+#[test]
+fn objects_keep_private_data_and_their_device() {
+    let gfx = Gfx::new();
+    unsafe {
+        let buffer = gfx.buffer(&[0u8; 16], BIND_VERTEX_BUFFER, USAGE_DEFAULT, 0);
+        let name_guid = guid_of("429b8c22-9188-4b0c-8742-acb0bf85c200");
+        let name = b"terrain";
+        assert_eq!(call!(buffer, CHILD_SET_PRIVATE_DATA, &name_guid => *const [u8; 16], name.len() as u32 => u32, name.as_ptr() => *const u8; i32), 0);
+        let mut size = 0u32;
+        assert_eq!(call!(buffer, CHILD_GET_PRIVATE_DATA, &name_guid => *const [u8; 16], &mut size => *mut u32, null_mut::<u8>() => *mut u8; i32), 0);
+        assert_eq!(size, 7);
+        let mut read = [0u8; 7];
+        assert_eq!(call!(buffer, CHILD_GET_PRIVATE_DATA, &name_guid => *const [u8; 16], &mut size => *mut u32, read.as_mut_ptr() => *mut u8; i32), 0);
+        assert_eq!(&read, name);
+        let mut device = null_mut();
+        call!(buffer, CHILD_GET_DEVICE, &mut device => *mut P; ());
+        assert_eq!(device, gfx.device);
+        release(device);
+        let mut texture = null_mut();
+        assert_eq!(call!(buffer, QUERY_INTERFACE, &IID_D3D11_TEXTURE2D => *const [u8; 16], &mut texture => *mut P; i32), 0x80004002u32 as i32);
+        let mut resource = null_mut();
+        assert_eq!(call!(buffer, QUERY_INTERFACE, &IID_D3D11_RESOURCE => *const [u8; 16], &mut resource => *mut P; i32), 0);
+        assert_eq!(call!(resource, ADD_REF; u32), 3);
+        release(resource);
+        release(resource);
+        assert_eq!(release(buffer), 0);
+    }
+}
+
+static LAYER: OnceLock<usize> = OnceLock::new();
+
+fn test_layer(_window: usize) -> *mut c_void {
+    *LAYER.get().unwrap() as *mut c_void
+}
+
+#[test]
+fn swap_chains_present_into_a_metal_layer() {
+    let gfx = Gfx::new();
+    LAYER.get_or_init(|| unsafe {
+        let layer: Id = send!(objc::class("CAMetalLayer"), "layer");
+        send!(layer, "retain") as usize
+    });
+    set_layer_provider(test_layer);
+    unsafe {
+        let mut dxgi = null_mut();
+        assert_eq!(call!(gfx.device, QUERY_INTERFACE, &IID_DXGI_DEVICE => *const [u8; 16], &mut dxgi => *mut P; i32), 0);
+        let mut adapter = null_mut();
+        call!(dxgi, DXGI_DEVICE_GET_ADAPTER, &mut adapter => *mut P; i32);
+        let mut factory = null_mut();
+        assert_eq!(call!(adapter, DXGI_GET_PARENT, &IID_DXGI_FACTORY => *const [u8; 16], &mut factory => *mut P; i32), 0);
+        let desc = SwapChainDesc {
+            BufferDesc: ModeDesc { Width: 64, Height: 32, RefreshNumerator: 60, RefreshDenominator: 1, Format: RGBA8, ScanlineOrdering: 0, Scaling: 0 },
+            SampleCount: 1,
+            SampleQuality: 0,
+            BufferUsage: 0x20,
+            BufferCount: 2,
+            OutputWindow: 0x1234,
+            Windowed: 1,
+            SwapEffect: 0,
+            Flags: 0,
+        };
+        let mut chain = null_mut();
+        assert_eq!(call!(factory, FACTORY_CREATE_SWAP_CHAIN, gfx.device => P, &desc => *const SwapChainDesc, &mut chain => *mut P; i32), 0);
+        let mut back = null_mut();
+        assert_eq!(call!(chain, SWAP_GET_BUFFER, 0u32 => u32, &IID_D3D11_TEXTURE2D => *const [u8; 16], &mut back => *mut P; i32), 0);
+        let mut back_desc = Texture2DDesc::default();
+        call!(back, RESOURCE_GET_DESC, &mut back_desc => *mut Texture2DDesc; ());
+        assert_eq!((back_desc.Width, back_desc.Height, back_desc.Format), (64, 32, RGBA8));
+        let mut rtv = null_mut();
+        assert_eq!(call!(gfx.device, DEV_CREATE_RTV, back => P, null::<c_void>() => *const c_void, &mut rtv => *mut P; i32), 0);
+        for frame in 0..5 {
+            let color = [frame as f32 / 5.0, 0.0, 1.0, 1.0];
+            call!(gfx.context, CTX_CLEAR_RENDER_TARGET_VIEW, rtv => P, &color => *const [f32; 4]; ());
+            assert_eq!(call!(chain, SWAP_PRESENT, 1u32 => u32, 0u32 => u32; i32), 0);
+        }
+        let mut presents = 0u32;
+        call!(chain, SWAP_GET_LAST_PRESENT_COUNT, &mut presents => *mut u32; i32);
+        assert_eq!(presents, 5);
+        let layer = test_layer(0);
+        let size: (f64, f64) = {
+            let method: unsafe extern "C" fn(Id, Id) -> (f64, f64) = std::mem::transmute(objc::objc_msgSend as *const ());
+            method(layer, objc::selector("drawableSize"))
+        };
+        assert_eq!(size, (64.0, 32.0));
+        let mut device = null_mut();
+        assert_eq!(call!(chain, SWAP_GET_DEVICE, &IID_D3D11_DEVICE => *const [u8; 16], &mut device => *mut P; i32), 0);
+        assert_eq!(device, gfx.device);
+        release(device);
+
+        // Resizing makes a new back buffer.
+        release(rtv);
+        release(back);
+        assert_eq!(call!(chain, SWAP_RESIZE_BUFFERS, 0u32 => u32, 128u32 => u32, 96u32 => u32, 0u32 => u32, 0u32 => u32; i32), 0);
+        let mut new_desc = SwapChainDesc::default();
+        call!(chain, SWAP_GET_DESC, &mut new_desc => *mut SwapChainDesc; i32);
+        assert_eq!((new_desc.BufferDesc.Width, new_desc.BufferDesc.Height, new_desc.BufferCount), (128, 96, 2));
+        assert_eq!(call!(chain, SWAP_GET_BUFFER, 0u32 => u32, &IID_D3D11_TEXTURE2D => *const [u8; 16], &mut back => *mut P; i32), 0);
+        call!(back, RESOURCE_GET_DESC, &mut back_desc => *mut Texture2DDesc; ());
+        assert_eq!((back_desc.Width, back_desc.Height), (128, 96));
+        assert_eq!(call!(chain, SWAP_PRESENT, 0u32 => u32, 0u32 => u32; i32), 0);
+        for object in [back, chain, factory, adapter, dxgi] {
+            release(object);
+        }
+    }
+}
+
+#[test]
+fn structured_buffers_have_sizes_counters_and_offsets() {
+    let gfx = Gfx::new();
+    unsafe {
+        let values: Vec<u32> = (10..18).collect();
+        let structured = |bind| BufferDesc { ByteWidth: 32, Usage: USAGE_DEFAULT, BindFlags: bind, CPUAccessFlags: 0, MiscFlags: MISC_BUFFER_STRUCTURED, StructureByteStride: 4 };
+        let input = gfx.buffer_desc(structured(BIND_SHADER_RESOURCE), bytes_of(&values));
+        let output = gfx.buffer_desc(structured(BIND_UNORDERED_ACCESS), &[0; 32]);
+        let counts = gfx.buffer(&[0; 16], 0, USAGE_DEFAULT, 0);
+        // The view starts two elements in and covers four.
+        let srv_desc: [u32; 6] = [0, 1, 2, 4, 0, 0];
+        let mut srv = null_mut();
+        assert_eq!(call!(gfx.device, DEV_CREATE_SRV, input => P, &srv_desc => *const [u32; 6], &mut srv => *mut P; i32), 0);
+        let uav_desc: [u32; 5] = [0, 1, 0, 8, UAV_FLAG_COUNTER];
+        let mut uav = null_mut();
+        assert_eq!(call!(gfx.device, DEV_CREATE_UAV, output => P, &uav_desc => *const [u32; 5], &mut uav => *mut P; i32), 0);
+        // A constant buffer smaller than the shader reads: the rest is zeros.
+        let cb = gfx.buffer(bytes_of(&[100u32, 0, 0, 0]), BIND_CONSTANT_BUFFER, USAGE_DEFAULT, 0);
+        let code = "compute cs_main 8 1 1\nbuffer Resource 0 30\nbuffer Uav 0 29\nbuffer Counter 0 28\nbuffer Sizes 27\ncb 0 32\n---\n\
+            #include <metal_stdlib>\nusing namespace metal;\n\
+            kernel void cs_main(const device uint* t0 [[buffer(30)]], device uint* u0 [[buffer(29)]], device atomic_uint* c0 [[buffer(28)]],\n\
+                constant uint* sizes [[buffer(27)]], constant uint4* cb0 [[buffer(0)]], uint id [[thread_position_in_grid]]) {\n\
+                atomic_fetch_add_explicit(c0, 1u, memory_order_relaxed);\n\
+                if (id < sizes[0] / 4u) u0[id] = t0[id] + cb0[0].x + cb0[1].x;\n\
+                if (id == 7u) u0[7] = sizes[128];\n\
+            }\n";
+        let cs = gfx.shader(DEV_CREATE_COMPUTE_SHADER, code.as_bytes());
+        call!(gfx.context, CTX_CS_SET_SHADER, cs => P, null::<P>() => *const P, 0u32 => u32; ());
+        call!(gfx.context, CTX_CS_SET_SHADER_RESOURCES, 0u32 => u32, 1u32 => u32, &srv => *const P; ());
+        call!(gfx.context, CTX_CS_SET_CONSTANT_BUFFERS, 0u32 => u32, 1u32 => u32, &cb => *const P; ());
+        let initial = 5u32;
+        call!(gfx.context, CTX_CS_SET_UAVS, 0u32 => u32, 1u32 => u32, &uav => *const P, &initial => *const u32; ());
+        call!(gfx.context, CTX_DISPATCH, 1u32 => u32, 1u32 => u32, 1u32 => u32; ());
+        call!(gfx.context, CTX_COPY_STRUCTURE_COUNT, counts => P, 4u32 => u32, uav => P; ());
+        assert_eq!(gfx.read_buffer(output, 32), [112, 113, 114, 115, 0, 0, 0, 32]);
+        assert_eq!(gfx.read_buffer(counts, 16), [0, 13, 0, 0]);
+        // Binding again with -1 keeps the count.
+        let keep = u32::MAX;
+        call!(gfx.context, CTX_CS_SET_UAVS, 0u32 => u32, 1u32 => u32, &uav => *const P, &keep => *const u32; ());
+        call!(gfx.context, CTX_DISPATCH, 1u32 => u32, 1u32 => u32, 1u32 => u32; ());
+        call!(gfx.context, CTX_COPY_STRUCTURE_COUNT, counts => P, 0u32 => u32, uav => P; ());
+        assert_eq!(gfx.read_buffer(counts, 16), [21, 13, 0, 0]);
+        for object in [cs, cb, uav, srv, counts, output, input] {
+            release(object);
+        }
+    }
+}
+
+#[test]
+fn geometry_shaders_draw_what_they_emit() {
+    let gfx = Gfx::new();
+    unsafe {
+        let (texture, rtv) = gfx.target(8, 8, RGBA8);
+        call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &rtv => *const P, null_mut::<c_void>() => P; ());
+        gfx.viewport(gfx.context, 8, 8);
+        // A vertex the base vertex skips, then a quad of two triangles.
+        let mut vertices = vec![Vertex { position: [9.0; 4], color: [0.0; 4] }];
+        vertices.extend(quad(-1.0, 1.0, 1.0, -1.0, 0.5, [0.0, 0.0, 1.0, 1.0]));
+        let mut objects = gfx.geometry_with(gfx.context, &vertices, &staged_vertex_shader());
+        let indices: [u16; 6] = [0, 1, 2, 3, 4, 5];
+        let ib = gfx.buffer(bytes_of(&indices), BIND_INDEX_BUFFER, USAGE_DEFAULT, 0);
+        call!(gfx.context, CTX_IA_SET_INDEX_BUFFER, ib => P, R16_UINT => u32, 0u32 => u32; ());
+        // Only the first triangle comes out, in red.
+        let code = format!(
+            "geometry gs_main\noutputs 2\nextra gs_draw\ngeometry 3 3 3 1\nbuffer Params 30\nbuffer Indices 29\nbuffer StageIn 28\n\
+             buffer StageOut 27\nbuffer Counts 26\n---\n{COMMON}{STAGE_PARAMS}\
+             kernel void gs_main(uint2 id [[thread_position_in_grid]], constant StageParams& params [[buffer(30)]],\n\
+                 const device uchar* indices [[buffer(29)]], const device uint4* stage_in [[buffer(28)]],\n\
+                 device uint4* stage_out [[buffer(27)]], device uint* counts [[buffer(26)]]) {{\n\
+                 if (id.x >= params.count || id.y >= params.instances) return;\n\
+                 uint thread_index = id.y * params.count + id.x, written = 0u;\n\
+                 if (id.x == 0u) {{\n\
+                     for (uint k = 0u; k < 3u; k++) {{\n\
+                         uint slot = id.y * params.vertices + d3d_vertex(params, indices, id.x * 3u + k);\n\
+                         stage_out[(thread_index * 3u + k) * 2u] = stage_in[slot * params.input_stride];\n\
+                         stage_out[(thread_index * 3u + k) * 2u + 1u] = as_type<uint4>(float4(1, 0, 0, 1));\n\
+                     }}\n\
+                     written = 3u;\n\
+                 }}\n\
+                 counts[thread_index] = written;\n\
+             }}\n\
+             vertex Out gs_draw(uint vid [[vertex_id]], const device uint4* stage_out [[buffer(27)]], const device uint* counts [[buffer(26)]]) {{\n\
+                 Out o; bool used = vid % 3u < counts[vid / 3u];\n\
+                 o.position = used ? as_type<float4>(stage_out[vid * 2u]) : float4(2, 2, 2, 1);\n\
+                 o.color = as_type<float4>(stage_out[vid * 2u + 1u]); return o;\n\
+             }}\n"
+        );
+        let gs = gfx.shader(DEV_CREATE_GEOMETRY_SHADER, code.as_bytes());
+        let ps = gfx.shader(DEV_CREATE_PIXEL_SHADER, &color_shader());
+        call!(gfx.context, CTX_GS_SET_SHADER, gs => P, null::<P>() => *const P, 0u32 => u32; ());
+        call!(gfx.context, CTX_PS_SET_SHADER, ps => P, null::<P>() => *const P, 0u32 => u32; ());
+        call!(gfx.context, CTX_DRAW_INDEXED, 6u32 => u32, 0u32 => u32, 1i32 => i32; ());
+        let pixels = gfx.read(texture, 8, 8, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 8, 1, 1), [255, 0, 0, 255]);
+        assert_eq!(pixel(&pixels, 8, 6, 6), [0, 0, 0, 0]);
+        // Without the geometry shader, both triangles are drawn as they are.
+        call!(gfx.context, CTX_GS_SET_SHADER, null_mut::<c_void>() => P, null::<P>() => *const P, 0u32 => u32; ());
+        call!(gfx.context, CTX_DRAW_INDEXED, 6u32 => u32, 0u32 => u32, 1i32 => i32; ());
+        let pixels = gfx.read(texture, 8, 8, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 8, 1, 1), [0, 0, 255, 255]);
+        assert_eq!(pixel(&pixels, 8, 6, 6), [0, 0, 255, 255]);
+        objects.extend([ib, gs, ps, rtv, texture]);
+        for object in objects {
+            release(object);
+        }
+    }
+}
+
+#[test]
+fn hull_and_domain_shaders_tessellate_patches() {
+    let gfx = Gfx::new();
+    unsafe {
+        let (texture, rtv) = gfx.target(8, 8, RGBA8);
+        call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &rtv => *const P, null_mut::<c_void>() => P; ());
+        gfx.viewport(gfx.context, 8, 8);
+        // The quad's first triangle, as a patch of three control points.
+        let vertices = quad(-1.0, 1.0, 1.0, -1.0, 0.5, [0.0, 0.0, 1.0, 1.0]);
+        let mut objects = gfx.geometry_with(gfx.context, &vertices[..3], &staged_vertex_shader());
+        call!(gfx.context, CTX_IA_SET_PRIMITIVE_TOPOLOGY, PATCH_LIST_3 => u32; ());
+        let hull = format!(
+            "hull hs_main\noutputs 1\ntessellation 2 1 3 3 3 64 1\nbuffer Params 30\nbuffer Indices 29\nbuffer StageIn 28\n\
+             buffer StageOut 27\nbuffer Patches 26\nbuffer TessFactors 25\n---\n{COMMON}{STAGE_PARAMS}\
+             kernel void hs_main(uint2 id [[thread_position_in_grid]], constant StageParams& params [[buffer(30)]],\n\
+                 const device uchar* indices [[buffer(29)]], const device uint4* stage_in [[buffer(28)]],\n\
+                 device uint4* stage_out [[buffer(27)]], device uint4* patches [[buffer(26)]], device half* factors [[buffer(25)]]) {{\n\
+                 if (id.x >= params.count || id.y >= params.instances) return;\n\
+                 uint patch = id.y * params.count + id.x;\n\
+                 for (uint k = 0u; k < 3u; k++) {{\n\
+                     uint slot = id.y * params.vertices + d3d_vertex(params, indices, id.x * 3u + k);\n\
+                     stage_out[patch * 3u + k] = stage_in[slot * params.input_stride];\n\
+                 }}\n\
+                 patches[patch] = as_type<uint4>(float4(0, 1, 0, 1));\n\
+                 for (uint i = 0u; i < 4u; i++) factors[patch * 4u + i] = half(2.0f);\n\
+             }}\n"
+        );
+        let domain = format!(
+            "domain ds_main\noutputs 2\ntessellation 2 0 0 3 3 64 1\nbuffer Params 30\nbuffer StageIn 29\nbuffer Patches 28\n---\n{COMMON}{STAGE_PARAMS}\
+             [[patch(triangle)]] vertex Out ds_main(uint patch_id [[patch_id]], float3 domain [[position_in_patch]], uint iid [[instance_id]],\n\
+                 constant StageParams& params [[buffer(30)]], const device uint4* stage_in [[buffer(29)]],\n\
+                 const device uint4* patches [[buffer(28)]]) {{\n\
+                 uint patch = iid * params.count + patch_id;\n\
+                 Out o; o.position = float4(0);\n\
+                 for (uint k = 0u; k < 3u; k++) o.position += domain[k] * as_type<float4>(stage_in[(patch * 3u + k) * params.input_stride]);\n\
+                 o.color = as_type<float4>(patches[patch * params.patch_stride]); return o;\n\
+             }}\n"
+        );
+        let hs = gfx.shader(DEV_CREATE_HULL_SHADER, hull.as_bytes());
+        let ds = gfx.shader(DEV_CREATE_DOMAIN_SHADER, domain.as_bytes());
+        let ps = gfx.shader(DEV_CREATE_PIXEL_SHADER, &color_shader());
+        call!(gfx.context, CTX_HS_SET_SHADER, hs => P, null::<P>() => *const P, 0u32 => u32; ());
+        call!(gfx.context, CTX_DS_SET_SHADER, ds => P, null::<P>() => *const P, 0u32 => u32; ());
+        call!(gfx.context, CTX_PS_SET_SHADER, ps => P, null::<P>() => *const P, 0u32 => u32; ());
+        call!(gfx.context, CTX_DRAW, 3u32 => u32, 0u32 => u32; ());
+        let pixels = gfx.read(texture, 8, 8, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 8, 1, 1), [0, 255, 0, 255]);
+        assert_eq!(pixel(&pixels, 8, 6, 6), [0, 0, 0, 0]);
+        objects.extend([hs, ds, ps, rtv, texture]);
+        for object in objects {
+            release(object);
+        }
+    }
+}

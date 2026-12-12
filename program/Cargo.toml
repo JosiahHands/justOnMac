@@ -73,5 +73,9 @@ path = "../tests/windows.rs"
 name = "windows_net"
 path = "../tests/windows_net.rs"
 
+[[test]]
+name = "d3d11"
+path = "../tests/d3d11.rs"
+
 [profile.release]
 strip = true
