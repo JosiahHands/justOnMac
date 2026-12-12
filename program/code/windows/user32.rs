@@ -929,6 +929,12 @@ struct Window {
     /// Made with `HWND_MESSAGE` as its parent: it only gets messages. It
     /// isn't shown, activated or listed, and broadcasts skip it.
     message_only: bool,
+    /// The client area's size and where it was, as of the last WM_SIZE,
+    /// WM_MOVE or SetWindowPos. Like Windows, SetWindowPos compares the
+    /// client area with these, so a style change that keeps the window's
+    /// rectangle still sends WM_SIZE.
+    client_size: Option<(i32, i32)>,
+    client_origin: Option<(i32, i32)>,
 }
 
 impl Window {
@@ -1415,6 +1421,8 @@ unsafe fn create_window(
             dialog: None,
             icons: [0; 2],
             message_only,
+            client_size: None,
+            client_origin: None,
         };
         state.windows.insert(hwnd, window);
         if !child && !message_only {
@@ -1476,6 +1484,9 @@ fn send_size(hwnd: usize) {
     } else {
         SIZE_RESTORED
     };
+    if let Some(window) = state().windows.get_mut(&hwnd) {
+        window.client_size = Some((client.width(), client.height()));
+    }
     send(
         hwnd,
         WM_SIZE,
@@ -1488,6 +1499,9 @@ fn send_move(hwnd: usize) {
     let Some((_, origin, _)) = client_and_origin(hwnd) else {
         return;
     };
+    if let Some(window) = state().windows.get_mut(&hwnd) {
+        window.client_origin = Some(origin);
+    }
     send(hwnd, WM_MOVE, 0, make_long(origin.0, origin.1));
 }
 
@@ -1706,6 +1720,8 @@ const SWP_NOZORDER: u32 = 0x0004;
 const SWP_NOACTIVATE: u32 = 0x0010;
 const SWP_SHOWWINDOW: u32 = 0x0040;
 const SWP_HIDEWINDOW: u32 = 0x0080;
+const SWP_NOCLIENTSIZE: u32 = 0x0800;
+const SWP_NOCLIENTMOVE: u32 = 0x1000;
 
 unsafe extern "win64" fn SetWindowPos(
     hwnd: usize,
@@ -1759,6 +1775,21 @@ unsafe extern "win64" fn SetWindowPos(
         }
         rect
     };
+    // WM_SIZE and WM_MOVE are about the client area, which a style change
+    // moves inside a window that stays where it is.
+    if let Some((client, origin, _)) = client_and_origin(hwnd)
+        && let Some(window) = state().windows.get_mut(&hwnd)
+    {
+        let size = (client.width(), client.height());
+        if window.client_size == Some(size) {
+            flags |= SWP_NOCLIENTSIZE;
+        }
+        if window.client_origin == Some(origin) {
+            flags |= SWP_NOCLIENTMOVE;
+        }
+        window.client_size = Some(size);
+        window.client_origin = Some(origin);
+    }
     if flags & SWP_SHOWWINDOW != 0 {
         let command = if flags & SWP_NOACTIVATE != 0 { 8 } else { 5 };
         unsafe { ShowWindow(hwnd, command) };
@@ -3125,10 +3156,10 @@ fn def_window_proc(hwnd: usize, message: u32, wparam: usize, lparam: isize, wide
         }
         WM_WINDOWPOSCHANGED => {
             let flags = unsafe { (lparam as *const WindowPos).as_ref() }.map_or(0, |pos| pos.flags);
-            if flags & SWP_NOSIZE == 0 {
+            if flags & SWP_NOCLIENTSIZE == 0 {
                 send_size(hwnd);
             }
-            if flags & SWP_NOMOVE == 0 {
+            if flags & SWP_NOCLIENTMOVE == 0 {
                 send_move(hwnd);
             }
             0
@@ -5486,6 +5517,8 @@ unsafe fn dialog_box(
             }),
             icons: [0; 2],
             message_only: false,
+            client_size: None,
+            client_origin: None,
         };
         state.windows.insert(hwnd, window);
         state.z.push(hwnd);
@@ -5524,6 +5557,8 @@ unsafe fn dialog_box(
                     dialog: None,
                     icons: [0; 2],
                     message_only: false,
+                    client_size: None,
+                    client_origin: None,
                 },
             );
         }

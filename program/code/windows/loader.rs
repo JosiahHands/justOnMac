@@ -303,6 +303,15 @@ pub fn new_thread(
     Ok((id, thread))
 }
 
+/// How many threads have a Windows environment, counting those from
+/// `new_thread` that are still setting theirs up. It's one moment's count:
+/// a starting thread moves from STARTING to THREADS under THREADS' lock, and
+/// a thread is still listed when it starts another.
+pub fn windows_threads() -> usize {
+    let threads = lock(&THREADS);
+    threads.len() + STARTING.load(SeqCst)
+}
+
 /// The ID of the Windows thread this runs on.
 pub fn thread_id() -> u32 {
     ensure_windows_thread();
@@ -512,9 +521,7 @@ pub fn run(exe: &Path, args: &[String], drives: Drives) -> ! {
         // The main thread called ExitThread, so the program runs until its
         // other threads end. Threads waiting for this one wake now.
         super::kernel32::thread_ended(thread_id(), code);
-        while THREADS.lock().unwrap_or_else(|e| e.into_inner()).len() > 1
-            || STARTING.load(SeqCst) > 0
-        {
+        while windows_threads() > 1 {
             thread::sleep(Duration::from_millis(20));
         }
     }
@@ -2889,7 +2896,14 @@ unsafe fn setup_thread(id: u32, adopted: bool) -> *mut ThreadInfo {
                 *(tls as *mut usize).add(index) = alloc_tls_block(template);
             }
         }
-        lock(&THREADS).push(info as usize);
+        {
+            let mut threads = lock(&THREADS);
+            threads.push(info as usize);
+            if !adopted {
+                // In the same moment, so `windows_threads` counts it once.
+                STARTING.fetch_sub(1, SeqCst);
+            }
+        }
         drop(templates);
         set_gs(teb, tls);
         crate::log!(
@@ -2924,7 +2938,6 @@ unsafe fn run_windows_thread(id: u32, start: usize, parameter: usize) -> u32 {
         let info = {
             let _lock = loader_lock();
             let info = setup_thread(id, false);
-            STARTING.fetch_sub(1, SeqCst);
             thread_attach_all();
             info
         };
