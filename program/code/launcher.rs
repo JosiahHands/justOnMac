@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs, io, thread};
 
-use crate::{GAME_ID, LAUNCHER_TOOL, Paths, Result, bridgeplay_tool, failed, run, write_file};
+use crate::{GAME_ID, LAUNCHER_TOOL, Paths, Result, bridgeplay_tool, failed, mac, write_file};
 
 /// The part of Bridgeplay's script that starts the game. A copy of the script
 /// also saves this command. If this ever changes, nothing is saved, so every
@@ -48,14 +48,6 @@ extern "C" fn stop_requested(_: c_int) {
 unsafe extern "C" {
     fn signal(signal: c_int, handler: extern "C" fn(c_int)) -> usize;
     fn kill(pid: c_int, signal: c_int) -> c_int;
-    fn sysctl(
-        name: *const c_int,
-        length: u32,
-        old: *mut u8,
-        old_length: *mut usize,
-        new: *const u8,
-        new_length: usize,
-    ) -> c_int;
 }
 
 const SIGHUP: c_int = 1;
@@ -458,12 +450,7 @@ impl Launch {
         };
         self.log_at("start", began);
         // Like Bridgeplay, keep the Mac awake while the game is open.
-        let _ = Command::new("/usr/bin/caffeinate")
-            .args(["-d", "-i", "-w", &game.id().to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        let _ = mac::keep_awake(game.id() as c_int);
 
         let mut stopped = None;
         // After the game quits, Wine keeps its services and Bridgeplay's Steam
@@ -534,12 +521,13 @@ impl Launch {
     fn game_processes(&self) -> Vec<c_int> {
         let prefix = self.data().join("pfx");
         let wanted = [b"WINEPREFIX=".as_slice(), prefix.as_os_str().as_bytes()].concat();
-        let pattern = r"^[A-Za-z]:\\.*\\JustCause3\.exe";
-        let found = run(Command::new("/usr/bin/pgrep").args(["-f", pattern])).unwrap_or_default();
-        found
-            .lines()
-            .filter_map(|pid| pid.parse::<c_int>().ok())
-            .filter(|&pid| environment(pid).contains(&wanted))
+        mac::processes()
+            .into_iter()
+            .filter(|process| is_game(process.command_line().as_bytes()))
+            .filter(|process| {
+                (process.environment.iter()).any(|item| item.as_bytes() == wanted.as_slice())
+            })
+            .map(|process| process.pid)
             .collect()
     }
 
@@ -838,41 +826,14 @@ fn listen_for_stop() {
     }
 }
 
-/// Another program's environment, if it's this user's.
-pub fn environment(pid: c_int) -> Vec<Vec<u8>> {
-    const CTL_KERN: c_int = 1;
-    const KERN_PROCARGS2: c_int = 49;
-    let name = [CTL_KERN, KERN_PROCARGS2, pid];
-    let mut data = vec![0u8; 256 * 1024];
-    let mut length = data.len();
-    // SAFETY: the buffer and its length match, and nothing new is set.
-    let result = unsafe {
-        sysctl(
-            name.as_ptr(),
-            3,
-            data.as_mut_ptr(),
-            &mut length,
-            std::ptr::null(),
-            0,
-        )
-    };
-    if result != 0 || length < 4 {
-        return Vec::new();
-    }
-    data.truncate(length);
-    // The number of arguments, the program's path, then the arguments and the
-    // environment, each ending with a NUL. The path can have extra NULs after it.
-    let count = i32::from_ne_bytes([data[0], data[1], data[2], data[3]]);
-    let mut items = data[4..].split(|&byte| byte == 0);
-    let _path = items.next();
-    let mut items = items.skip_while(|item| item.is_empty());
-    for _ in 0..count.max(0) {
-        items.next();
-    }
-    items
-        .filter(|item| !item.is_empty())
-        .map(<[u8]>::to_vec)
-        .collect()
+/// Whether a command line is the game's own Windows program, such as
+/// `C:\Program Files\...\JustCause3.exe`.
+pub fn is_game(command: &[u8]) -> bool {
+    let program = b"\\JustCause3.exe";
+    matches!(command, [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic())
+        && command[3..]
+            .windows(program.len())
+            .any(|part| part == program)
 }
 
 fn check(child: &mut Child) -> Result<Option<ExitStatus>> {

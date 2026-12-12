@@ -13,12 +13,12 @@ pub mod unzip;
 use std::ffi::{CString, c_char, c_int};
 use std::fmt::Display;
 use std::fs::File;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, Write};
 use std::iter::Peekable;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::str::Chars;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -65,15 +65,64 @@ pub struct Paths {
     pub bridgeplay_data: PathBuf,
     /// Our program folder. Everything we download or save goes in here.
     pub program_dir: PathBuf,
-    /// The macOS tools that open apps, check whether they're running, and
-    /// check Steam's signature.
-    pub open: PathBuf,
-    pub pgrep: PathBuf,
-    pub codesign: PathBuf,
+    /// How setup opens, finds and checks other apps.
+    pub system: System,
     /// Exists if Apple's Rosetta is installed.
     pub rosetta: PathBuf,
     /// Shows messages in the app's window, instead of printing them.
     pub window: Option<fn(Message)>,
+}
+
+/// How setup opens, finds and checks other apps. Tests replace these, so they
+/// can't open, close or change real apps.
+pub struct System {
+    /// Opens a link, like `open [-g] [-a app] link`. With `in_background`,
+    /// the app isn't brought to the front.
+    pub open_url: Box<OpenUrl>,
+    /// Whether this user has a program with this name open.
+    pub is_running: Box<IsRunning>,
+    /// Whether an app's signature shows it hasn't been changed.
+    pub signature_is_valid: Box<dyn Fn(&Path) -> bool>,
+    /// Starts an app with these arguments, saving what it prints in these
+    /// files. macOS asks for permissions on the app's behalf, not ours.
+    pub start_app: Box<StartApp>,
+}
+
+pub type OpenUrl = dyn Fn(&str, Option<&Path>, bool) -> Result<()>;
+pub type IsRunning = dyn Fn(u32, &str) -> Result<bool>;
+pub type StartApp = dyn Fn(&Path, &[&str], &Path, &Path) -> Result<Box<dyn Running>>;
+
+/// An app that `System::start_app` started.
+pub trait Running {
+    /// Whether it has closed.
+    fn has_closed(&mut self) -> Result<bool>;
+}
+
+impl Running for mac::AppProcess {
+    fn has_closed(&mut self) -> Result<bool> {
+        self.try_wait()
+            .map(|status| status.is_some())
+            .map_err(|error| format!("Could not wait for the app: {error}"))
+    }
+}
+
+impl System {
+    /// The real ones, which use macOS.
+    pub fn for_this_mac() -> Self {
+        Self {
+            open_url: Box::new(mac::open_url),
+            is_running: Box::new(|user, name| {
+                Ok(mac::processes()
+                    .iter()
+                    .any(|process| process.uid == user && process.name == name))
+            }),
+            signature_is_valid: Box::new(|app| mac::check_signature(app, None, false).is_ok()),
+            start_app: Box::new(|app, args, output, errors| {
+                let app = mac::spawn_app(app, args, output, errors)?;
+                Ok(Box::new(app))
+            }),
+        }
+    }
 }
 
 /// What setup tells the user as it runs.
@@ -96,20 +145,17 @@ impl Paths {
         // This program can't just check which version of itself is running,
         // because Apple Silicon Macs can run the Intel version. Intel Macs
         // don't have this setting, so checking it fails.
-        let apple_silicon = run(Command::new("/usr/sbin/sysctl").args(["-n", "hw.optional.arm64"]))
-            .is_ok_and(|value| value.trim() == "1");
-        let macos = run(Command::new("/usr/bin/sw_vers").arg("-productVersion"))?;
+        let apple_silicon = mac::apple_silicon();
+        let macos = mac::macos_version().ok_or("This Mac's macOS version could not be found.")?;
         Ok(Self {
             apple_silicon,
-            macos: macos.trim().to_owned(),
+            macos,
             steam_dir: support.join("Steam"),
             steam_app: "/Applications/Steam.app".into(),
             shortcut: home.join("Applications/Just Cause 3.app"),
             bridgeplay_data: support.join("bridgeplay"),
             program_dir,
-            open: "/usr/bin/open".into(),
-            pgrep: "/usr/bin/pgrep".into(),
-            codesign: "/usr/bin/codesign".into(),
+            system: System::for_this_mac(),
             rosetta: "/Library/Apple/usr/libexec/oah/libRosettaRuntime".into(),
             window: None,
         })
@@ -431,27 +477,15 @@ Type y and press Return to continue: "
     }
 }
 
-/// What to tell the user when everything is ready. `power_settings` is what
-/// `pmset -g` prints.
-pub fn ready_message(power_settings: &str) -> String {
+/// What to tell the user when everything is ready.
+pub fn ready_message(low_power_mode: bool) -> String {
     let mut message =
         "To play, open Steam and press Play. The first start can take a few minutes.".to_owned();
-    // The name depends on the Mac. For both, 1 is Low Power Mode.
-    let low_power = power_settings.lines().any(|line| {
-        let words: Vec<_> = line.split_whitespace().collect();
-        matches!(words[..], ["lowpowermode" | "powermode", "1", ..])
-    });
-    if low_power {
+    if low_power_mode {
         message += "\n\nLow Power Mode is on, which can slow the game down. For the best \
                     speed, plug in your Mac and turn it off in System Settings > Battery.";
     }
     message
-}
-
-/// Returns nothing if the settings can't be read, because they only affect
-/// the advice in `ready_message`.
-pub fn power_settings() -> String {
-    run(Command::new("/usr/bin/pmset").arg("-g")).unwrap_or_default()
 }
 
 /// Starts the game the same way as Steam's Play button.
@@ -459,12 +493,9 @@ pub fn start_game(paths: &Paths) -> Result<()> {
     // Don't open Steam while another copy of this program is changing it.
     let _lock = lock(paths)?;
     // Naming the app makes sure this opens the Steam that Bridgeplay changed.
-    run(Command::new(&paths.open)
-        .arg("-a")
-        .arg(&paths.steam_app)
-        .arg(format!("steam://run/{GAME_ID}")))
-    .map(|_| ())
-    .map_err(|error| format!("Steam could not be opened. {error}"))
+    let link = format!("steam://run/{GAME_ID}");
+    (paths.system.open_url)(&link, Some(&paths.steam_app), false)
+        .map_err(|error| format!("Steam could not be opened. {error}"))
 }
 
 /// Keeps other copies of this program from making changes until it's dropped.
@@ -656,18 +687,16 @@ const TOOL_PREFIX: &str = "bridgeplay-proton-";
 pub fn bridgeplay_is_set_up(paths: &Paths) -> bool {
     let contents = paths.steam_app.join("Contents");
     let dylib = contents.join("MacOS/notproton.dylib");
-    let loaded = run(Command::new("/usr/bin/plutil")
-        .args(["-extract", "LSEnvironment.DYLD_INSERT_LIBRARIES", "raw"])
-        .arg(contents.join("Info.plist")));
-    // Bridgeplay signs Steam last. If that was interrupted, everything else
-    // can look right, but Steam may not open.
-    let signature = run(Command::new(&paths.codesign)
-        .arg("--verify")
-        .arg(&paths.steam_app));
+    let loaded = mac::plist_string(
+        &contents.join("Info.plist"),
+        "LSEnvironment.DYLD_INSERT_LIBRARIES",
+    );
 
     dylib.is_file()
-        && loaded.is_ok_and(|loaded| Path::new(loaded.trim_end()) == dylib)
-        && signature.is_ok()
+        && loaded.is_some_and(|loaded| Path::new(&loaded) == dylib)
+        // Bridgeplay signs Steam last. If that was interrupted, everything
+        // else can look right, but Steam may not open.
+        && (paths.system.signature_is_valid)(&paths.steam_app)
         && chosen_tool(paths, GAME_ID)
             .filter(|tool| tool != LAUNCHER_TOOL)
             .or_else(|| chosen_tool(paths, "0"))
@@ -893,10 +922,8 @@ pub fn bridgeplay_is_outdated(paths: &Paths) -> bool {
             .collect()
     };
     plist.is_file()
-        && run(Command::new("/usr/bin/plutil")
-            .args(["-extract", "CFBundleShortVersionString", "raw"])
-            .arg(&plist))
-        .is_ok_and(|version| numbers(&version) < numbers(BRIDGEPLAY_VERSION))
+        && mac::plist_string(&plist, "CFBundleShortVersionString")
+            .is_some_and(|version| numbers(&version) < numbers(BRIDGEPLAY_VERSION))
 }
 
 /// Exists from replacing Bridgeplay until Steam has been updated too.
@@ -1004,12 +1031,8 @@ pub fn check_download(data: &[u8], signature: &str) -> Result<()> {
 
 /// Checks that Apple's license is included and Apple's Mac files are unmodified.
 fn check_graphics(graphics: &Path) -> Result<()> {
-    let signed_by_apple = |file: &str| {
-        run(Command::new("/usr/bin/codesign")
-            .args(["--verify", "--deep", "--strict", "-R=anchor apple"])
-            .arg(graphics.join(file)))
-        .is_ok()
-    };
+    let signed_by_apple =
+        |file: &str| mac::check_signature(&graphics.join(file), Some("anchor apple"), true).is_ok();
     if graphics.join("License.rtf").is_file()
         && signed_by_apple(D3DMETAL)
         && signed_by_apple("external/libd3dshared.dylib")
@@ -1059,8 +1082,7 @@ fn install_download(target: &Path, get: impl FnOnce(&Path) -> Result<PathBuf>) -
 }
 
 fn unzip(zip: &Path, folder: &Path) -> Result<()> {
-    let mut ditto = Command::new("/usr/bin/ditto");
-    run(ditto.args(["-x", "-k"]).arg(zip).arg(folder)).map(|_| ())
+    unzip::unzip(zip, folder)
 }
 
 fn download(paths: &Paths, url: &str, file: &Path) -> Result<()> {
@@ -1113,22 +1135,15 @@ pub fn download_progress(done: u64, total: Option<u64>) -> String {
 /// allowed by macOS. macOS won't do this itself, because files downloaded with
 /// curl aren't marked as coming from the internet.
 pub fn check_signature(app: &Path) -> Result<()> {
-    run(Command::new("/usr/bin/codesign")
-        .args(["--verify", "--deep", "--strict", "-R", BRIDGEPLAY_SIGNATURE])
-        .arg(app))
-    .and_then(|_| {
-        run(Command::new("/usr/sbin/spctl")
-            .args(["--assess", "--type", "execute"])
-            .arg(app))
-    })
-    .map(|_| ())
-    .map_err(|error| {
-        format!(
-            "{} did not pass its security check, so it was not opened. \
+    mac::check_signature(app, Some(BRIDGEPLAY_SIGNATURE), true)
+        .and_then(|()| mac::gatekeeper_allows(app))
+        .map_err(|error| {
+            format!(
+                "{} did not pass its security check, so it was not opened. \
              Delete it, then run this again. {error}",
-            app.display()
-        )
-    })
+                app.display()
+            )
+        })
 }
 
 /// The user accepts Rosetta's license when they approve the setup.
@@ -1169,10 +1184,12 @@ pub fn set_up_bridgeplay(paths: &Paths) -> Result<()> {
       Bridgeplay under App Management. If it's already on, turn it
       off and on again. Setup will then continue by itself.",
             );
-            run(Command::new(&paths.open).arg(
+            (paths.system.open_url)(
                 "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension\
                  ?Privacy_AppBundles",
-            ))?;
+                None,
+                false,
+            )?;
         }
         thread::sleep(Duration::from_secs(3));
     }
@@ -1207,53 +1224,31 @@ fn run_bridgeplay(paths: &Paths, command: &[&str], finished: &str) -> Result<Str
     // valid text.
     let read = |path| String::from_utf8_lossy(&fs::read(path).unwrap_or_default()).into_owned();
 
-    // Using "open" means macOS asks for permission for Bridgeplay, not for
-    // Terminal. "open" doesn't report whether the command worked, so check
-    // what it printed instead.
-    let mut open = Command::new(&paths.open)
-        .args(["-W", "-n", "-g", "--stdout"])
-        .arg(&output)
-        .arg("--stderr")
-        .arg(&errors)
-        .arg(paths.bridgeplay_app())
-        .arg("--args")
-        .args(command)
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("Could not open Bridgeplay: {error}"))?;
+    // macOS asks for permission for Bridgeplay, not for Terminal or this
+    // program. Bridgeplay's exit code doesn't say whether the command worked,
+    // so check what it printed instead.
+    let mut bridgeplay =
+        (paths.system.start_app)(&paths.bridgeplay_app(), command, &output, &errors)
+            .map_err(|error| format!("Could not open Bridgeplay: {error}"))?;
     let mut shown = String::new();
     loop {
-        let closed = open
-            .try_wait()
-            .map_err(|error| format!("Could not wait for Bridgeplay: {error}"))?
-            .is_some();
+        let closed = bridgeplay.has_closed()?;
         let text = read(&output);
         // Keep updating one line, because downloads print a lot of progress.
         let latest = text.lines().last().unwrap_or_default();
         if latest != shown {
-            match paths.window {
-                Some(show) => show(Message::Progress(latest)),
-                None => {
-                    print!("\r\x1b[2K      {latest}");
-                    let _ = io::stdout().flush();
-                }
-            }
+            paths.progress(latest);
             shown = latest.to_owned();
         }
         if closed {
-            if !shown.is_empty() && paths.window.is_none() {
-                println!();
-            }
+            paths.end_progress();
             if text.lines().any(|line| line.ends_with(finished)) {
                 return Ok(text);
             }
-            // If Bridgeplay didn't open at all, only "open" knows why.
-            let mut open_error = String::new();
-            if let Some(mut stderr) = open.stderr.take() {
-                let _ = stderr.read_to_string(&mut open_error);
-            }
-            let error = read(&errors) + &open_error;
-            return Err(format!("Bridgeplay could not finish. {}", error.trim()));
+            return Err(format!(
+                "Bridgeplay could not finish. {}",
+                read(&errors).trim()
+            ));
         }
         thread::sleep(Duration::from_millis(500));
     }
@@ -1268,7 +1263,7 @@ pub fn quit_steam(paths: &Paths) -> Result<()> {
         return Ok(());
     }
     paths.show("      Closing Steam...");
-    run(Command::new(&paths.open).args(["-g", "steam://exit"]))?;
+    (paths.system.open_url)("steam://exit", None, true)?;
     for _ in 0..60 {
         thread::sleep(Duration::from_secs(1));
         if !steam_is_running(paths)? {
@@ -1283,15 +1278,8 @@ fn steam_is_running(paths: &Paths) -> Result<bool> {
     let user = fs::metadata(&paths.steam_dir)
         .map_err(|error| failed("check", &paths.steam_dir, error))?
         .uid();
-    let status = Command::new(&paths.pgrep)
-        .args(["-x", "-U", &user.to_string(), "steam_osx"])
-        .stdout(Stdio::null())
-        .status();
-    match status.map(|status| status.code()) {
-        Ok(Some(0)) => Ok(true),
-        Ok(Some(1)) => Ok(false),
-        _ => Err("Could not check whether Steam is open.".into()),
-    }
+    (paths.system.is_running)(user, "steam_osx")
+        .map_err(|error| format!("Could not check whether Steam is open. {error}"))
 }
 
 fn steam_dev_cfg(paths: &Paths) -> PathBuf {

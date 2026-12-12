@@ -5,8 +5,7 @@ use std::io::{self, IsTerminal, Write};
 use std::process::{self, ExitCode};
 
 use just_on_mac::{
-    Paths, Result, ask_for_approval, check_mac, install, launcher, power_settings, ready_message,
-    start_game,
+    Paths, Result, ask_for_approval, check_mac, install, launcher, mac, ready_message, start_game,
 };
 
 /// The licenses for all the code in this program. They're built in because
@@ -55,7 +54,7 @@ fn use_terminal() -> ExitCode {
     };
     match Paths::for_this_mac().and_then(|paths| install(&paths, approve)) {
         Ok(()) => {
-            println!("\nDone. {}", ready_message(&power_settings()));
+            println!("\nDone. {}", ready_message(mac::low_power_mode()));
             ExitCode::SUCCESS
         }
         Err(error) => {
@@ -93,7 +92,7 @@ fn install_in_window() -> Result<()> {
         Ok(())
     })?;
 
-    let text = ready_message(&power_settings());
+    let text = ready_message(mac::low_power_mode());
     if window::ask("Just Cause 3 is ready", &text, "Close", "Play Now") {
         start_game(&paths)?;
     }

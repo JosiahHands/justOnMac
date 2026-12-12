@@ -1,25 +1,26 @@
 //! These tests use temporary folders, never the real Steam or program folder.
-//! They replace `open` and `pgrep` with scripts, so they can't open, close or
-//! change any real apps. They never run the real program.
+//! They replace the ways setup opens, finds and checks other apps with
+//! scripts, so they can't open, close or change any real apps. They never run the real program.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::{env, fs, thread};
 
-use just_on_mac::launcher::{Launch, drew_after, environment, parse, tool_folder, vsync_value};
+use just_on_mac::launcher::{Launch, drew_after, is_game, parse, tool_folder, vsync_value};
 use just_on_mac::*;
 
 const TOOL: &str = "bridgeplay-proton-winecx-11.17";
 const FORCE_WINDOWS: &str = "@sSteamCmdForcePlatformType windows\n";
 
-/// Records what it's asked to open. Closes the fake Steam, and acts like
-/// Bridgeplay's setup commands. Their arguments are:
-/// -W -n -g --stdout <5> --stderr <7> <app> --args <10>
+/// Records what it's asked to open, with arguments like the `open` command's.
+/// Closes the fake Steam, and acts like Bridgeplay's setup commands. Their
+/// arguments are: -W -n -g --stdout <5> --stderr <7> <app> --args <10>
 const FAKE_OPEN: &str = r#"
 cd "$(dirname "$0")"
 echo "$*" >> opened
@@ -29,9 +30,6 @@ case "$*" in
     if [ -e needs-permission ]; then
         rm needs-permission
         echo "Allow your terminal app in Settings > App Management." >> "$7"
-    elif [ -e cannot-open ]; then
-        echo "The application cannot be opened." >&2
-        exit 1
     elif [ -e install-fails ]; then
         echo "The disk is full." >> "$7"
     else
@@ -44,6 +42,70 @@ case "$*" in
     echo "WineCX is set up." >> "$5" ;;
 esac
 "#;
+
+/// Runs the scripts in `home` instead of using macOS, with the arguments that
+/// the `open`, `pgrep` and `codesign` commands would take.
+fn fake_system(home: &Path) -> System {
+    let script = |name: &str| home.join(name);
+    let (open, pgrep, codesign) = (script("open"), script("pgrep"), script("codesign"));
+    let open_app = open.clone();
+    let cannot_open = script("cannot-open");
+    System {
+        open_url: Box::new(move |url, app, in_background| {
+            let mut command = Command::new(&open);
+            if in_background {
+                command.arg("-g");
+            }
+            if let Some(app) = app {
+                command.arg("-a").arg(app);
+            }
+            let output = command.arg(url).output().unwrap();
+            match output.status.success() {
+                true => Ok(()),
+                false => Err(String::from_utf8_lossy(&output.stderr).trim().to_owned()),
+            }
+        }),
+        is_running: Box::new(move |user, name| {
+            let status = Command::new(&pgrep)
+                .args(["-x", "-U", &user.to_string(), name])
+                .status()
+                .unwrap();
+            match status.code() {
+                Some(0) => Ok(true),
+                Some(1) => Ok(false),
+                _ => Err("pgrep failed".into()),
+            }
+        }),
+        signature_is_valid: Box::new(move |app| {
+            let status = Command::new(&codesign).arg("--verify").arg(app).status();
+            status.unwrap().success()
+        }),
+        start_app: Box::new(move |app, args, output, errors| {
+            if cannot_open.exists() {
+                return Err("The application cannot be opened.".into());
+            }
+            let child = Command::new(&open_app)
+                .args(["-W", "-n", "-g", "--stdout"])
+                .arg(output)
+                .arg("--stderr")
+                .arg(errors)
+                .arg(app)
+                .arg("--args")
+                .args(args)
+                .spawn()
+                .unwrap();
+            Ok(Box::new(FakeApp(child)))
+        }),
+    }
+}
+
+struct FakeApp(process::Child);
+
+impl Running for FakeApp {
+    fn has_closed(&mut self) -> Result<bool> {
+        Ok(self.0.try_wait().unwrap().is_some())
+    }
+}
 
 /// A temporary home folder that also holds a fake project. Deleted when dropped.
 struct FakeMac {
@@ -64,19 +126,20 @@ impl FakeMac {
             shortcut: home.join("Applications/Just Cause 3.app"),
             bridgeplay_data: home.join("Library/Application Support/bridgeplay"),
             program_dir: home.join("program"),
-            open: home.join("open"),
-            pgrep: home.join("pgrep"),
-            codesign: home.join("codesign"),
+            system: fake_system(&home),
             rosetta: home.join("rosetta"),
             window: None,
         };
         fs::create_dir_all(&paths.steam_dir).unwrap();
         fs::create_dir_all(&paths.program_dir).unwrap();
         write(&paths.rosetta, "");
-        write_script(&paths.open, FAKE_OPEN);
-        write_script(&paths.pgrep, r#"[ -e "$(dirname "$0")/steam-is-open" ]"#);
+        write_script(&home.join("open"), FAKE_OPEN);
         write_script(
-            &paths.codesign,
+            &home.join("pgrep"),
+            r#"[ -e "$(dirname "$0")/steam-is-open" ]"#,
+        );
+        write_script(
+            &home.join("codesign"),
             r#"[ ! -e "$(dirname "$0")/broken-signature" ]"#,
         );
         Self { home, paths }
@@ -655,11 +718,11 @@ fn closes_steam_only_if_it_is_open() {
 
     // It must only look for this account's Steam.
     write_script(
-        &mac.paths.pgrep,
+        &mac.home.join("pgrep"),
         r#"[ "$1 $2 $4" = "-x -U steam_osx" ] && exit 1; exit 2"#,
     );
     quit_steam(&mac.paths).unwrap();
-    write_script(&mac.paths.pgrep, "exit 2");
+    write_script(&mac.home.join("pgrep"), "exit 2");
     assert_error(quit_steam(&mac.paths), "Could not check");
 }
 
@@ -722,7 +785,7 @@ fn starts_the_game_in_the_steam_bridgeplay_changed() {
     let steam = mac.paths.steam_app.display();
     assert_eq!(mac.opened(), format!("-a {steam} steam://run/225540\n"));
 
-    write_script(&mac.paths.open, "echo 'No Steam' >&2; exit 1");
+    write_script(&mac.home.join("open"), "echo 'No Steam' >&2; exit 1");
     assert_error(start_game(&mac.paths), "No Steam");
 
     // Steam must stay closed while another copy changes it.
@@ -732,18 +795,10 @@ fn starts_the_game_in_the_steam_bridgeplay_changed() {
 
 #[test]
 fn warns_about_low_power_mode_only_when_it_is_on() {
-    for (settings, warns) in [
-        ("Currently in use:\n powermode            1\n sleep 1", true),
-        (" lowpowermode         1", true),
-        (" powermode            0", false),
-        (" powermode            2", false),
-        (" lowpowermode         0\n hibernatemode 1", false),
-        (" highpowermode        1", false),
-        ("", false),
-    ] {
-        let message = ready_message(settings);
+    for low_power_mode in [true, false] {
+        let message = ready_message(low_power_mode);
         assert!(message.starts_with("To play, open Steam"));
-        assert_eq!(message.contains("Low Power Mode"), warns, "{settings:?}");
+        assert_eq!(message.contains("Low Power Mode"), low_power_mode);
     }
 }
 
@@ -881,7 +936,7 @@ fn keeps_the_windows_setting_if_steam_opens_again() {
     write(&mac.dev_cfg(), FORCE_WINDOWS);
     // Steam is closed when first checked, then open when checked again.
     write_script(
-        &mac.paths.pgrep,
+        &mac.home.join("pgrep"),
         r#"cd "$(dirname "$0")"; [ -e checked ] || { touch checked; exit 1; }"#,
     );
 
@@ -1419,6 +1474,35 @@ fn creates_its_program_folder() {
 
     install(&mac.paths, approval_is_not_needed).unwrap();
     assert!(mac.paths.program_dir.is_dir());
+}
+
+/// A process's environment, such as `WINEPREFIX=...`.
+fn environment(pid: i32) -> Vec<Vec<u8>> {
+    let process = just_on_mac::mac::process(pid);
+    let environment = process
+        .map(|process| process.environment)
+        .unwrap_or_default();
+    environment.into_iter().map(OsString::into_vec).collect()
+}
+
+#[test]
+fn recognises_only_the_games_windows_program() {
+    for (command, is) in [
+        (
+            r"C:\Program Files (x86)\Steam\steamapps\common\Just Cause 3\JustCause3.exe",
+            true,
+        ),
+        (r"Z:\games\JustCause3.exe /vsync=0", true),
+        (r"C:\\JustCause3.exe", true),
+        (r"C:\JustCause3.exe", false),
+        (r"/Users/me/JustCause3.exe", false),
+        (r"wine C:\games\JustCause3.exe", false),
+        (r"C:\games\justcause3.exe", false),
+        (r"1:\games\JustCause3.exe", false),
+        ("", false),
+    ] {
+        assert_eq!(is_game(command.as_bytes()), is, "{command}");
+    }
 }
 
 #[test]
