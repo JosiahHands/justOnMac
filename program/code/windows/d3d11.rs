@@ -5390,14 +5390,10 @@ fn bits(mask: u32) -> impl Iterator<Item = u32> {
 }
 
 /// Metal's topology class (1 points, 2 lines, 3 triangles) of what `vs`
-/// draws, if it writes SV_RenderTargetArrayIndex; otherwise 0.
+/// draws, if it writes SV_RenderTargetArrayIndex; otherwise 0. The vertex
+/// function's MSL says so, which covers geometry shaders too.
 fn topology_class(state: &State, mode: u8, vs: &Compiled, hs: Option<&Arc<Compiled>>) -> u8 {
-    let layered = vs
-        .shader
-        .outputs
-        .iter()
-        .any(|o| o.semantic.eq_ignore_ascii_case("SV_RenderTargetArrayIndex"));
-    if !layered {
+    if !vs.shader.msl.contains("[[render_target_array_index]]") {
         return 0;
     }
     match mode {
@@ -9328,8 +9324,29 @@ unsafe extern "win64" fn swap_chain_present(this: *mut SwapChain, sync: u32, fla
         let layer = setup_layer(chain, &desc);
         lock(&chain.device.context().imm).exec(|ex, _| ex.present(&buffer, layer, sync, latency));
     });
-    chain.presents.fetch_add(1, Relaxed);
+    let presents = chain.presents.fetch_add(1, Relaxed) + 1;
+    log_frame_rate(presents);
     S_OK
+}
+
+/// Logs how many frames a second the game shows, every ten seconds.
+fn log_frame_rate(presents: u32) {
+    if !super::loader::logging() {
+        return;
+    }
+    static SINCE: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
+    let mut since = lock(&SINCE);
+    let now = Instant::now();
+    match *since {
+        Some((start, first)) if now.duration_since(start) >= Duration::from_secs(10) => {
+            let frames = presents.wrapping_sub(first);
+            let seconds = now.duration_since(start).as_secs_f64();
+            crate::log!("d3d11: {:.1} frames a second", frames as f64 / seconds);
+            *since = Some((now, presents));
+        }
+        Some(_) => {}
+        None => *since = Some((now, presents)),
+    }
 }
 
 unsafe extern "win64" fn swap_chain_get_buffer(
