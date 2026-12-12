@@ -46,8 +46,12 @@ jobs:
       - name: Install Rust
         run: tools/setup.sh
 
+      # Rosetta runs the Intel tests of the Windows layer.
       - name: Check and test
-        run: tools/check.sh
+        run: |
+          arch -x86_64 /usr/bin/true 2>/dev/null ||
+              softwareupdate --install-rosetta --agree-to-license
+          tools/check.sh
 
       - name: Build
         run: tools/build.sh
@@ -59,8 +63,6 @@ jobs:
         shell: bash
         run: |
           [ "$(vtool -show-build run/justOnMac | awk '/minos/ {print $2}' | sort -u)" = 12.0 ]
-          arch -x86_64 /usr/bin/true 2>/dev/null ||
-              softwareupdate --install-rosetta --agree-to-license
           for processor in arm64 x86_64; do
               status=0
               arch "-$processor" run/justOnMac < /dev/null > output.txt 2>&1 || status=$?

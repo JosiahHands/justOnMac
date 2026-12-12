@@ -9,6 +9,10 @@ cargo fmt --manifest-path program/Cargo.toml -- --check
 cargo clippy --locked --manifest-path program/Cargo.toml --all-targets -- -D warnings
 /usr/bin/python3 tests/test_tools.py
 cargo test --locked --manifest-path program/Cargo.toml -- "$@"
-# The Windows loader is Intel code, which Rosetta runs.
+# The Windows layer is Intel code, which Rosetta runs.
 cargo clippy --locked --manifest-path program/Cargo.toml --all-targets --target x86_64-apple-darwin -- -D warnings
-cargo test --locked --manifest-path program/Cargo.toml --target x86_64-apple-darwin --test loader -- "$@"
+windows_tests=()
+for name in windows windows_audio windows_net windows_steam crt kernel32 loader user32 shaders d3d11; do
+  windows_tests+=(--test "$name")
+done
+cargo test --locked --manifest-path program/Cargo.toml --target x86_64-apple-darwin "${windows_tests[@]}" -- "$@"
