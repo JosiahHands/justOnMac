@@ -42,5 +42,9 @@ path = "../tests/download.rs"
 name = "shaders"
 path = "../tests/shaders.rs"
 
+[[test]]
+name = "d3d11"
+path = "../tests/d3d11.rs"
+
 [profile.release]
 strip = true
