@@ -164,8 +164,8 @@ pub fn connect() {
     d3d11::set_layer_provider(|hwnd| {
         user32::metal_layer(hwnd).map_or(std::ptr::null_mut(), |layer| layer.cast())
     });
-    // DXGI's full screen changes the display mode and the window.
-    d3d11::set_full_screen_handler(user32::set_full_screen);
+    // DXGI changes the window, and the display mode for full screen.
+    d3d11::set_target_handler(user32::set_swap_chain_target);
 
     // steam_api64.dll finds steamclient64.dll, and checks that Steam is
     // open, through these registry values.
