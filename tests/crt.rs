@@ -839,6 +839,188 @@ fn library_errors_throw_standard_exceptions() {
     );
 }
 
+/// The (name, size) of each type a raised C++ exception can be caught as.
+fn raised_types() -> Vec<(String, i32)> {
+    let raised = RAISED.with(|r| r.borrow().clone());
+    let (base, throw) = (raised[3], raised[2] as *const u32);
+    unsafe {
+        let list = (base + *throw.add(3) as usize) as *const u32;
+        (0..*list as usize)
+            .map(|i| {
+                let catchable = (base + *list.add(1 + i) as usize) as *const CatchableType;
+                let descriptor = base + (*catchable).type_descriptor as usize;
+                let name = CStr::from_ptr((descriptor + 16) as *const _);
+                (name.to_str().unwrap().to_owned(), (*catchable).size)
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn standard_exceptions_fit_a_catch_by_value() {
+    // `catch (std::exception e)` has room for 24 bytes, and the copy
+    // constructor must not write more.
+    let bad_function_call: unsafe extern "win64" fn() = unsafe { cpp("?_Xfunc@tr1@std@@YAXXZ") };
+    unsafe { bad_function_call() };
+    take_events();
+    assert_eq!(
+        raised_types(),
+        [
+            (".?AVbad_function_call@tr1@std@@".to_owned(), 24),
+            (".?AVexception@std@@".to_owned(), 24),
+        ]
+    );
+    let length_error: unsafe extern "win64" fn(*const u8) =
+        unsafe { cpp("?_Xlength_error@std@@YAXPEBD@Z") };
+    unsafe { length_error(c"long".as_ptr().cast()) };
+    take_events();
+    assert_eq!(
+        raised_types(),
+        [
+            (".?AVlength_error@std@@".to_owned(), 56),
+            (".?AVlogic_error@std@@".to_owned(), 56),
+            (".?AVexception@std@@".to_owned(), 24),
+        ]
+    );
+    let raised = RAISED.with(|r| r.borrow().clone());
+    unsafe {
+        let list = (raised[3] + *(raised[2] as *const u32).add(3) as usize) as *const u32;
+        let exception = (raised[3] + *list.add(3) as usize) as *const CatchableType;
+        let copy: unsafe extern "win64" fn(*mut u8, usize) -> *mut u8 =
+            std::mem::transmute(raised[3] + (*exception).copy as usize);
+        // The thrown object is gone with the throwing function's frame, so
+        // copy one of our own.
+        let new: unsafe extern "win64" fn(*mut u8, *const *const i8) -> *mut u8 =
+            c("??0exception@std@@QEAA@AEBQEBD@Z");
+        let mut source = [0u8; 56];
+        new(source.as_mut_ptr(), &c"long".as_ptr());
+        let mut copied = [0xabu8; 56];
+        copy(copied.as_mut_ptr(), source.as_ptr() as usize);
+        assert!(copied[24..].iter().all(|&b| b == 0xab));
+        let what: unsafe extern "win64" fn(*const u8) -> *const i8 =
+            c("?what@exception@std@@UEBAPEBDXZ");
+        assert_eq!(CStr::from_ptr(what(copied.as_ptr())), c"long");
+        let drop: unsafe extern "win64" fn(*mut u8) = c("??1exception@std@@UEAA@XZ");
+        drop(copied.as_mut_ptr());
+        drop(source.as_mut_ptr());
+    }
+}
+
+#[test]
+fn by_reference_only_types_are_not_caught_by_value() {
+    const BY_REFERENCE_ONLY: u32 = 2;
+    let _lock = MEMORY_LOCK.lock().unwrap();
+    let mut function = Function::new(".?AVThing@@", catch_thing as *const () as usize, 0);
+    let thrown = function.thrown(
+        &[(".?AVThing@@", 0)],
+        BY_REFERENCE_ONLY,
+        4,
+        copy_thing as *const () as usize,
+        0,
+    );
+    let mut frame = Frame::new();
+    let thing = 7u32;
+    let throw_info = function.image.address(thrown.throw_info);
+    let mut record = Record::new(
+        CXX,
+        1,
+        &[
+            VC6 as usize,
+            &thing as *const u32 as usize,
+            throw_info,
+            function.image.base,
+        ],
+    );
+    assert_eq!(function.handle(&mut record, &mut frame), 1);
+    assert!(take_events().is_empty());
+}
+
+#[test]
+fn uncaught_exception_counts_rethrows_and_except_blocks() {
+    unsafe extern "win64" fn filter(_pointers: *mut [usize; 2], _frame: usize) -> i32 {
+        1
+    }
+    let uncaught: unsafe extern "win64" fn() -> bool =
+        unsafe { cpp("?uncaught_exception@std@@YA_NXZ") };
+    let throw: unsafe extern "win64" fn(usize, usize) = unsafe { c("_CxxThrowException") };
+    // `throw;` sends an exception on its way again.
+    unsafe { throw(0, 0) };
+    take_events();
+    assert!(unsafe { uncaught() });
+
+    // `__except` catches it.
+    let _lock = MEMORY_LOCK.lock().unwrap();
+    let mut image = Image::new(&[filter as *const () as usize]);
+    let table = image.ints(&[
+        1,
+        image.code(0) as i32,
+        image.code(0x40) as i32,
+        image.rva(filter as *const () as usize) as i32,
+        image.code(0x80) as i32,
+    ]);
+    let mut frame = Frame::new();
+    let mut dispatch = Dispatch {
+        control_pc: image.address(image.code(0x10)),
+        image_base: image.base,
+        function_entry: std::ptr::null(),
+        establisher_frame: frame.address(),
+        target_ip: 0,
+        context: 0,
+        language_handler: 0,
+        handler_data: image.address(table) as *const u32,
+        history_table: 0,
+        scope_index: 0,
+        fill: 0,
+    };
+    let thing = 1u32;
+    let mut record = Record::new(CXX, 1, &[VC6 as usize, &thing as *const u32 as usize, 0, 0]);
+    let handler: Handler = unsafe { c("__C_specific_handler") };
+    unsafe { handler(&mut record, frame.address(), 0, &mut dispatch) };
+    take_events();
+    assert!(!unsafe { uncaught() });
+}
+
+#[test]
+fn recalloc_zeroes_everything_after_the_old_size() {
+    unsafe {
+        let recalloc: unsafe extern "win64" fn(*mut u8, usize, usize) -> *mut u8 = c("_recalloc");
+        let free: unsafe extern "win64" fn(*mut u8) = c("free");
+        let block = recalloc(std::ptr::null_mut(), 1, 10);
+        block.write_bytes(0xff, 10);
+        // Shrinking keeps the block, with its old bytes after the new size.
+        let block = recalloc(block, 1, 1);
+        let block = recalloc(block, 1, 16);
+        assert_eq!(*block, 0xff);
+        assert_eq!(std::slice::from_raw_parts(block.add(1), 15), [0; 15]);
+        free(block);
+    }
+}
+
+#[test]
+fn only_one_thread_takes_a_facets_last_reference() {
+    let decref: unsafe extern "win64" fn(usize) -> usize =
+        unsafe { cpp("?_Decref@facet@locale@std@@QEAAPEAV123@XZ") };
+    const THREADS: usize = 8;
+    for _ in 0..300 {
+        // A facet: its function table, then its count.
+        let facet = [0usize, THREADS];
+        let address = facet.as_ptr() as usize;
+        let barrier = std::sync::Barrier::new(THREADS);
+        let last = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| {
+                    barrier.wait();
+                    if unsafe { decref(address) } != 0 {
+                        last.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        assert_eq!(last.into_inner(), 1);
+    }
+}
+
 #[test]
 fn new_and_delete() {
     unsafe {
@@ -973,6 +1155,16 @@ fn printf_formats_like_visual_cpp_2010() {
         "wide|wide"
     );
     assert_eq!(format(c"(null) %s", &[0]), "(null) (null)");
+}
+
+#[test]
+fn narrow_c_writes_the_byte_itself() {
+    let vsnprintf: unsafe extern "win64" fn(*mut u8, usize, *const i8, *const u64) -> i32 =
+        unsafe { c("_vsnprintf") };
+    let mut buffer = [0u8; 8];
+    let args = [0xe9u64, 0x41];
+    let n = unsafe { vsnprintf(buffer.as_mut_ptr(), 8, c"%c%c".as_ptr(), args.as_ptr()) };
+    assert_eq!(&buffer[..n as usize], [0xe9, 0x41]);
 }
 
 #[test]
@@ -1166,6 +1358,30 @@ fn math_and_the_control_word() {
 // Files.
 
 type File = *mut u8;
+
+#[test]
+fn fclose_waits_for_a_thread_that_locked_the_file() {
+    std::fs::create_dir_all(fake_mac_path("C:\\locked")).unwrap();
+    let fopen: unsafe extern "win64" fn(*const i8, *const i8) -> File = unsafe { c("fopen") };
+    let fclose: unsafe extern "win64" fn(File) -> i32 = unsafe { c("fclose") };
+    let lock: unsafe extern "win64" fn(File) = unsafe { c("_lock_file") };
+    let unlock: unsafe extern "win64" fn(File) = unsafe { c("_unlock_file") };
+    let file = unsafe { fopen(c"C:\\locked\\file.txt".as_ptr(), c"w".as_ptr()) } as usize;
+    assert_ne!(file, 0);
+    let (locked, is_locked) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || unsafe {
+        lock(file as File);
+        locked.send(()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        unlock(file as File);
+    });
+    is_locked.recv().unwrap();
+    let (closed, is_closed) = std::sync::mpsc::channel();
+    std::thread::spawn(move || closed.send(unsafe { fclose(file as File) }).unwrap());
+    let result = is_closed.recv_timeout(std::time::Duration::from_secs(5));
+    assert_eq!(result, Ok(0), "fclose never finished");
+    holder.join().unwrap();
+}
 
 #[test]
 fn text_files_turn_newlines_into_crlf() {

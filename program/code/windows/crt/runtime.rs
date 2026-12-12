@@ -14,12 +14,28 @@ use super::{
 };
 
 // Memory. The Mac's malloc hands out 16-byte-aligned blocks, like Windows'.
+//
+// A block can be bigger than asked for, and the Mac's malloc_size tells
+// only that bigger size. So the extra bytes are always zero: `_recalloc`
+// then needn't know the size asked for, which Windows' remembers, to give
+// zeros after it.
+
+/// Zeroes the bytes of `block` after the first `size`.
+unsafe fn clear_extra(block: *mut c_void, size: usize) {
+    if !block.is_null() {
+        let usable = mac::malloc_size(block);
+        if usable > size {
+            std::ptr::write_bytes(block.cast::<u8>().add(size), 0, usable - size);
+        }
+    }
+}
 
 unsafe extern "win64" fn malloc(size: usize) -> *mut c_void {
     let block = mac::malloc(size);
     if block.is_null() {
         set_errno(ENOMEM);
     }
+    clear_extra(block, size);
     block
 }
 
@@ -28,6 +44,7 @@ unsafe extern "win64" fn calloc(count: usize, size: usize) -> *mut c_void {
     if block.is_null() {
         set_errno(ENOMEM);
     }
+    clear_extra(block, count.saturating_mul(size));
     block
 }
 
@@ -40,6 +57,7 @@ unsafe extern "win64" fn realloc(block: *mut c_void, size: usize) -> *mut c_void
     if block.is_null() {
         set_errno(ENOMEM);
     }
+    clear_extra(block, size);
     block
 }
 
