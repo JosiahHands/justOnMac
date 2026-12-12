@@ -7627,7 +7627,8 @@ unsafe fn make_pipeline(
             };
             // Metal wants a power of two for pow2 and an even number for the
             // others, even fractional odd, which then stops one below it.
-            let most = (t.max_factor.max(1.0).min(64.0)).ceil() as u32;
+            // A NaN from the shader counts as 1.
+            let most = t.max_factor.max(1.0).clamp(1.0, 64.0).ceil() as u32;
             let most = match partition {
                 0 => most.next_power_of_two(),
                 _ => most.next_multiple_of(2),
