@@ -1124,7 +1124,6 @@ pub mod handles {
         insert(Arc::new(Event(Waitable::new(Signal::Event {
             manual: manual_reset,
             set,
-            pulsed: Vec::new(),
         }))))
     }
 
@@ -1181,9 +1180,6 @@ pub mod handles {
         Event {
             manual: bool,
             set: bool,
-            /// The [`thread_key`]s of the threads that `PulseEvent` woke,
-            /// which haven't seen it yet.
-            pulsed: Vec<u32>,
         },
         /// Owned by the thread with this [`thread_key`], or 0.
         Mutex {
@@ -1210,7 +1206,7 @@ pub mod handles {
     impl Signal {
         fn ready(&mut self, me: u32, now: Instant) -> bool {
             match self {
-                Signal::Event { set, pulsed, .. } => *set || pulsed.contains(&me),
+                Signal::Event { set, .. } => *set,
                 Signal::Mutex { owner, .. } => *owner == 0 || *owner == me,
                 Signal::Semaphore { count, .. } => *count > 0,
                 Signal::Ended(ended) => *ended,
@@ -1233,20 +1229,7 @@ pub mod handles {
         /// mutex was abandoned.
         fn take(&mut self, me: u32) -> (bool, bool) {
             match self {
-                Signal::Event {
-                    manual,
-                    set,
-                    pulsed,
-                } => {
-                    if *set {
-                        *set = *set && *manual;
-                    } else if *manual {
-                        pulsed.retain(|&key| key != me);
-                    } else {
-                        // A pulse wakes one thread of an auto-reset event.
-                        pulsed.clear();
-                    }
-                }
+                Signal::Event { manual, set } => *set = *manual,
                 Signal::Timer {
                     manual: false, set, ..
                 } => *set = false,
@@ -1285,11 +1268,42 @@ pub mod handles {
         wake: Condvar,
         /// Its thread's [`thread_key`].
         key: u32,
+        /// What its thread is waiting for, so `PulseEvent` can end the wait.
+        /// Only used while `SIGNALS` is locked.
+        wait: UnsafeCell<Option<Wait>>,
     }
+
+    // SAFETY: `wait` is only used while `SIGNALS` is locked.
+    unsafe impl Sync for Waiter {}
+    unsafe impl Send for Waiter {}
+
+    impl Waiter {
+        fn wait<R>(
+            &self,
+            _locked: &MutexGuard<()>,
+            work: impl FnOnce(&mut Option<Wait>) -> R,
+        ) -> R {
+            // SAFETY: `SIGNALS` is locked, and `work` can't lock it again.
+            work(unsafe { &mut *self.wait.get() })
+        }
+    }
+
+    /// A wait in progress.
+    struct Wait {
+        objects: Vec<Arc<dyn Object>>,
+        all: bool,
+        /// How it ended, if another thread ended it.
+        done: Option<Done>,
+    }
+
+    /// What a wait returns, and which of its objects are mutexes that its
+    /// thread now owns.
+    type Done = (u32, Vec<usize>);
 
     thread_local!(static WAITER: Arc<Waiter> = Arc::new(Waiter {
         wake: Condvar::new(),
         key: thread_key(),
+        wait: UnsafeCell::new(None),
     }));
 
     /// The mutexes a thread owns. When it ends, they're abandoned.
@@ -1298,9 +1312,10 @@ pub mod handles {
         mutexes: RefCell<Vec<Arc<dyn Object>>>,
     }
 
-    impl Drop for OwnedMutexes {
-        fn drop(&mut self) {
-            for object in self.mutexes.get_mut().drain(..) {
+    impl OwnedMutexes {
+        fn abandon(&self) {
+            let mutexes = std::mem::take(&mut *self.mutexes.borrow_mut());
+            for object in mutexes {
                 if let Some(waitable) = object.waitable() {
                     waitable.change(|signal| {
                         if let Signal::Mutex {
@@ -1320,6 +1335,12 @@ pub mod handles {
         }
     }
 
+    impl Drop for OwnedMutexes {
+        fn drop(&mut self) {
+            self.abandon();
+        }
+    }
+
     thread_local!(static OWNED: OwnedMutexes = OwnedMutexes {
         key: thread_key(),
         mutexes: RefCell::new(Vec::new()),
@@ -1336,6 +1357,13 @@ pub mod handles {
         });
     }
 
+    /// This thread is ending, so the mutexes it still owns are abandoned and
+    /// the threads waiting for them wake. A thread that called `ExitThread`
+    /// may not end on macOS until later, such as the game's first thread.
+    pub fn abandon_owned() {
+        let _ = OWNED.try_with(OwnedMutexes::abandon);
+    }
+
     /// This thread released a mutex completely.
     pub fn note_released(object: &dyn Object) {
         let _ = OWNED.try_with(|owned| {
@@ -1350,8 +1378,10 @@ pub mod handles {
         std::ptr::addr_eq(Arc::as_ptr(a), b as *const dyn Object)
     }
 
-    /// Like `PulseEvent`: wakes the threads waiting for an event, or one
-    /// of them for an auto-reset event, and leaves it reset.
+    /// Like `PulseEvent`: ends the waits that the event being set would
+    /// end right now, or one of them for an auto-reset event, and leaves it
+    /// reset. A thread waiting for all of several objects only wakes if the
+    /// others are ready too.
     pub fn pulse_event(handle: usize) -> bool {
         let Some(object) = get(handle) else {
             return false;
@@ -1360,22 +1390,79 @@ pub mod handles {
             return false;
         };
         let locked = lock(&SIGNALS);
-        let waiting: Vec<u32> =
-            waitable.waiters(&locked, |waiters| waiters.iter().map(|w| w.key).collect());
-        let pulsed = waitable.with(&locked, |signal| match signal {
-            Signal::Event { set, pulsed, .. } => {
-                *set = false;
-                *pulsed = waiting;
+        let is_event = waitable.with(&locked, |signal| match signal {
+            Signal::Event { set, .. } => {
+                *set = true;
                 true
             }
             _ => false,
         });
-        waitable.waiters(&locked, |waiters| {
-            for waiter in waiters.iter() {
+        if !is_event {
+            return false;
+        }
+        let now = Instant::now();
+        let waiters = waitable.waiters(&locked, |waiters| waiters.clone());
+        for waiter in waiters {
+            // Taking an auto-reset event resets it, so nobody after gets it.
+            let ended = waiter.wait(&locked, |wait| match wait {
+                Some(wait) if wait.done.is_none() => {
+                    wait.done = complete(&locked, &wait.objects, wait.all, waiter.key, now);
+                    wait.done.is_some()
+                }
+                _ => false,
+            });
+            if ended {
                 waiter.wake.notify_one();
             }
+        }
+        waitable.with(&locked, |signal| {
+            if let Signal::Event { set, .. } = signal {
+                *set = false;
+            }
         });
-        pulsed
+        true
+    }
+
+    /// Ends a wait for `objects` if it can end now: takes their signals for
+    /// thread `me`, and returns what the wait returns and which of them are
+    /// mutexes that `me` now owns.
+    fn complete(
+        locked: &MutexGuard<()>,
+        objects: &[Arc<dyn Object>],
+        all: bool,
+        me: u32,
+        now: Instant,
+    ) -> Option<Done> {
+        let ready = |i: &usize| {
+            objects[*i]
+                .waitable()
+                .is_none_or(|w| w.with(locked, |signal| signal.ready(me, now)))
+        };
+        let chosen: Vec<usize> = match all {
+            true if (0..objects.len()).all(|i| ready(&i)) => (0..objects.len()).collect(),
+            true => return None,
+            false => vec![(0..objects.len()).find(ready)?],
+        };
+        let mut owned = Vec::new();
+        let mut abandoned = None;
+        for &i in &chosen {
+            let Some(waitable) = objects[i].waitable() else {
+                continue;
+            };
+            let (now_owned, was_abandoned) = waitable.with(locked, |signal| signal.take(me));
+            if now_owned {
+                owned.push(i);
+            }
+            if was_abandoned && abandoned.is_none() {
+                abandoned = Some(i);
+            }
+        }
+        let result = match abandoned {
+            Some(i) => WAIT_ABANDONED_0 + i as u32,
+            None if all => WAIT_OBJECT_0,
+            None => WAIT_OBJECT_0 + chosen[0] as u32,
+        };
+        Some((result, owned))
     }
 
     /// A kernel object's signal and the threads waiting for it.
@@ -1442,43 +1529,26 @@ pub mod handles {
         let waiter = WAITER.with(Arc::clone);
         let mut locked = lock(&SIGNALS);
         let mut registered = false;
-        let result = loop {
+        let (result, owned) = loop {
+            // A pulse may have ended the wait while this thread slept.
+            if let Some(done) = waiter.wait(&locked, |wait| wait.as_mut()?.done.take()) {
+                break done;
+            }
             let now = Instant::now();
-            let mut ready = waitables
-                .iter()
-                .map(|w| w.is_none_or(|w| w.with(&locked, |s| s.ready(me, now))));
-            let take = |i: usize| -> bool {
-                let Some(waitable) = waitables[i] else {
-                    return false;
-                };
-                let (owned, abandoned) = waitable.with(&locked, |signal| signal.take(me));
-                if owned {
-                    note_owned(objects[i].clone());
-                }
-                abandoned
-            };
-            if all {
-                if ready.all(|ready| ready) {
-                    let abandoned = (0..waitables.len())
-                        .map(take)
-                        .collect::<Vec<_>>()
-                        .iter()
-                        .position(|&abandoned| abandoned);
-                    break match abandoned {
-                        Some(i) => WAIT_ABANDONED_0 + i as u32,
-                        None => WAIT_OBJECT_0,
-                    };
-                }
-            } else if let Some(i) = ready.position(|ready| ready) {
-                break match take(i) {
-                    true => WAIT_ABANDONED_0 + i as u32,
-                    false => WAIT_OBJECT_0 + i as u32,
-                };
+            if let Some(done) = complete(&locked, objects, all, me, now) {
+                break done;
             }
             if deadline.is_some_and(|deadline| now >= deadline) {
-                break WAIT_TIMEOUT;
+                break (WAIT_TIMEOUT, Vec::new());
             }
             if !registered {
+                waiter.wait(&locked, |wait| {
+                    *wait = Some(Wait {
+                        objects: objects.to_vec(),
+                        all,
+                        done: None,
+                    })
+                });
                 for waitable in waitables.iter().flatten() {
                     waitable.waiters(&locked, |waiters| waiters.push(waiter.clone()));
                 }
@@ -1503,19 +1573,18 @@ pub mod handles {
             };
         };
         if registered {
+            waiter.wait(&locked, |wait| *wait = None);
             for waitable in waitables.iter().flatten() {
-                // A pulse it didn't take is gone.
-                waitable.with(&locked, |signal| {
-                    if let Signal::Event { pulsed, .. } = signal {
-                        pulsed.retain(|&key| key != me);
-                    }
-                });
                 waitable.waiters(&locked, |waiters| {
                     if let Some(i) = waiters.iter().position(|w| Arc::ptr_eq(w, &waiter)) {
                         waiters.swap_remove(i);
                     }
                 });
             }
+        }
+        drop(locked);
+        for i in owned {
+            note_owned(objects[i].clone());
         }
         result
     }
@@ -1720,7 +1789,6 @@ unsafe extern "win64" fn CreateEventA(_: usize, manual: Bool, set: Bool, name: *
         new_sync(Signal::Event {
             manual: manual != 0,
             set: set != 0,
-            pulsed: Vec::new(),
         }),
     )
 }
@@ -1737,7 +1805,6 @@ unsafe extern "win64" fn CreateEventW(
         new_sync(Signal::Event {
             manual: manual != 0,
             set: set != 0,
-            pulsed: Vec::new(),
         }),
     )
 }
@@ -1750,11 +1817,7 @@ unsafe extern "win64" fn CreateEventExA(_: usize, name: *const u8, flags: u32, _
     let set = flags & CREATE_EVENT_INITIAL_SET != 0;
     create_named(
         unsafe { ansi(name) },
-        new_sync(Signal::Event {
-            manual,
-            set,
-            pulsed: Vec::new(),
-        }),
+        new_sync(Signal::Event { manual, set }),
     )
 }
 
@@ -1763,11 +1826,7 @@ unsafe extern "win64" fn CreateEventExW(_: usize, name: *const u16, flags: u32, 
     let set = flags & CREATE_EVENT_INITIAL_SET != 0;
     create_named(
         unsafe { wide(name) },
-        new_sync(Signal::Event {
-            manual,
-            set,
-            pulsed: Vec::new(),
-        }),
+        new_sync(Signal::Event { manual, set }),
     )
 }
 
@@ -2615,6 +2674,9 @@ fn current_thread() -> Arc<dyn Object> {
 /// waiting for it wake. The loader calls this for every Windows thread,
 /// including the game's first one, which `CreateThread` didn't start.
 pub fn thread_ended(id: u32, code: u32) {
+    // It runs on the thread that ended, which may stay alive on macOS, so its
+    // mutexes are abandoned before anyone waiting for it wakes.
+    handles::abandon_owned();
     let ended = lock(&THREADS).remove(&id);
     if let Some(thread) = ended {
         thread.end(code);
@@ -8130,17 +8192,23 @@ unsafe fn module_handle_ex(flags: u32, name: usize, module: *mut usize, wide_nam
     if module.is_null() {
         return fail(ERROR_INVALID_PARAMETER, FALSE);
     }
-    let found = if flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS != 0 {
-        loader::module_containing(name).unwrap_or_else(|| fail(ERROR_MOD_NOT_FOUND, 0))
-    } else if wide_name {
-        module_handle(unsafe { wide(name as *const u16) })
-    } else {
-        module_handle(unsafe { ansi(name as *const u8) })
+    let find = || {
+        if flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS != 0 {
+            return loader::module_containing(name);
+        }
+        let name = match wide_name {
+            true => unsafe { wide(name as *const u16) },
+            false => unsafe { ansi(name as *const u8) },
+        };
+        loader::module_handle(name.map(|name| module_name(&name)).as_deref())
     };
-    // Unlike GetModuleHandle, this counts a use, which FreeLibrary ends.
-    if found != 0 && flags & GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT == 0 {
-        loader::add_reference(found, flags & GET_MODULE_HANDLE_EX_FLAG_PIN != 0);
-    }
+    // Unlike GetModuleHandle, this counts a use, which FreeLibrary ends. The
+    // loader finds and counts it at once, so FreeLibrary can't unload it in
+    // between.
+    let count = flags & GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT == 0;
+    let pin = flags & GET_MODULE_HANDLE_EX_FLAG_PIN != 0;
+    let found =
+        loader::reference_module(find, count, pin).unwrap_or_else(|| fail(ERROR_MOD_NOT_FOUND, 0));
     unsafe { *module = found };
     (found != 0) as Bool
 }

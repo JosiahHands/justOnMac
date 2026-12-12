@@ -255,6 +255,13 @@ mod loader {
     }
 
     #[test]
+    fn a_first_thread_that_calls_exit_thread_abandons_its_mutexes() {
+        // Its macOS thread lives on until the program ends, but the thread
+        // waiting for its mutex must hear that it was abandoned.
+        assert_exits(&run("basics.exe", "exit-main-thread-owning-a-mutex"), 0);
+    }
+
+    #[test]
     fn a_forwarded_export_starts_its_dll_first() {
         assert_exits(&run("basics.exe", "forwarder"), 0);
     }
@@ -407,6 +414,8 @@ mod loader {
         suspending_and_resuming_never_loses_a_thread(kernel32);
         broken_dlls_are_refused(folder);
         load_library_keeps_the_folder(folder, kernel32);
+        a_path_loads_that_file(folder);
+        module_handle_ex_never_finds_an_unloaded_module(kernel32);
     }
 
     fn kernel32_function<F: Copy>(kernel32: usize, name: &str) -> F {
@@ -503,6 +512,31 @@ mod loader {
         u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize
     }
 
+    /// Where an RVA is in a PE file.
+    fn file_offset(file: &[u8], rva: usize) -> usize {
+        let pe = u32_at(file, 0x3c);
+        let optional_size = u16::from_le_bytes([file[pe + 20], file[pe + 21]]) as usize;
+        let count = u16::from_le_bytes([file[pe + 6], file[pe + 7]]) as usize;
+        let sections = pe + 24 + optional_size;
+        (0..count)
+            .map(|index| sections + index * 40)
+            .find_map(|at| {
+                let (address, size) = (u32_at(file, at + 12), u32_at(file, at + 16));
+                (address..address + size)
+                    .contains(&rva)
+                    .then(|| u32_at(file, at + 20) + rva - address)
+            })
+            .unwrap()
+    }
+
+    /// The file offset of the helper's first import descriptor.
+    fn first_import(file: &[u8]) -> usize {
+        let optional = u32_at(file, 0x3c) + 24;
+        let imports = u32_at(file, optional + 112 + 8);
+        assert_ne!(imports, 0, "the helper imports from kernel32");
+        file_offset(file, imports)
+    }
+
     fn broken_dlls_are_refused(folder: &Path) {
         let headers = |file: &[u8]| {
             let pe = u32_at(file, 0x3c);
@@ -522,22 +556,124 @@ mod loader {
         // address that's taken, so the loader has to move it.
         let taken = loader::module_handle(Some("kernel32.dll")).unwrap();
         let path = broken_helper(folder, "bad_relocation.dll", |file| {
-            let (optional, sections, count) = headers(file);
+            let (optional, _, _) = headers(file);
             file[optional + 24..optional + 32].copy_from_slice(&(taken as u64).to_le_bytes());
             let relocations = u32_at(file, optional + 112 + 5 * 8);
             assert_ne!(relocations, 0);
-            let offset = (0..count)
-                .map(|index| sections + index * 40)
-                .find_map(|at| {
-                    let (address, size) = (u32_at(file, at + 12), u32_at(file, at + 16));
-                    (address..address + size)
-                        .contains(&relocations)
-                        .then(|| u32_at(file, at + 20) + relocations - address)
-                })
-                .unwrap();
+            let offset = file_offset(file, relocations);
             file[offset..offset + 4].copy_from_slice(&0x7000_0000u32.to_le_bytes());
         });
         assert_eq!(loader::load_library(&path), None);
+        // Imports whose DLL name, or whose table of addresses, is far
+        // outside the image. The loader mustn't read or write there.
+        let outside = 0xffff_0000u32.to_le_bytes();
+        let path = broken_helper(folder, "bad_import_name.dll", |file| {
+            let descriptor = first_import(file);
+            file[descriptor + 12..descriptor + 16].copy_from_slice(&outside);
+        });
+        assert_eq!(loader::load_library(&path), None);
+        let path = broken_helper(folder, "bad_import_slots.dll", |file| {
+            let descriptor = first_import(file);
+            assert_ne!(u32_at(file, descriptor), 0, "it has a lookup table");
+            file[descriptor + 16..descriptor + 20].copy_from_slice(&outside);
+        });
+        assert_eq!(loader::load_library(&path), None);
+        // A lookup table with no end, which runs off the image.
+        let path = broken_helper(folder, "endless_imports.dll", |file| {
+            let descriptor = first_import(file);
+            let names = file_offset(file, u32_at(file, descriptor));
+            let end = names + 8 * (0..).find(|&i| u32_at(file, names + i * 8) == 0).unwrap();
+            let first = file[names..names + 8].to_vec();
+            file[end..end + 8].copy_from_slice(&first);
+            // Every entry after it, up to the end of the file, names the
+            // first function again.
+            let mut at = end;
+            while at + 8 <= file.len() {
+                file[at..at + 8].copy_from_slice(&first);
+                at += 8;
+            }
+        });
+        assert_eq!(loader::load_library(&path), None);
+        // None of them stayed loaded.
+        for name in [
+            "bad_import_name.dll",
+            "bad_import_slots.dll",
+            "endless_imports.dll",
+        ] {
+            assert_eq!(loader::module_handle(Some(name)), None, "{name}");
+        }
+    }
+
+    /// A path loads that file, even when a file with the same name from
+    /// another folder is loaded.
+    fn a_path_loads_that_file(folder: &Path) {
+        fs::create_dir_all(folder.join("other")).unwrap();
+        fs::copy(folder.join("helper.dll"), folder.join("other/helper2.dll")).unwrap();
+        let path =
+            |module: usize| loader::module_path(module).map(|p| fs::canonicalize(p).unwrap());
+        let first = loader::load_library("S:\\sub\\helper2.dll").expect("sub\\helper2.dll loads");
+        let second =
+            loader::load_library("S:\\other\\helper2.dll").expect("other\\helper2.dll loads");
+        assert_ne!(first, second);
+        assert_eq!(
+            path(second),
+            Some(fs::canonicalize(folder.join("other/helper2.dll")).unwrap())
+        );
+        // The same file again, however it's spelled, is the same module.
+        assert_eq!(
+            loader::load_library("S:\\other\\..\\sub\\HELPER2.DLL"),
+            Some(first)
+        );
+        // A name alone is the one loaded first.
+        assert_eq!(loader::load_library("helper2"), Some(first));
+        for module in [first, first, first, second] {
+            assert!(loader::free_library(module));
+        }
+        assert_eq!(loader::module_handle(Some("helper2.dll")), None);
+    }
+
+    /// One thread loads and frees the helper over and over while another
+    /// asks GetModuleHandleEx for it. Whenever that finds it, it has to stay
+    /// loaded until that use is freed.
+    fn module_handle_ex_never_finds_an_unloaded_module(kernel32: usize) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        type HandleEx = unsafe extern "win64" fn(u32, usize, *mut usize) -> i32;
+        let module_handle_ex: HandleEx = kernel32_function(kernel32, "GetModuleHandleExW");
+        let done = Arc::new(AtomicBool::new(false));
+        let loads = {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                for round in 0..500 {
+                    let helper = loader::load_library("S:\\helper.dll").expect("helper loads");
+                    // Long enough, some of the time, for the other thread
+                    // to find it, and to be in the middle when it's freed.
+                    std::thread::sleep(std::time::Duration::from_micros(round % 40));
+                    assert!(
+                        loader::free_library(helper),
+                        "the helper was freed too often"
+                    );
+                }
+                done.store(true, SeqCst);
+            })
+        };
+        let name: Vec<u16> = "helper.dll\0".encode_utf16().collect();
+        let mut found_it = 0;
+        while !done.load(SeqCst) {
+            let mut found = 0;
+            // SAFETY: GetModuleHandleExW with a name, counting a use.
+            if unsafe { module_handle_ex(0, name.as_ptr() as usize, &mut found) } != 0 {
+                found_it += 1;
+                assert!(loader::module_path(found).is_some(), "it was unloaded");
+                assert!(
+                    loader::free_library(found),
+                    "the helper was freed too often"
+                );
+            }
+        }
+        loads.join().unwrap();
+        assert!(found_it > 0, "GetModuleHandleEx never found the helper");
+        assert_eq!(loader::module_handle(Some("helper.dll")), None);
     }
 
     fn load_library_keeps_the_folder(folder: &Path, kernel32: usize) {

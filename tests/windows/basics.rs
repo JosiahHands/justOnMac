@@ -48,6 +48,7 @@ unsafe extern "system" {
         id: *mut u32,
     ) -> usize;
     fn WaitForSingleObject(handle: usize, timeout: u32) -> u32;
+    fn CreateMutexW(security: usize, owned: i32, name: *const u16) -> usize;
     fn GetExitCodeThread(handle: usize, code: *mut u32) -> i32;
     fn LoadLibraryA(name: *const u8) -> usize;
     fn GetModuleHandleExW(flags: u32, name: usize, module: *mut usize) -> i32;
@@ -150,6 +151,15 @@ unsafe extern "system" fn wait_for_main(main: usize) -> u32 {
     }
 }
 
+/// Waits for a mutex that the program's first thread owned when it called
+/// ExitThread, so it was abandoned.
+unsafe extern "system" fn wait_for_abandoned(mutex: usize) -> u32 {
+    unsafe {
+        check(WaitForSingleObject(mutex, 5000) == 0x80, 11);
+        ExitProcess(0)
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn start(peb_argument: usize) -> u32 {
     unsafe {
@@ -170,6 +180,12 @@ pub unsafe extern "system" fn start(peb_argument: usize) -> u32 {
                 5,
             );
             check(CreateThread(0, 0, wait_for_main, main, 0, core::ptr::null_mut()) != 0, 6);
+            ExitThread(43);
+        }
+        if last_argument_is("exit-main-thread-owning-a-mutex") {
+            let mutex = CreateMutexW(0, 1, core::ptr::null());
+            check(mutex != 0, 5);
+            check(CreateThread(0, 0, wait_for_abandoned, mutex, 0, core::ptr::null_mut()) != 0, 6);
             ExitThread(43);
         }
         if last_argument_is("forwarder") {
