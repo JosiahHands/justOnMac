@@ -32,6 +32,35 @@ extern "C" fn stop_requested(_: c_int) {
 unsafe extern "C" {
     fn signal(signal: c_int, handler: extern "C" fn(c_int)) -> usize;
     fn kill(pid: c_int, signal: c_int) -> c_int;
+    fn localtime_r(time: *const i64, result: *mut Tm) -> *mut Tm;
+}
+
+/// macOS's `struct tm`.
+#[repr(C)]
+struct Tm {
+    fields: [c_int; 9],
+    gmtoff: std::ffi::c_long,
+    zone: *mut std::ffi::c_char,
+}
+
+/// `time` moved by this Mac's time zone, so `date_and_time` shows local time.
+fn local(time: SystemTime) -> SystemTime {
+    let seconds = time
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs() as i64);
+    let mut tm = Tm {
+        fields: [0; 9],
+        gmtoff: 0,
+        zone: std::ptr::null_mut(),
+    };
+    if unsafe { localtime_r(&seconds, &mut tm) }.is_null() {
+        return time;
+    }
+    let offset = Duration::from_secs(tm.gmtoff.unsigned_abs());
+    match tm.gmtoff >= 0 {
+        true => time + offset,
+        false => time.checked_sub(offset).unwrap_or(time),
+    }
 }
 
 const SIGHUP: c_int = 1;
@@ -280,7 +309,7 @@ pub fn bring_old_saves(
             false => missing || (needed && fresh),
         }
     });
-    let backup = new.with_file_name(format!("Saves backup {}", date_and_time(now)));
+    let backup = new.with_file_name(format!("Saves backup {}", date_and_time(local(now))));
     for profile in &profiles {
         let mut name = OsString::from(".");
         name.push(profile);
@@ -317,7 +346,7 @@ fn copy_folder(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Like "2026-12-12 15.04.05", in UTC. Uses dots, because macOS shows colons
+/// Like "2026-12-12 15.04.05", in UTC; pass `local(time)` for local time. Uses dots, because macOS shows colons
 /// in file names as slashes.
 pub fn date_and_time(time: SystemTime) -> String {
     let seconds = time

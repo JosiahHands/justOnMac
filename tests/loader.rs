@@ -189,9 +189,20 @@ fn brings_the_players_progress_from_bridgeplay() {
         ]
     );
     // What it replaced is kept, and Bridgeplay's drive isn't changed.
-    let backup = new_saves.with_file_name("Saves backup 2026-06-12 15.04.05");
+    // Named by the local date and time, which `dates_backups` checks.
+    let backups: Vec<_> = fs::read_dir(new_saves.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("Saves backup 2026-06-1"))
+        })
+        .collect();
+    assert_eq!(backups.len(), 1);
+    let backup = &backups[0];
     assert_eq!(
-        files(&backup),
+        files(backup),
         [
             "0/settings.json=new settings",
             "765/items=new items",
