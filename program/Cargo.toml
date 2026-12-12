@@ -41,8 +41,12 @@ path = "../tests/download.rs"
 [[test]]
 name = "windows_steam"
 path = "../tests/windows_steam.rs"
+
+[[test]]
 name = "windows_audio"
 path = "../tests/windows_audio.rs"
+
+[[test]]
 name = "shaders"
 path = "../tests/shaders.rs"
 
