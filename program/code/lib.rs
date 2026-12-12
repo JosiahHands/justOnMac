@@ -1,56 +1,28 @@
 //! Sets up the Steam version of Just Cause 3 to run on this Mac.
 //!
-//! Bridgeplay does the actual work of running the game. It adds Wine to Mac
-//! Steam, so the game starts from Steam's Play button.
+//! justOnMac runs the game itself, with its own Windows code (see windows/).
+//! Setup sets Steam to act like it's on Windows, so Steam downloads and
+//! updates the Windows version, and sets the game's launch option so that
+//! Steam's Play button starts it with justOnMac.
 
-pub mod crypto;
-pub mod download;
 pub mod launcher;
 pub mod mac;
 pub mod objc;
-pub mod unzip;
 pub mod windows;
 
-use std::ffi::{CString, c_char, c_int};
 use std::fmt::Display;
 use std::fs::File;
 use std::io::{self, BufRead, Write};
 use std::iter::Peekable;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::str::Chars;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
-
-use download::Failure;
+use std::time::Duration;
 use std::{env, fs, thread};
 
 /// Errors are messages to show the user.
 pub type Result<T> = std::result::Result<T, String>;
-
-// To change the Bridgeplay version, update both the URL and the checksum.
-const BRIDGEPLAY_URL: &str =
-    "https://github.com/raymondchins/Bridgeplay/releases/download/v0.7.74/Bridgeplay.zip";
-const BRIDGEPLAY_SHA256: &str = "066a1966b709e1b9c91742a073e7ffbd752d2be72e1ae24fee88a4e5fc189988";
-/// The version in that download. An older copy that setup installed is
-/// updated, because 0.7.71 could get stuck before the game's first frame.
-const BRIDGEPLAY_VERSION: &str = "0.7.74";
-
-/// Matches only apps signed with the Bridgeplay developer's Apple certificate.
-const BRIDGEPLAY_SIGNATURE: &str = "=identifier \"com.bridgeplay.Bridgeplay\" \
-    and anchor apple generic \
-    and certificate 1[field.1.2.840.113635.100.6.2.6] exists \
-    and certificate leaf[field.1.2.840.113635.100.6.1.13] exists \
-    and certificate leaf[subject.OU] = \"AF38EA29BA\"";
-
-// Apple's graphics (the Game Porting Toolkit), packaged by Bridgeplay. This
-// file changes with Bridgeplay's releases, so it has a signature instead of a
-// fixed checksum.
-const GRAPHICS_URL: &str = "https://github.com/raymondchins/Bridgeplay/releases/download/installer/Bridgeplay-Installer.zip";
-const BRIDGEPLAY_PUBLIC_KEY: &str = "KrO6vVqAJozBSnfrLuyhBU/Kfhg8klI8ftl7CQ2sV98=";
-const D3DMETAL: &str = "external/D3DMetal.framework";
 
 /// Everything setup uses outside its own code, so tests can replace it.
 pub struct Paths {
@@ -62,11 +34,9 @@ pub struct Paths {
     pub steam_dir: PathBuf,
     pub steam_app: PathBuf,
     pub shortcut: PathBuf,
-    /// Bridgeplay's data folder. Its location can't be changed.
-    pub bridgeplay_data: PathBuf,
-    /// Our program folder. Everything we download or save goes in here.
+    /// Our program folder. Everything we save goes in here.
     pub program_dir: PathBuf,
-    /// How setup opens, finds and checks other apps.
+    /// How setup opens and finds other apps.
     pub system: System,
     /// Exists if Apple's Rosetta is installed.
     pub rosetta: PathBuf,
@@ -74,38 +44,18 @@ pub struct Paths {
     pub window: Option<fn(Message)>,
 }
 
-/// How setup opens, finds and checks other apps. Tests replace these, so they
-/// can't open, close or change real apps.
+/// How setup opens and finds other apps. Tests replace these, so they can't
+/// open or close real apps.
 pub struct System {
     /// Opens a link, like `open [-g] [-a app] link`. With `in_background`,
     /// the app isn't brought to the front.
     pub open_url: Box<OpenUrl>,
     /// Whether this user has a program with this name open.
     pub is_running: Box<IsRunning>,
-    /// Whether an app's signature shows it hasn't been changed.
-    pub signature_is_valid: Box<dyn Fn(&Path) -> bool>,
-    /// Starts an app with these arguments, saving what it prints in these
-    /// files. macOS asks for permissions on the app's behalf, not ours.
-    pub start_app: Box<StartApp>,
 }
 
 pub type OpenUrl = dyn Fn(&str, Option<&Path>, bool) -> Result<()>;
 pub type IsRunning = dyn Fn(u32, &str) -> Result<bool>;
-pub type StartApp = dyn Fn(&Path, &[&str], &Path, &Path) -> Result<Box<dyn Running>>;
-
-/// An app that `System::start_app` started.
-pub trait Running {
-    /// Whether it has closed.
-    fn has_closed(&mut self) -> Result<bool>;
-}
-
-impl Running for mac::AppProcess {
-    fn has_closed(&mut self) -> Result<bool> {
-        self.try_wait()
-            .map(|status| status.is_some())
-            .map_err(|error| format!("Could not wait for the app: {error}"))
-    }
-}
 
 impl System {
     /// The real ones, which use macOS.
@@ -117,11 +67,6 @@ impl System {
                     .iter()
                     .any(|process| process.uid == user && process.name == name))
             }),
-            signature_is_valid: Box::new(|app| mac::check_signature(app, None, false).is_ok()),
-            start_app: Box::new(|app, args, output, errors| {
-                let app = mac::spawn_app(app, args, output, errors)?;
-                Ok(Box::new(app))
-            }),
         }
     }
 }
@@ -130,8 +75,6 @@ impl System {
 pub enum Message<'a> {
     /// What it's doing now.
     Status(&'a str),
-    /// How far along that is. Each one replaces the last.
-    Progress(&'a str),
 }
 
 impl Paths {
@@ -154,7 +97,6 @@ impl Paths {
             steam_dir: support.join("Steam"),
             steam_app: "/Applications/Steam.app".into(),
             shortcut: home.join("Applications/Just Cause 3.app"),
-            bridgeplay_data: support.join("bridgeplay"),
             program_dir,
             system: System::for_this_mac(),
             rosetta: "/Library/Apple/usr/libexec/oah/libRosettaRuntime".into(),
@@ -162,13 +104,17 @@ impl Paths {
         })
     }
 
-    pub fn bridgeplay_app(&self) -> PathBuf {
-        self.program_dir.join("libs/Bridgeplay.app")
-    }
-
     /// Where files are saved before we change them.
     pub fn backups(&self) -> PathBuf {
         self.program_dir.join("backups")
+    }
+
+    /// The copy of this program that Steam starts the game with.
+    pub fn launcher(&self) -> PathBuf {
+        self.steam_dir
+            .join("compatibilitytools.d")
+            .join(LAUNCHER_TOOL)
+            .join("run")
     }
 
     /// Messages can use more than one line. Spaces at the start of a line are
@@ -182,30 +128,7 @@ impl Paths {
             None => println!("{message}"),
         }
     }
-
-    /// Shows how far along something is. Each one replaces the last, until
-    /// `end_progress`.
-    fn progress(&self, text: &str) {
-        match self.window {
-            Some(show) => show(Message::Progress(text)),
-            None => {
-                print!("\r\x1b[2K      {text}");
-                let _ = io::stdout().flush();
-                PROGRESS_SHOWN.store(true, Ordering::Relaxed);
-            }
-        }
-    }
-
-    /// Moves Terminal's next message below the progress.
-    fn end_progress(&self) {
-        if PROGRESS_SHOWN.swap(false, Ordering::Relaxed) {
-            println!();
-        }
-    }
 }
-
-/// Whether Terminal's last line is progress that hasn't ended.
-static PROGRESS_SHOWN: AtomicBool = AtomicBool::new(false);
 
 /// Chooses where this program saves files. In the project, that's the program
 /// folder next to run/. Otherwise, it's a program folder next to this program
@@ -231,14 +154,14 @@ pub fn program_dir_for(exe: &Path, home: &Path) -> Option<PathBuf> {
     Some(home.join("justOnMac/program"))
 }
 
-/// Checks that Bridgeplay supports this Mac. If it doesn't, explains why and
-/// lists other options. Only this check depends on the Mac, because justOnMac
-/// itself also works on Intel Macs and older versions of macOS.
+/// Checks that justOnMac can run the game on this Mac. If it can't, explains
+/// why and lists other options. Only this check depends on the Mac, because
+/// setup itself also works on Intel Macs and older versions of macOS.
 pub fn check_mac(paths: &Paths) -> Result<()> {
     if !paths.apple_silicon {
         return Err("\
-This Mac has an Intel processor. Bridgeplay, which runs the game, needs Apple
-Silicon, so updating macOS won't help. Nothing was changed.
+This Mac has an Intel processor. justOnMac only runs the game on Apple Silicon
+so far, so updating macOS won't help. Nothing was changed.
 
 Other options, which justOnMac can't set up:
 - Boot Camp: installs Windows 10 on many Intel Macs, so the game can run
@@ -258,7 +181,7 @@ More about these: https://github.com/JosiahHands/justOnMac#other-options"
     if version < 26 {
         return Err(format!(
             "\
-This Mac has macOS {}. Bridgeplay, which runs the game, needs macOS 26 or
+This Mac has macOS {}. justOnMac, which runs the game, needs macOS 26 or
 later. Nothing was changed.
 
 Apple's list of Macs that can use macOS 26 goes back to the first Apple Silicon
@@ -279,8 +202,8 @@ More about these: https://github.com/JosiahHands/justOnMac#other-options",
     Ok(())
 }
 
-/// Sets up anything that's missing. Before downloading or changing anything,
-/// gives `approve` a list of the changes.
+/// Sets up anything that's missing. Before changing anything, gives `approve`
+/// a list of the changes.
 pub fn install(paths: &Paths, approve: impl FnOnce(&str) -> Result<()>) -> Result<()> {
     // Do this first, so nothing is created on a Mac that isn't supported.
     check_mac(paths)?;
@@ -289,59 +212,42 @@ pub fn install(paths: &Paths, approve: impl FnOnce(&str) -> Result<()>) -> Resul
     // act on old checks or open Steam while it's being changed.
     let _lock = lock(paths)?;
 
-    paths.show("[1/3] Finding Just Cause 3...");
-    let game = find_game(&paths.steam_dir);
-    if let Ok(game) = &game {
-        paths.show(&format!("      Found build {}", game.build_id));
-        paths.show(&format!("      {}", game.install_dir.display()));
-    }
-    if !paths.steam_app.is_dir() {
+    if !paths.steam_dir.is_dir() || !paths.steam_app.is_dir() {
         return Err(
-            "Steam is not in the Applications folder. Install it or move it \
-                    there, then run this again."
+            "Steam was not found. Install it in the Applications folder, open it, \
+             sign in, quit it, then run this again."
+                .into(),
+        );
+    }
+    if local_configs(paths).is_empty() {
+        return Err(
+            "Steam hasn't saved your account's settings yet. Open Steam, sign in, \
+             quit it, then run this again."
                 .into(),
         );
     }
 
-    // The first setup needs a finished game. After that, Steam handles game
-    // updates. If a Steam update removes Bridgeplay, the game can look
-    // unfinished until Bridgeplay is back, so that mustn't block a repair.
-    let default_tool = chosen_tool(paths, "0");
-    let has_windows_setting = without_windows_setting(paths)?.is_some();
-    let set_up_before = default_tool
-        .as_ref()
-        .is_some_and(|tool| tool.starts_with(TOOL_PREFIX));
-    if has_windows_setting || !set_up_before {
-        game?;
-    } else if game.is_err() {
-        paths.show("      Steam will finish anything the game needs");
+    paths.show("[1/3] Finding Just Cause 3...");
+    match find_game(&paths.steam_dir) {
+        Ok(game) => {
+            paths.show(&format!("      Found build {}", game.build_id));
+            paths.show(&format!("      {}", game.install_dir.display()));
+        }
+        // Steam can only download it once it acts like it's on Windows.
+        Err(_) => paths.show("      Not ready yet. Steam can install or finish it after setup."),
     }
 
-    // Steam uses a game's own tool instead of the default, so setting up the
-    // default wouldn't help.
-    if let Some(tool) = chosen_tool(paths, GAME_ID)
-        && tool != LAUNCHER_TOOL
-        && Some(&tool) != default_tool.as_ref()
-        && !tool_is_ready(paths, &tool)
-    {
-        return Err(format!(
-            "Steam is set to run Just Cause 3 with \"{tool}\", which isn't ready to use. \
-             Turn that off in the game's Properties in Steam, quit Steam, then run \
-             this again."
-        ));
-    }
-
-    let needs_bridgeplay =
-        !bridgeplay_is_set_up(paths) || bridgeplay_is_outdated(paths) || update_is_pending(paths);
+    let needs_windows_setting = !has_windows_setting(paths)?;
+    let needs_rosetta = paths.apple_silicon && !paths.rosetta.exists();
     let needs_launcher = !launcher_is_set_up(paths);
-    if needs_bridgeplay || has_windows_setting || needs_launcher {
+    if needs_windows_setting || needs_rosetta || needs_launcher {
         approve(&changes(
             paths,
-            needs_bridgeplay,
-            has_windows_setting,
+            needs_windows_setting,
+            needs_rosetta,
             needs_launcher,
         ))?;
-        set_up(paths, needs_bridgeplay, has_windows_setting, needs_launcher)?;
+        set_up(paths, needs_windows_setting, needs_rosetta, needs_launcher)?;
     } else {
         paths.show("      Everything is already set up");
     }
@@ -350,54 +256,25 @@ pub fn install(paths: &Paths, approve: impl FnOnce(&str) -> Result<()>) -> Resul
 
 fn set_up(
     paths: &Paths,
-    needs_bridgeplay: bool,
-    has_windows_setting: bool,
+    needs_windows_setting: bool,
+    needs_rosetta: bool,
     needs_launcher: bool,
 ) -> Result<()> {
     paths.show("[2/3] Getting everything ready...");
-    if needs_bridgeplay {
-        let app = paths.bridgeplay_app();
-        if !app.exists() || bridgeplay_is_outdated(paths) {
-            // Until Steam has the new version too, setup isn't finished, even
-            // though the app looks up to date.
-            let pending = update_marker(paths);
-            write_file(&pending, BRIDGEPLAY_VERSION)
-                .map_err(|error| failed("write", &pending, error))?;
-            install_bridgeplay(paths)?;
-        }
-        check_signature(&app)?;
-        install_graphics(paths)?;
+    if needs_rosetta {
         install_rosetta(paths)?;
     }
 
     paths.show("[3/3] Setting up Steam...");
     quit_steam(paths)?;
-    if has_windows_setting {
-        // Check again, because Steam may have started an update since step 1.
-        let game = find_game(&paths.steam_dir)?;
-        back_up_game(&game, paths)?;
-        paths.show("      Backed up the game (uses almost no extra space)");
+    // Only what's in the list the user approved.
+    if needs_windows_setting {
+        force_windows(paths)?;
+        paths.show("      Set Steam to act like it's on Windows");
     }
-    if needs_bridgeplay {
-        set_up_bridgeplay(paths)?;
-    }
-    if has_windows_setting {
-        // Without this setting or a working Bridgeplay, Steam could remove the
-        // Windows version of the game. Steam must also be closed, because it
-        // only reads the setting when it opens.
-        if steam_is_running(paths)? {
-            return Err("Steam was opened during setup. Quit it, then run this again.".into());
-        }
-        if !bridgeplay_is_set_up(paths) {
-            return Err("Bridgeplay stopped working during setup. Run this again.".into());
-        }
-        stop_forcing_windows(paths)?;
-        paths.show("      Removed the setting that makes Steam act like it's on Windows");
-    }
-    // Only if it was in the list the user approved.
     if needs_launcher {
         set_up_launcher(paths)?;
-        paths.show("      Added the faster launcher");
+        paths.show("      Set Just Cause 3 to start with justOnMac");
     }
     if shortcut_opens_game(&paths.shortcut) {
         paths.show("      The shortcut in Applications starts the game too");
@@ -409,47 +286,34 @@ fn set_up(
 /// with two spaces.
 fn changes(
     paths: &Paths,
-    needs_bridgeplay: bool,
-    has_windows_setting: bool,
+    needs_windows_setting: bool,
+    needs_rosetta: bool,
     needs_launcher: bool,
 ) -> String {
-    let license = paths.program_dir.join("libs/gptk/License.rtf");
     let mut changes = "- Close Steam. Finish any other Steam downloads and games first.".to_owned();
-    if needs_bridgeplay {
+    if needs_windows_setting {
         changes += &format!(
             "
-- Add Bridgeplay {BRIDGEPLAY_VERSION} to your Steam app, or update it, and re-sign
-  Steam. This replaces Valve's signature and removes a macOS security
-  protection. Valve doesn't support this, and it may break the Steam
-  Subscriber Agreement.
-- Download up to 610 MB, including Wine and Apple's Game Porting Toolkit.
-  Apple's license allows developing, testing or evaluating games. It's
-  unclear whether that covers playing them. Bridgeplay explains this here:
-  https://github.com/raymondchins/Bridgeplay/blob/v0.7.74/docs/GPTK-LICENSE.md
-  Apple's license will be saved here. Only continue if you accept it:
-  {license}",
-            license = license.display()
+- Set Steam to act like it's on Windows, so it can download and update
+  Just Cause 3, which only has a Windows version. Steam then treats all your
+  games as Windows games, so Mac games may not update, and Steam may not
+  update itself, until you remove the setting. If the setting file exists, it
+  will be backed up here first:
+  {}",
+            paths.backups().join("steam_dev.cfg").display()
         );
-        if !paths.rosetta.exists() {
-            changes += "
-- Install Apple's Rosetta. Only continue if you've read and accept its
-  license, which is listed here: https://www.apple.com/legal/sla/";
-        }
     }
-    if has_windows_setting {
+    if needs_rosetta {
         changes += "
-- Steam is set to act like it's on Windows. Back up the game and that
-  setting, then remove the setting.";
+- Install Apple's Rosetta, which runs the game's Intel code. Only continue if
+  you've read and accept its license, which is listed here:
+  https://www.apple.com/legal/sla/";
     }
     if needs_launcher {
         changes += "
-- Add a faster launcher to Steam, or update it, and set Steam to use it for
-  this game. If you've chosen a tool for this game yourself, that isn't
-  changed. For smoother busy scenes, the launcher turns off Bridgeplay's
-  VSync on every launch, unless you've set it yourself, and turns off the
-  game's own VSync once, after the game first saves its settings. The
-  screen may tear a little. You can turn VSync back on in the game's
-  options.";
+- Add a copy of justOnMac to Steam, or update it, and set Just Cause 3's
+  launch options to start the game with it. Any launch options you've added
+  are kept.";
     }
     changes
 }
@@ -480,8 +344,9 @@ Type y and press Return to continue: "
 
 /// What to tell the user when everything is ready.
 pub fn ready_message(low_power_mode: bool) -> String {
-    let mut message =
-        "To play, open Steam and press Play. The first start can take a few minutes.".to_owned();
+    let mut message = "To play, open Steam, install Just Cause 3 if it isn't installed yet, \
+                       and press Play."
+        .to_owned();
     if low_power_mode {
         message += "\n\nLow Power Mode is on, which can slow the game down. For the best \
                     speed, plug in your Mac and turn it off in System Settings > Battery.";
@@ -493,7 +358,6 @@ pub fn ready_message(low_power_mode: bool) -> String {
 pub fn start_game(paths: &Paths) -> Result<()> {
     // Don't open Steam while another copy of this program is changing it.
     let _lock = lock(paths)?;
-    // Naming the app makes sure this opens the Steam that Bridgeplay changed.
     let link = format!("steam://run/{GAME_ID}");
     (paths.system.open_url)(&link, Some(&paths.steam_app), false)
         .map_err(|error| format!("Steam could not be opened. {error}"))
@@ -520,6 +384,16 @@ pub fn lock(paths: &Paths) -> Result<Lock> {
     file.try_lock()
         .map_err(|_| "justOnMac is already running. Let it finish first.")?;
     Ok(Lock(file))
+}
+
+/// The user accepts Rosetta's license when they approve the setup.
+fn install_rosetta(paths: &Paths) -> Result<()> {
+    paths.show("      Installing Apple's Rosetta...");
+    run(Command::new("/usr/sbin/softwareupdate").args(["--install-rosetta", "--agree-to-license"]))
+        .map(|_| ())
+        .map_err(|error| {
+            format!("Rosetta could not be installed. Run this again to retry. {error}")
+        })
 }
 
 // ---- Finding the game ----
@@ -634,122 +508,12 @@ fn find_game_in(library: &Path) -> Result<Option<Game>> {
     }))
 }
 
-/// Copies the game into our backups, in case Steam removes it. This uses an
-/// APFS clone, which is instant and shares its disk space with the original.
-/// It fails if the game is on another drive, rather than copying 60 GB.
-pub fn back_up_game(game: &Game, paths: &Paths) -> Result<()> {
-    let backup = paths.backups().join(format!("game-{}", game.build_id));
-    if backup.exists() {
-        return Ok(());
-    }
-    // Use a temporary name until it's finished, so a partial backup is never
-    // mistaken for a complete one.
-    let partial = paths.backups().join("game-partial");
-    let _ = fs::remove_dir_all(&partial);
-    let copy = |from: &Path| match from.file_name() {
-        Some(name) => clone(from, &partial.join(name)),
-        None => Err(io::ErrorKind::InvalidInput.into()),
-    };
-    let result = fs::create_dir_all(&partial)
-        .and_then(|()| copy(&game.install_dir))
-        .and_then(|()| copy(&game.manifest))
-        .and_then(|()| fs::rename(&partial, &backup));
-    if result.is_err() {
-        let _ = fs::remove_dir_all(&partial);
-    }
-    result.map_err(|error| {
-        let mut message = failed("back up", &game.install_dir, &error);
-        if error.kind() == io::ErrorKind::CrossesDevices {
-            message += ". The README explains what to do when the game is on another drive.";
-        }
-        message
-    })
-}
+// ---- The launcher ----
 
-fn clone(from: &Path, to: &Path) -> io::Result<()> {
-    unsafe extern "C" {
-        fn clonefile(from: *const c_char, to: *const c_char, flags: u32) -> c_int;
-    }
-    let from = CString::new(from.as_os_str().as_bytes())?;
-    let to = CString::new(to.as_os_str().as_bytes())?;
-    // SAFETY: both strings end in NUL and live until the call returns.
-    match unsafe { clonefile(from.as_ptr(), to.as_ptr(), 0) } {
-        0 => Ok(()),
-        _ => Err(io::Error::last_os_error()),
-    }
-}
-
-// ---- Bridgeplay ----
-
-const TOOL_PREFIX: &str = "bridgeplay-proton-";
-
-/// Checks that Steam loads Bridgeplay, that Steam's signature is valid, and
-/// that the tool this game will use is ready.
-pub fn bridgeplay_is_set_up(paths: &Paths) -> bool {
-    let contents = paths.steam_app.join("Contents");
-    let dylib = contents.join("MacOS/notproton.dylib");
-    let loaded = mac::plist_string(
-        &contents.join("Info.plist"),
-        "LSEnvironment.DYLD_INSERT_LIBRARIES",
-    );
-
-    dylib.is_file()
-        && loaded.is_some_and(|loaded| Path::new(&loaded) == dylib)
-        // Bridgeplay signs Steam last. If that was interrupted, everything
-        // else can look right, but Steam may not open.
-        && (paths.system.signature_is_valid)(&paths.steam_app)
-        && chosen_tool(paths, GAME_ID)
-            .filter(|tool| tool != LAUNCHER_TOOL)
-            .or_else(|| chosen_tool(paths, "0"))
-            .is_some_and(|tool| tool_is_ready(paths, &tool))
-}
-
-/// The tool Steam uses to run a game, if one is set. "0" is the default for
-/// games without their own.
-fn chosen_tool(paths: &Paths, game_id: &str) -> Option<String> {
-    tool_setting(paths, game_id).filter(|name| !name.is_empty())
-}
-
-/// Like `chosen_tool`, but includes a setting that Steam has left empty.
-fn tool_setting(paths: &Paths, game_id: &str) -> Option<String> {
-    let config = read_vdf(&paths.steam_dir.join("config/config.vdf")).ok()??;
-    let keys = [
-        "InstallConfigStore",
-        "Software",
-        "Valve",
-        "Steam",
-        "CompatToolMapping",
-        game_id,
-    ];
-    keys.iter()
-        .try_fold(&config, |block, key| block.get(key))?
-        .text("name")
-        .map(str::to_owned)
-}
-
-/// Checks that the tool is in Steam, and that its copy of Wine can reach
-/// Apple's graphics. These checks follow links, so they fail if the graphics
-/// have moved.
-fn tool_is_ready(paths: &Paths, tool: &str) -> bool {
-    let Some(build) = tool.strip_prefix(TOOL_PREFIX) else {
-        return false;
-    };
-    let steam_tool = paths.steam_dir.join("compatibilitytools.d").join(tool);
-    let wine = paths
-        .bridgeplay_data
-        .join(format!("runners/crossover-{build}/CrossOver/lib"));
-    steam_tool.join("run").is_file()
-        && wine.join("notproton-backends/d3dmetal.enabled").is_file()
-        && wine.join("external/D3DMetal.framework").is_dir()
-        && wine.join("external/libd3dshared.dylib").is_file()
-        && wine.join("wine/x86_64-windows/d3d11.dll").is_file()
-}
-
-// ---- The faster launcher ----
-
-/// Steam only finds a game's Windows saves, which Steam Cloud needs, if the
-/// tool's name contains "proton". Don't start it with "bridgeplay", because
-/// Bridgeplay manages those.
+/// The launcher's folder in Steam. Steams that older versions of justOnMac
+/// set up start the game through it as a compatibility tool, so it keeps
+/// that name and those files. Steam only finds a game's Windows saves, which
+/// Steam Cloud needs, if the tool's name contains "proton".
 pub const LAUNCHER_TOOL: &str = "justonmac-proton";
 
 const LAUNCHER_MANIFEST: &str = r#""manifest"
@@ -759,32 +523,72 @@ const LAUNCHER_MANIFEST: &str = r#""manifest"
 }
 "#;
 
-/// The default Bridgeplay tool, which the launcher stands in for.
-pub fn bridgeplay_tool(paths: &Paths) -> Option<String> {
-    chosen_tool(paths, "0").filter(|tool| tool_is_ready(paths, tool))
+/// Files that older versions of the launcher saved, when it started the game
+/// with Bridgeplay. Some had details of the last launch.
+const OLD_LAUNCHER_FILES: [&str; 6] = [
+    "launch",
+    "launch.partial",
+    "install-check",
+    "closing.lock",
+    "game-vsync-off",
+    "recorder",
+];
+
+/// Where the launch options are, in each account's localconfig.vdf.
+const LAUNCH_OPTIONS: [&str; 7] = [
+    "UserLocalConfigStore",
+    "Software",
+    "Valve",
+    "Steam",
+    "apps",
+    GAME_ID,
+    "LaunchOptions",
+];
+
+/// Each Steam account's own settings on this Mac, which include its launch
+/// options.
+pub fn local_configs(paths: &Paths) -> Vec<PathBuf> {
+    let Ok(folders) = fs::read_dir(paths.steam_dir.join("userdata")) else {
+        return Vec::new();
+    };
+    let mut found: Vec<_> = folders
+        .flatten()
+        .filter(|folder| {
+            let name = folder.file_name();
+            let name = name.as_encoded_bytes();
+            !name.is_empty() && name.iter().all(u8::is_ascii_digit)
+        })
+        .map(|folder| folder.path().join("config/localconfig.vdf"))
+        .filter(|path| path.is_file())
+        .collect();
+    found.sort();
+    found
 }
 
 /// The launcher is a copy of this program, so it needs replacing after an
 /// update. This compares their versions because the app and the Terminal
-/// version are signed differently. If the user chose another tool for this
-/// game, the launcher isn't needed.
+/// version are signed differently. Every account's launch options must
+/// start the game with it.
 pub fn launcher_is_set_up(paths: &Paths) -> bool {
-    match tool_setting(paths, GAME_ID) {
-        Some(tool) if tool == LAUNCHER_TOOL => {}
-        Some(_) => return true,
-        None => return false,
-    }
-    let folder = paths
-        .steam_dir
-        .join("compatibilitytools.d")
-        .join(LAUNCHER_TOOL);
+    let run = paths.launcher();
+    let Some(folder) = run.parent() else {
+        return false;
+    };
     let same = |name: &str, text: &str| {
         fs::read_to_string(folder.join(name)).is_ok_and(|saved| saved == text)
     };
+    let configs = local_configs(paths);
     same("toolmanifest.vdf", LAUNCHER_MANIFEST)
         && same("compatibilitytool.vdf", &launcher_description())
         && same("version", env!("CARGO_PKG_VERSION"))
-        && folder.join("run").is_file()
+        && run.is_file()
+        && !configs.is_empty()
+        && configs.iter().all(|path| {
+            read_file(path)
+                .ok()
+                .flatten()
+                .is_some_and(|config| with_launch_option(&config, &run) == Ok(None))
+        })
 }
 
 fn launcher_description() -> String {
@@ -796,7 +600,7 @@ fn launcher_description() -> String {
     "{LAUNCHER_TOOL}"
     {{
       "install_path" "."
-      "display_name" "justOnMac (Bridgeplay, faster start)"
+      "display_name" "justOnMac"
       "from_oslist" "windows"
       "to_oslist" "macos"
     }}
@@ -806,14 +610,15 @@ fn launcher_description() -> String {
     )
 }
 
-/// Adds the launcher to Steam, then sets Steam to use it for this game. Steam
-/// must be closed, because it replaces its settings when it closes.
+/// Adds the launcher to Steam, then sets every account's launch options to
+/// start the game with it. Steam must be closed, because it replaces its
+/// settings when it closes.
 pub fn set_up_launcher(paths: &Paths) -> Result<()> {
     if steam_is_running(paths)? {
         return Err("Steam was opened during setup. Quit it, then run this again.".into());
     }
-    let tools = paths.steam_dir.join("compatibilitytools.d");
-    let folder = tools.join(LAUNCHER_TOOL);
+    let run = paths.launcher();
+    let folder = run.parent().unwrap_or(&paths.steam_dir).to_path_buf();
     // Write a new file instead of copying this one, so it doesn't keep the
     // download's details. Use another name first, in case this is interrupted.
     let install = || {
@@ -822,7 +627,7 @@ pub fn set_up_launcher(paths: &Paths) -> Result<()> {
         let partial = folder.join("run.partial");
         fs::write(&partial, program)?;
         fs::set_permissions(&partial, fs::Permissions::from_mode(0o755))?;
-        fs::rename(&partial, folder.join("run"))?;
+        fs::rename(&partial, &run)?;
         write_file(&folder.join("version"), env!("CARGO_PKG_VERSION"))?;
         write_file(&folder.join("toolmanifest.vdf"), LAUNCHER_MANIFEST)?;
         write_file(
@@ -831,452 +636,241 @@ pub fn set_up_launcher(paths: &Paths) -> Result<()> {
         )
     };
     install().map_err(|error: io::Error| failed("add the launcher to", &folder, error))?;
-    if tool_setting(paths, GAME_ID).is_some() {
-        return Ok(());
+    for old in OLD_LAUNCHER_FILES {
+        remove_folder(&folder.join(old));
+        let _ = fs::remove_file(folder.join(old));
     }
 
-    // This file can include sign-in details, so never copy it anywhere else.
-    let path = paths.steam_dir.join("config/config.vdf");
-    let config = read_file(&path)?.ok_or_else(|| bad_file(&path, "it is missing"))?;
-    let changed = with_launcher(&config).map_err(|reason| bad_file(&path, reason))?;
-    let mode = fs::metadata(&path).map(|file| file.permissions());
+    for path in local_configs(paths) {
+        set_launch_option(paths, &path, &run)?;
+    }
+    Ok(())
+}
+
+/// Changes one account's launch options. This file has the account's
+/// settings, so it's never copied anywhere else.
+fn set_launch_option(paths: &Paths, path: &Path, run: &Path) -> Result<()> {
+    let config = read_file(path)?.ok_or_else(|| bad_file(path, "it is missing"))?;
+    let Some(changed) =
+        with_launch_option(&config, run).map_err(|reason| bad_file(path, reason))?
+    else {
+        return Ok(());
+    };
+    let mode = fs::metadata(path).map(|file| file.permissions());
     let partial = path.with_extension("partial");
     let save = || {
         fs::write(&partial, "")?;
         fs::set_permissions(&partial, mode?)?;
         fs::write(&partial, &changed)?;
-        // Check again just before replacing it, because copying the launcher
-        // takes a moment. If Steam changed its settings, keep them.
+        // Check again just before replacing it. If Steam changed its
+        // settings, keep them.
         if steam_is_running(paths).unwrap_or(true)
-            || read_file(&path).ok().flatten() != Some(config)
+            || read_file(path).ok().flatten() != Some(config.clone())
         {
             return Err(io::Error::other(
                 "Steam was opened during setup. Quit it, then run this again.",
             ));
         }
-        fs::rename(&partial, &path)
+        fs::rename(&partial, path)
     };
     save().map_err(|error| {
         let _ = fs::remove_file(&partial);
-        failed("change", &path, error)
+        failed("change", path, error)
     })
 }
 
-/// Adds only the launcher to Steam's settings, and leaves the rest exactly
-/// the same. Checks the result before returning it.
-pub fn with_launcher(config: &str) -> Result<String> {
-    let keys = ["InstallConfigStore", "Software", "Valve", "Steam"];
-    let tools = |text: &str| -> Result<Vec<(String, Vdf)>> {
-        let mut block = parse_vdf(text)?;
-        for key in keys.iter().chain(&["CompatToolMapping"]) {
-            let Vdf::Block(entries) = block else {
-                return Err(format!("{key:?} is not in a block"));
-            };
-            let found = entries
-                .into_iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(key));
-            block = found.ok_or_else(|| format!("{key:?} is missing"))?.1;
+/// The launch option that starts the game with `run`, keeping the user's
+/// own options. `%command%` is the game, which Steam replaces.
+pub fn launch_option(old: &str, run: &Path) -> String {
+    let ours = shell_quote(&run.to_string_lossy());
+    if old.contains(&ours) {
+        return old.to_owned();
+    }
+    let kept = without_old_option(old);
+    let kept = kept.trim();
+    match kept.find("%command%") {
+        Some(at) => format!("{}{ours} {}", &kept[..at], &kept[at..]),
+        None if kept.is_empty() => format!("{ours} %command%"),
+        None => format!("{ours} %command% {kept}"),
+    }
+}
+
+/// Removes `JUSTONMAC_WITHOUT_WINE=1`, the launch option that chose our own
+/// Windows code while Bridgeplay was the default.
+fn without_old_option(old: &str) -> String {
+    let name = "JUSTONMAC_WITHOUT_WINE=";
+    let mut text = old.to_owned();
+    let mut from = 0;
+    while let Some(found) = text[from..].find(name) {
+        let start = from + found;
+        let after_space = text[..start]
+            .chars()
+            .next_back()
+            .is_none_or(char::is_whitespace);
+        if !after_space {
+            from = start + name.len();
+            continue;
         }
-        match block {
-            Vdf::Block(entries) => Ok(entries),
-            Vdf::Text(_) => Err("\"CompatToolMapping\" is not a block".into()),
+        let word_end = text[start..]
+            .find(char::is_whitespace)
+            .map_or(text.len(), |end| start + end);
+        let end = text[word_end..]
+            .find(|c: char| !c.is_whitespace())
+            .map_or(text.len(), |next| word_end + next);
+        text.replace_range(start..end, "");
+        from = start;
+    }
+    text
+}
+
+/// Quotes a path for the shell that Steam runs launch options with.
+fn shell_quote(text: &str) -> String {
+    let mut quoted = "\"".to_owned();
+    for c in text.chars() {
+        if matches!(c, '"' | '\\' | '$' | '`') {
+            quoted.push('\\');
         }
+        quoted.push(c);
+    }
+    quoted.push('"');
+    quoted
+}
+
+/// Sets only this game's launch options in an account's settings, and
+/// leaves the rest exactly the same. Checks the result before returning it.
+/// Returns `None` if they already start the game with `run`.
+pub fn with_launch_option(config: &str, run: &Path) -> Result<Option<String>> {
+    let before = parse_vdf(config)?;
+    let mut found = Some(&before);
+    for key in LAUNCH_OPTIONS {
+        found = found.and_then(|block| block.get(key));
+    }
+    let old = match found {
+        Some(Vdf::Text(text)) => Some(text.as_str()),
+        Some(Vdf::Block(_)) => return Err("\"LaunchOptions\" is not a value".into()),
+        None => None,
     };
-    let before = tools(config)?;
-    if before.iter().any(|(id, _)| id == GAME_ID) {
-        return Err("it already has a tool for this game".into());
-    }
-    let key = "\"CompatToolMapping\"";
-    if config.matches(key).count() != 1 {
-        return Err("\"CompatToolMapping\" isn't there exactly once".into());
-    }
-    let start = config.find(key).unwrap_or_default();
-    let open = config[start..]
-        .find('{')
-        .ok_or("\"CompatToolMapping\" is not a block")?;
-    let at = start + open + 1;
-    let tabs = "\t".repeat(5);
-    let entry = format!(
-        "\n{tabs}\"{GAME_ID}\"\n{tabs}{{\n{tabs}\t\"name\"\t\t\"{LAUNCHER_TOOL}\"\n\
-         {tabs}\t\"config\"\t\t\"\"\n{tabs}\t\"priority\"\t\t\"250\"\n{tabs}}}"
-    );
-    let changed = format!("{}{entry}{}", &config[..at], &config[at..]);
-    let after = tools(&changed)?;
-    let is_right = after
-        .first()
-        .is_some_and(|(id, tool)| id == GAME_ID && tool.text("name") == Some(LAUNCHER_TOOL));
-    if !is_right || after[1..] != before[..] {
-        return Err("the launcher couldn't be added safely".into());
-    }
-    Ok(changed)
-}
-
-/// Whether the Bridgeplay app that setup installed is older than the version
-/// it downloads. A copy the user installed somewhere else isn't changed.
-pub fn bridgeplay_is_outdated(paths: &Paths) -> bool {
-    let plist = paths.bridgeplay_app().join("Contents/Info.plist");
-    let numbers = |version: &str| -> Vec<u32> {
-        version
-            .trim()
-            .split('.')
-            .map(|part| part.parse().unwrap_or(0))
-            .collect()
-    };
-    plist.is_file()
-        && mac::plist_string(&plist, "CFBundleShortVersionString")
-            .is_some_and(|version| numbers(&version) < numbers(BRIDGEPLAY_VERSION))
-}
-
-/// Exists from replacing Bridgeplay until Steam has been updated too.
-fn update_marker(paths: &Paths) -> PathBuf {
-    paths.program_dir.join("bridgeplay-update-pending")
-}
-
-fn update_is_pending(paths: &Paths) -> bool {
-    update_marker(paths).exists()
-}
-
-/// Downloads Bridgeplay, checks it, then moves it into our libs folder.
-pub fn install_bridgeplay(paths: &Paths) -> Result<()> {
-    paths.show("      Downloading Bridgeplay (31 MB)...");
-    install_download(&paths.bridgeplay_app(), |work| {
-        let zip = work.join("Bridgeplay.zip");
-        download(paths, BRIDGEPLAY_URL, &zip)?;
-        let data = fs::read(&zip).map_err(|error| failed("read", &zip, error))?;
-        if crypto::sha256_hex(&data) != BRIDGEPLAY_SHA256 {
-            return Err(
-                "The Bridgeplay download is damaged or has been changed, so it \
-                        was not installed. Run this again to retry."
-                    .into(),
-            );
-        }
-        unzip(&zip, work)?;
-        let app = work.join("Bridgeplay.app");
-        check_signature(&app)?;
-        Ok(app)
-    })
-}
-
-/// Downloads Apple's graphics into our libs folder, then adds a link to them
-/// where Bridgeplay looks. If there's already a real folder there, Bridgeplay
-/// or the user added it, so leaves it for Bridgeplay to check.
-pub fn install_graphics(paths: &Paths) -> Result<()> {
-    let link = paths.bridgeplay_data.join("gptk");
-    if !link.is_symlink() && link.exists() {
-        return Ok(());
+    let wanted = launch_option(old.unwrap_or_default(), run);
+    if old == Some(wanted.as_str()) {
+        return Ok(None);
     }
 
-    let graphics = paths.program_dir.join("libs/gptk");
-    if !graphics.exists() {
-        paths.show("      Downloading Apple's graphics (47 MB)...");
-        install_download(&graphics, |work| download_graphics(paths, work))?;
-    }
-    check_graphics(&graphics)?;
-
-    // Replace any old link, because the project may have moved.
-    if link.is_symlink() {
-        fs::remove_file(&link).map_err(|error| failed("replace", &link, error))?;
-    }
-    fs::create_dir_all(&paths.bridgeplay_data)
-        .and_then(|()| symlink(&graphics, &link))
-        .map_err(|error| failed("create", &link, error))
-}
-
-fn download_graphics(paths: &Paths, work: &Path) -> Result<PathBuf> {
-    let zip = work.join("graphics.zip");
-    let signature = work.join("graphics.zip.sig");
-    for attempt in 1.. {
-        download(paths, &format!("{GRAPHICS_URL}.sig"), &signature)?;
-        download(paths, GRAPHICS_URL, &zip)?;
-        let data = fs::read(&zip).map_err(|error| failed("read", &zip, error))?;
-        let text = read_file(&signature)?.unwrap_or_default();
-        match check_download(&data, &text) {
-            Ok(()) => break,
-            Err(error) if attempt == 3 => return Err(error),
-            // Bridgeplay replaces these two files a few seconds apart, so they
-            // may not match. Download both again.
-            Err(_) => {
-                paths.show("      The download didn't pass its check. Trying again...");
-                let _ = fs::remove_file(&zip);
-                let _ = fs::remove_file(&signature);
-                thread::sleep(Duration::from_secs(10));
+    // Finds each key in turn. The first one that's missing, and the ones
+    // after it, are added at the start of the last block that was found.
+    let tokens = vdf_tokens(config)?;
+    let mut at = 0;
+    let mut open = None;
+    let mut changed = None;
+    for (depth, key) in LAUNCH_OPTIONS.iter().enumerate() {
+        let last = depth == LAUNCH_OPTIONS.len() - 1;
+        match find_entry(&tokens, at, key).map(|value| (value, &tokens[value])) {
+            Some((value, Token::Open(position))) if !last => {
+                open = Some(*position + 1);
+                at = value + 1;
+            }
+            Some((_, Token::Text { start, end, .. })) if last => {
+                let value = format!("\"{}\"", vdf_escape(&wanted));
+                changed = Some(format!("{}{value}{}", &config[..*start], &config[*end..]));
+                break;
+            }
+            Some(_) => return Err(format!("{key:?} is not where Steam keeps it")),
+            None => {
+                let at = open.ok_or_else(|| format!("{key:?} is missing"))?;
+                let entries = nested_entries(&LAUNCH_OPTIONS[depth..], &wanted, depth);
+                changed = Some(format!("{}{entries}{}", &config[..at], &config[at..]));
+                break;
             }
         }
     }
-    unzip(&zip, work)?;
-    let graphics = work.join("Bridgeplay/gptk");
-    check_graphics(&graphics)?;
-    Ok(graphics)
+    let changed = changed.ok_or("the launch options couldn't be found")?;
+    let expected = with_value(before, &LAUNCH_OPTIONS, &wanted);
+    if parse_vdf(&changed).ok() != Some(expected) {
+        return Err("the launch options couldn't be changed safely".into());
+    }
+    Ok(Some(changed))
 }
 
-/// Checks Bridgeplay's signature. This covers the whole download, including
-/// Windows files that macOS can't check. `signature` is the text of its .sig
-/// file: a base64 signature, then the download's size.
-pub fn check_download(data: &[u8], signature: &str) -> Result<()> {
-    let check = || {
-        let mut parts = signature.split_whitespace();
-        let (signature, size) = (parts.next()?, parts.next()?);
-        if parts.next().is_some() || size.parse() != Ok(data.len()) {
-            return None;
-        }
-        let key = crypto::base64_decode(BRIDGEPLAY_PUBLIC_KEY)?;
-        let signature = crypto::base64_decode(signature)?;
-        crypto::ed25519_verify(&key, data, &signature).then_some(())
+/// The keys inside each other, ending with the value, indented with tabs
+/// like Steam's own files.
+fn nested_entries(keys: &[&str], value: &str, depth: usize) -> String {
+    let tabs = "\t".repeat(depth);
+    match keys {
+        [key] => format!("\n{tabs}\"{key}\"\t\t\"{}\"", vdf_escape(value)),
+        [key, rest @ ..] => format!(
+            "\n{tabs}\"{key}\"\n{tabs}{{{}\n{tabs}}}",
+            nested_entries(rest, value, depth + 1)
+        ),
+        [] => String::new(),
+    }
+}
+
+/// `vdf` with the value at `keys` set, as `with_launch_option` changes the
+/// text: an existing value is replaced, and missing keys are added first.
+fn with_value(vdf: Vdf, keys: &[&str], value: &str) -> Vdf {
+    let Some((key, rest)) = keys.split_first() else {
+        return Vdf::Text(value.to_owned());
     };
-    check().ok_or_else(|| {
-        "The download of Apple's graphics is damaged or has been changed, so it was \
-         not installed. Run this again to retry."
-            .into()
-    })
-}
-
-/// Checks that Apple's license is included and Apple's Mac files are unmodified.
-fn check_graphics(graphics: &Path) -> Result<()> {
-    let signed_by_apple =
-        |file: &str| mac::check_signature(&graphics.join(file), Some("anchor apple"), true).is_ok();
-    if graphics.join("License.rtf").is_file()
-        && signed_by_apple(D3DMETAL)
-        && signed_by_apple("external/libd3dshared.dylib")
+    let Vdf::Block(mut entries) = vdf else {
+        return vdf;
+    };
+    match entries
+        .iter()
+        .position(|(name, _)| name.eq_ignore_ascii_case(key))
     {
+        Some(at) => {
+            let (name, inner) = entries.remove(at);
+            entries.insert(at, (name, with_value(inner, rest, value)));
+        }
+        None => {
+            let inner = with_value(Vdf::Block(Vec::new()), rest, value);
+            entries.insert(0, ((*key).to_owned(), inner));
+        }
+    }
+    Vdf::Block(entries)
+}
+
+// ---- Steam's Windows setting ----
+
+/// The line in steam_dev.cfg that makes Steam act like it's on Windows.
+const FORCE_WINDOWS: [&str; 2] = ["@sSteamCmdForcePlatformType", "windows"];
+
+/// Whether Steam is set to act like it's on Windows.
+fn has_windows_setting(paths: &Paths) -> Result<bool> {
+    let text = read_file(&steam_dev_cfg(paths))?.unwrap_or_default();
+    Ok(text
+        .lines()
+        .any(|line| line.split_whitespace().eq(FORCE_WINDOWS)))
+}
+
+/// Makes Steam act like it's on Windows, so it downloads and updates the
+/// Windows version of the game, and starts it from the Play button. Steam
+/// only reads this when it opens. Saves the original file first.
+pub fn force_windows(paths: &Paths) -> Result<()> {
+    if has_windows_setting(paths)? {
         return Ok(());
     }
-    Err(format!(
-        "Apple's graphics in {} did not pass their security check, so they were not \
-         used. Delete that folder, then run this again.",
-        graphics.display()
-    ))
-}
-
-/// Gives `get` a temporary folder next to `target`, then moves what it returns
-/// to `target`. A move is all or nothing, so it can't leave half an install.
-fn install_download(target: &Path, get: impl FnOnce(&Path) -> Result<PathBuf>) -> Result<()> {
-    // An older copy waits here until the new one is in place. If setup was
-    // interrupted while swapping them, put the older one back first.
-    let old = target.with_extension("old");
-    if old.exists() && !target.exists() {
-        fs::rename(&old, target).map_err(|error| failed("restore", target, error))?;
+    if steam_is_running(paths)? {
+        return Err("Steam was opened during setup. Quit it, then run this again.".into());
     }
-    let work = target.with_file_name("download");
-    remove_folder(&work);
-    fs::create_dir_all(&work).map_err(|error| failed("create", &work, error))?;
-    let result = get(&work).and_then(|downloaded| {
-        let had_old = target.exists();
-        if had_old {
-            remove_folder(&old);
-            fs::rename(target, &old).map_err(|error| failed("replace", target, error))?;
-        }
-        match fs::rename(&downloaded, target) {
-            Ok(()) => {
-                remove_folder(&old);
-                Ok(())
-            }
-            Err(error) => {
-                if had_old {
-                    let _ = fs::rename(&old, target);
-                }
-                Err(failed("install", target, error))
-            }
-        }
-    });
-    remove_folder(&work);
-    result
-}
-
-/// Deletes a folder and everything in it, if it's there. A download can have
-/// read-only folders, which can't be emptied until they can be changed.
-fn remove_folder(path: &Path) {
-    if fs::remove_dir_all(path).is_err() && fs::symlink_metadata(path).is_ok() {
-        make_changeable(path);
-        let _ = fs::remove_dir_all(path);
+    let path = steam_dev_cfg(paths);
+    let original = read_file(&path)?;
+    let backup = paths.backups().join("steam_dev.cfg");
+    if let Some(original) = &original
+        && !backup.exists()
+    {
+        fs::create_dir_all(paths.backups())
+            .and_then(|()| write_file(&backup, original))
+            .map_err(|error| failed("save", &backup, error))?;
     }
-}
-
-/// Lets the owner change a folder and every folder inside it. Doesn't follow
-/// symlinks.
-fn make_changeable(path: &Path) {
-    let Ok(metadata) = fs::symlink_metadata(path) else {
-        return;
-    };
-    if metadata.is_dir() {
-        let mode = metadata.permissions().mode() | 0o700;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
-        for entry in fs::read_dir(path).into_iter().flatten().flatten() {
-            make_changeable(&entry.path());
-        }
+    let mut text = original.unwrap_or_default();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
     }
-}
-
-fn unzip(zip: &Path, folder: &Path) -> Result<()> {
-    unzip::unzip(zip, folder)
-}
-
-fn download(paths: &Paths, url: &str, file: &Path) -> Result<()> {
-    let mut last_error = String::new();
-    for attempt in 1..=5 {
-        if attempt > 1 {
-            paths.show("      The download was interrupted. Trying again...");
-            thread::sleep(Duration::from_secs(2));
-        }
-        let mut shown = Instant::now() - Duration::from_secs(1);
-        let mut progress = |done: u64, total: Option<u64>| {
-            // Updating more often than this would only slow the download.
-            if shown.elapsed() >= Duration::from_millis(200) || total == Some(done) {
-                shown = Instant::now();
-                paths.progress(&download_progress(done, total));
-            }
-        };
-        let result = download::download(url, file, &mut progress);
-        paths.end_progress();
-        match result {
-            Ok(()) => return Ok(()),
-            // Each try continues from what the last one saved, unless the
-            // server can't continue it.
-            Err(Failure::Retry(error)) => last_error = error,
-            Err(Failure::StartOver(error)) => {
-                let _ = fs::remove_file(file);
-                last_error = error;
-            }
-            Err(Failure::GiveUp(error)) => {
-                return Err(format!("The download could not be finished. {error}"));
-            }
-        }
-    }
-    Err(format!(
-        "The download could not be finished. Check your internet connection, \
-         then run this again. {last_error}"
-    ))
-}
-
-/// Such as "12.3 of 31.4 MB".
-pub fn download_progress(done: u64, total: Option<u64>) -> String {
-    let megabytes = |bytes: u64| bytes as f64 / 1_000_000.0;
-    match total {
-        Some(total) => format!("{:.1} of {:.1} MB", megabytes(done), megabytes(total)),
-        None => format!("{:.1} MB", megabytes(done)),
-    }
-}
-
-/// Checks that the app is unmodified, comes from Bridgeplay's developer and is
-/// allowed by macOS. macOS won't do this itself, because files downloaded with
-/// curl aren't marked as coming from the internet.
-pub fn check_signature(app: &Path) -> Result<()> {
-    mac::check_signature(app, Some(BRIDGEPLAY_SIGNATURE), true)
-        .and_then(|()| mac::gatekeeper_allows(app))
-        .map_err(|error| {
-            format!(
-                "{} did not pass its security check, so it was not opened. \
-             Delete it, then run this again. {error}",
-                app.display()
-            )
-        })
-}
-
-/// The user accepts Rosetta's license when they approve the setup.
-fn install_rosetta(paths: &Paths) -> Result<()> {
-    if paths.rosetta.exists() {
-        return Ok(());
-    }
-    paths.show("      Installing Apple's Rosetta...");
-    run(Command::new("/usr/sbin/softwareupdate").args(["--install-rosetta", "--agree-to-license"]))
-        .map(|_| ())
-        .map_err(|error| {
-            format!("Rosetta could not be installed. Run this again to retry. {error}")
-        })
-}
-
-/// Adds Bridgeplay to Steam, then installs Wine and makes it the default way to
-/// run Windows games. Steam must be closed.
-pub fn set_up_bridgeplay(paths: &Paths) -> Result<()> {
-    paths.show("      Adding Bridgeplay to Steam...");
-    // With "--unattended", Bridgeplay stops if Steam has been opened again,
-    // instead of closing it.
-    let install = ["--install-into-steam", "--unattended"];
-    // Wait up to about ten minutes for permission.
-    for attempt in 1.. {
-        match run_bridgeplay(paths, &install, "installed into Steam.") {
-            Ok(_) => break,
-            Err(error) if !error.contains("App Management") => return Err(error),
-            Err(_) if attempt == 200 => {
-                return Err("Bridgeplay still doesn't have permission to change Steam. \
-                            Run this again when you're ready."
-                    .into());
-            }
-            Err(_) => {}
-        }
-        if attempt == 1 {
-            paths.show(
-                "      macOS needs your permission. In the settings window, turn on
-      Bridgeplay under App Management. If it's already on, turn it
-      off and on again. Setup will then continue by itself.",
-            );
-            (paths.system.open_url)(
-                "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension\
-                 ?Privacy_AppBundles",
-                None,
-                false,
-            )?;
-        }
-        thread::sleep(Duration::from_secs(3));
-    }
-
-    paths.show("      Installing Wine (about 530 MB)...");
-    let output = run_bridgeplay(paths, &["--setup-winecx"], "WineCX is set up.")?;
-    if !output.contains("Game Porting Toolkit linked") {
-        return Err(format!(
-            "Bridgeplay couldn't use Apple's graphics. Delete {}, then run this again.",
-            paths.bridgeplay_data.join("gptk").display()
-        ));
-    }
-    if !bridgeplay_is_set_up(paths) {
-        return Err("Bridgeplay finished, but something is still missing. \
-                    Run this again to retry."
-            .into());
-    }
-    let _ = fs::remove_file(update_marker(paths));
-    Ok(())
-}
-
-/// Runs one of Bridgeplay's setup commands and returns what it prints.
-/// `finished` is what it prints when it succeeds.
-fn run_bridgeplay(paths: &Paths, command: &[&str], finished: &str) -> Result<String> {
-    let logs = paths.program_dir.join("logs");
-    let (output, errors) = (logs.join("output.txt"), logs.join("errors.txt"));
-    fs::create_dir_all(&logs)
-        .and_then(|()| fs::write(&output, ""))
-        .and_then(|()| fs::write(&errors, ""))
-        .map_err(|error| failed("write to", &logs, error))?;
-    // Bridgeplay may be partway through writing a character, so don't require
-    // valid text.
-    let read = |path| String::from_utf8_lossy(&fs::read(path).unwrap_or_default()).into_owned();
-
-    // macOS asks for permission for Bridgeplay, not for Terminal or this
-    // program. Bridgeplay's exit code doesn't say whether the command worked,
-    // so check what it printed instead.
-    let mut bridgeplay =
-        (paths.system.start_app)(&paths.bridgeplay_app(), command, &output, &errors)
-            .map_err(|error| format!("Could not open Bridgeplay: {error}"))?;
-    let mut shown = String::new();
-    loop {
-        let closed = bridgeplay.has_closed()?;
-        let text = read(&output);
-        // Keep updating one line, because downloads print a lot of progress.
-        let latest = text.lines().last().unwrap_or_default();
-        if latest != shown {
-            paths.progress(latest);
-            shown = latest.to_owned();
-        }
-        if closed {
-            paths.end_progress();
-            if text.lines().any(|line| line.ends_with(finished)) {
-                return Ok(text);
-            }
-            return Err(format!(
-                "Bridgeplay could not finish. {}",
-                read(&errors).trim()
-            ));
-        }
-        thread::sleep(Duration::from_millis(500));
-    }
+    text += &format!("{}\n", FORCE_WINDOWS.join(" "));
+    path.parent()
+        .map_or(Ok(()), fs::create_dir_all)
+        .and_then(|()| write_file(&path, &text))
+        .map_err(|error| failed("change", &path, error))
 }
 
 // ---- Steam's settings and the shortcut ----
@@ -1310,43 +904,6 @@ fn steam_is_running(paths: &Paths) -> Result<bool> {
 fn steam_dev_cfg(paths: &Paths) -> PathBuf {
     let client = "Steam.AppBundle/Steam/Contents/MacOS";
     paths.steam_dir.join(client).join("steam_dev.cfg")
-}
-
-/// Returns steam_dev.cfg's original text, and its text without the line that
-/// makes Steam act like it's on Windows. Returns `None` if that line isn't there.
-fn without_windows_setting(paths: &Paths) -> Result<Option<(String, String)>> {
-    let Some(original) = read_file(&steam_dev_cfg(paths))? else {
-        return Ok(None);
-    };
-    let kept: String = original
-        .split_inclusive('\n')
-        .filter(|line| {
-            let words: Vec<_> = line.split_whitespace().collect();
-            words != ["@sSteamCmdForcePlatformType", "windows"]
-        })
-        .collect();
-    Ok((kept != original).then_some((original, kept)))
-}
-
-/// Removes that line, because Bridgeplay expects Steam to know it's on a Mac.
-/// Saves the original first.
-pub fn stop_forcing_windows(paths: &Paths) -> Result<()> {
-    let Some((original, kept)) = without_windows_setting(paths)? else {
-        return Ok(());
-    };
-    let path = steam_dev_cfg(paths);
-    let backup = paths.backups().join("steam_dev.cfg");
-    if !backup.exists() {
-        fs::create_dir_all(paths.backups())
-            .and_then(|()| write_file(&backup, &original))
-            .map_err(|error| failed("save", &backup, error))?;
-    }
-    if kept.trim().is_empty() {
-        fs::remove_file(&path)
-    } else {
-        write_file(&path, &kept)
-    }
-    .map_err(|error| failed("change", &path, error))
 }
 
 /// Steam's shortcut asks Steam to start the game, just like the Play button,
@@ -1434,6 +991,93 @@ fn next_char(chars: &mut Peekable<Chars>) -> Option<char> {
     chars.next()
 }
 
+/// A quoted string or a brace in a VDF file, and where it is.
+enum Token {
+    /// From its opening quote to just after its closing one.
+    Text {
+        start: usize,
+        end: usize,
+        text: String,
+    },
+    Open(usize),
+    Close,
+}
+
+/// Splits a file that `parse_vdf` reads into its tokens.
+fn vdf_tokens(input: &str) -> Result<Vec<Token>> {
+    let mut tokens = Vec::new();
+    let mut chars = input.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            c if c.is_whitespace() => {}
+            '{' => tokens.push(Token::Open(at)),
+            '}' => tokens.push(Token::Close),
+            '"' => {
+                let mut text = String::new();
+                let end = loop {
+                    match chars.next() {
+                        Some((end, '"')) => break end + 1,
+                        Some((_, '\\')) => match chars.next() {
+                            Some((_, 'n')) => text.push('\n'),
+                            Some((_, 't')) => text.push('\t'),
+                            Some((_, escaped @ ('"' | '\\'))) => text.push(escaped),
+                            Some((_, other)) => text.extend(['\\', other]),
+                            None => return Err("a quoted value is not closed".into()),
+                        },
+                        Some((_, c)) => text.push(c),
+                        None => return Err("a quoted value is not closed".into()),
+                    }
+                };
+                tokens.push(Token::Text {
+                    start: at,
+                    end,
+                    text,
+                });
+            }
+            other => return Err(format!("unexpected character {other:?}")),
+        }
+    }
+    Ok(tokens)
+}
+
+/// The index of the first value named `key` in the block whose entries start
+/// at token `at`. Ignores case, like `Vdf::get`.
+fn find_entry(tokens: &[Token], mut at: usize, key: &str) -> Option<usize> {
+    loop {
+        let Token::Text { text, .. } = tokens.get(at)? else {
+            return None;
+        };
+        let value = at + 1;
+        if text.eq_ignore_ascii_case(key) {
+            return Some(value);
+        }
+        at = match tokens.get(value)? {
+            Token::Text { .. } => value + 1,
+            Token::Open(_) => {
+                let mut depth = 0;
+                let mut next = value;
+                loop {
+                    match tokens.get(next)? {
+                        Token::Open(_) => depth += 1,
+                        Token::Close => depth -= 1,
+                        Token::Text { .. } => {}
+                    }
+                    next += 1;
+                    if depth == 0 {
+                        break next;
+                    }
+                }
+            }
+            Token::Close => return None,
+        };
+    }
+}
+
+/// Writes text so `parse_vdf` and Steam read it back the same.
+fn vdf_escape(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
 // ---- Helpers ----
 
 /// Returns `None` if the file doesn't exist.
@@ -1478,4 +1122,28 @@ fn failed(action: &str, path: &Path, error: impl Display) -> String {
 
 fn bad_file(path: &Path, reason: impl Display) -> String {
     format!("Could not understand {}: {reason}", path.display())
+}
+
+/// Deletes a folder and everything in it, if it's there. A folder can be
+/// read-only, and then can't be emptied until it can be changed.
+fn remove_folder(path: &Path) {
+    if fs::remove_dir_all(path).is_err() && fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+        make_changeable(path);
+        let _ = fs::remove_dir_all(path);
+    }
+}
+
+/// Lets the owner change a folder and every folder inside it. Doesn't follow
+/// symlinks.
+fn make_changeable(path: &Path) {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if metadata.is_dir() {
+        let mode = metadata.permissions().mode() | 0o700;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+            make_changeable(&entry.path());
+        }
+    }
 }
