@@ -1245,3 +1245,131 @@ fn typed_uav_atomics_compile() {
     compile(&device(), &translated)
         .unwrap_or_else(|error| panic!("{error}\n{}", numbered(&translated.msl)));
 }
+
+#[test]
+fn structured_atomics_take_the_structure_and_byte_from_one_operand() {
+    let program = vec![
+        // dcl_uav_structured u0, 8 and dcl_tgsm_structured g0, 8, 4
+        ins(158, &[vec![UAV << 12 | 1 << 20, 0], vec![8]]),
+        ins(160, &[vec![SHARED << 12 | 1 << 20, 0], vec![8], vec![4]]),
+        vec![104 | 2 << 24, 3],       // dcl_temps 3
+        vec![155 | 4 << 24, 1, 1, 1], // dcl_thread_group 1, 1, 1
+        // Structure 1, byte 4: the fourth uint.
+        ins(54, &[dst(TEMP, 0, "xy"), imm4([1, 4, 0, 0])]),
+        ins(168, &[dst(SHARED, 0, "x"), imm(1), imm(4), imm(0)]),
+        ins(173, &[dst(UAV, 0, "x"), src(TEMP, 0, "xyxx"), imm(100)]),
+        ins(
+            180,
+            &[
+                dst(TEMP, 1, "x"),
+                dst(UAV, 0, "x"),
+                src(TEMP, 0, "xyxx"),
+                imm(7),
+            ],
+        ),
+        ins(173, &[dst(SHARED, 0, "x"), src(TEMP, 0, "xyxx"), imm(50)]),
+        ins(
+            167,
+            &[dst(TEMP, 2, "x"), imm(1), imm(4), src(SHARED, 0, "xxxx")],
+        ),
+        ins(
+            168,
+            &[dst(UAV, 0, "x"), imm(0), imm(0), src(TEMP, 1, "xxxx")],
+        ),
+        ins(
+            168,
+            &[dst(UAV, 0, "x"), imm(0), imm(4), src(TEMP, 2, "xxxx")],
+        ),
+        ins(62, &[]),
+    ];
+    let result = run_compute(&container(5, &program), 64);
+    assert_eq!(&result[..4], [100, 50, 0, 107]);
+}
+
+#[test]
+fn memory_fences_without_barriers_are_kept() {
+    const OUTPUT: u32 = 2;
+    // sync_uglobal in a pixel shader, and sync_ugroup in a kernel.
+    let pixel = container_with(
+        0,
+        &[],
+        &[("SV_Target", 0, 0, 3, 0, 0xf)],
+        &[
+            ins(101, &[dst(OUTPUT, 0, "xyzw")]),
+            vec![190 | 8 << 11 | 1 << 24],
+            ins(54, &[dst(OUTPUT, 0, "xyzw"), imm4([0; 4])]),
+            ins(62, &[]),
+        ],
+    );
+    let kernel = container(
+        5,
+        &[
+            vec![155 | 4 << 24, 1, 1, 1],
+            vec![190 | 4 << 11 | 1 << 24],
+            ins(62, &[]),
+        ],
+    );
+    let device = device();
+    for (dxbc, scope) in [
+        (pixel, "thread_scope_device"),
+        (kernel, "thread_scope_threadgroup"),
+    ] {
+        let translated = shaders::translate(&dxbc).unwrap();
+        let fence =
+            format!("atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, {scope});");
+        assert!(
+            translated.msl.contains(&fence),
+            "{}",
+            numbered(&translated.msl)
+        );
+        let library = compile(&device, &translated)
+            .unwrap_or_else(|error| panic!("{error}\n{}", numbered(&translated.msl)));
+        unsafe { send!(library, "release"; ()) };
+    }
+}
+
+#[test]
+fn typed_buffers_skip_what_their_texture_starts_with() {
+    const RESOURCE: u32 = 7;
+    let program = vec![
+        // dcl_resource_buffer (float) t0 and dcl_uav_typed_buffer (float) u1
+        ins(
+            88 | 1 << 11,
+            &[vec![RESOURCE << 12 | 1 << 20, 0], vec![0x5555]],
+        ),
+        ins(156 | 1 << 11, &[vec![UAV << 12 | 1 << 20, 1], vec![0x5555]]),
+        vec![104 | 2 << 24, 2],
+        vec![155 | 4 << 24, 1, 1, 1],
+        ins(
+            45,
+            &[
+                dst(TEMP, 0, "xyzw"),
+                imm4([2, 0, 0, 0]),
+                src(RESOURCE, 0, "xyzw"),
+            ],
+        ),
+        ins(121, &[dst(TEMP, 1, "x"), src(RESOURCE, 0, "xxxx")]),
+        ins(
+            164,
+            &[
+                dst(UAV, 1, "xyzw"),
+                imm4([1, 0, 0, 0]),
+                src(TEMP, 0, "xyzw"),
+            ],
+        ),
+        ins(62, &[]),
+    ];
+    let translated = shaders::translate(&container(5, &program)).unwrap();
+    let msl = &translated.msl;
+    assert!(
+        translated.buffers.contains(&(Buffer::Sizes, 30)),
+        "{:?}",
+        translated.buffers
+    );
+    for wanted in ["+ sizes[0])", "+ sizes[129])", "get_width() - sizes[0])"] {
+        assert!(msl.contains(wanted), "no {wanted} in\n{}", numbered(msl));
+    }
+    let library = compile(&device(), &translated)
+        .unwrap_or_else(|error| panic!("{error}\n{}", numbered(msl)));
+    unsafe { send!(library, "release"; ()) };
+}

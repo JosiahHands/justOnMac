@@ -34,7 +34,8 @@
 //! Each Direct3D slot goes to the Metal slot shaders.rs chose: constant
 //! buffers, textures and samplers by number, and raw and structured buffers,
 //! their sizes and UAV counters where `Translated::buffers` says. Vertex
-//! buffers go below those.
+//! buffers go below those, or in whatever slots a shader with many buffers
+//! leaves.
 //!
 //! Metal has no hull or geometry shaders, so as the top of shaders.rs
 //! explains, a draw with them runs the vertex shader into a buffer (in a
@@ -56,7 +57,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::mem::{size_of, transmute};
+use std::mem::{ManuallyDrop, size_of, transmute};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull, null_mut};
@@ -230,7 +231,9 @@ const MTL_LOAD: u64 = 1;
 const MTL_CLEAR: u64 = 2;
 const MTL_DONT_CARE: u64 = 0;
 const MTL_STORE: u64 = 1;
-const MTL_RESOLVE: u64 = 2;
+/// Store and resolve, as resolving must leave the multisampled texture as
+/// it was, and resolving alone lets Metal throw its samples away.
+const MTL_STORE_AND_RESOLVE: u64 = 3;
 
 const MTL_PIXEL_BGRA8: u64 = 80;
 const MTL_PIXEL_BGRA8_SRGB: u64 = 81;
@@ -461,7 +464,10 @@ fn hash_of(value: impl Hash) -> u64 {
     hasher.finish()
 }
 
-fn hash_bytes<T>(value: &T) -> u64 {
+/// Hashes a description's bytes, for ones with floats, which aren't `Hash`.
+/// Only for structs of 4-byte fields, which have no padding to read.
+fn hash_bytes<T: Copy>(value: &T) -> u64 {
+    const { assert!(size_of::<T>().is_multiple_of(4)) };
     let bytes =
         unsafe { std::slice::from_raw_parts((value as *const T).cast::<u8>(), size_of::<T>()) };
     hash_of(bytes)
@@ -924,6 +930,7 @@ unsafe fn get_private(
     match value {
         Private::Data(bytes) => ptr::copy_nonoverlapping(bytes.as_ptr(), data.cast(), bytes.len()),
         Private::Interface(object) => {
+            // Under the lock, so another thread can't release it first.
             add_ref_unknown(*object);
             *data.cast::<*mut c_void>() = *object;
         }
@@ -935,11 +942,20 @@ unsafe fn set_private(header: &Header, guid: *const Guid, value: Option<Private>
     if guid.is_null() {
         return E_INVALIDARG;
     }
-    let mut private = lock(&header.private);
-    private.retain(|(id, _)| *id != *guid);
-    if let Some(value) = value {
-        private.push((*guid, value));
-    }
+    let old = {
+        let mut private = lock(&header.private);
+        let old = private
+            .iter()
+            .position(|(id, _)| *id == *guid)
+            .map(|at| private.remove(at));
+        if let Some(value) = value {
+            private.push((*guid, value));
+        }
+        old
+    };
+    // Releasing an interface runs the game's code, which may set private
+    // data on this object again, so it happens after unlocking.
+    drop(old);
     S_OK
 }
 
@@ -1446,6 +1462,8 @@ struct Gpu {
     default_sampler: Mtl,
     present: Mutex<HashMap<u64, Mtl>>,
     present_sampler: Mtl,
+    /// The kernel that packs depth and stencil as Direct3D lays them out.
+    pack_depth: OnceLock<Option<Mtl>>,
 }
 
 unsafe impl Send for Gpu {}
@@ -1500,6 +1518,7 @@ impl Gpu {
             default_sampler: sampler(false)?,
             present: Mutex::default(),
             present_sampler: sampler(true)?,
+            pack_depth: OnceLock::new(),
         }))
     }
 
@@ -1641,7 +1660,7 @@ impl Gpu {
 
     /// A depth and stencil state, made once for each description.
     unsafe fn depth_state(&self, desc: &DepthStencilDesc, read_only: u32) -> Id {
-        let key = (hash_bytes(desc), read_only);
+        let key = (hash_of(desc), read_only);
         let mut states = lock(&self.depth_states);
         if let Some(state) = states.get(&key) {
             return state.id();
@@ -1686,6 +1705,28 @@ impl Gpu {
         let id = state.id();
         states.insert(key, state);
         id
+    }
+
+    /// The kernel that packs separate depths and stencils into Direct3D's
+    /// layout of a depth-stencil format.
+    unsafe fn pack_depth_pipeline(&self) -> Option<Id> {
+        let pipeline = self.pack_depth.get_or_init(|| {
+            autoreleasepool(|| {
+                let mut error: Id = null_mut();
+                let library = msg!(self.device, "newLibraryWithSource:options:error:",
+                    crate::objc::string(PACK_DEPTH_SHADER) => Id, null_mut::<c_void>() => Id, &mut error => *mut Id);
+                let library = Mtl::owned(library)?;
+                let function = Mtl::owned(
+                    msg!(library.id(), "newFunctionWithName:", crate::objc::string("pack_depth") => Id),
+                )?;
+                let state = msg!(self.device, "newComputePipelineStateWithFunction:error:", function.id() => Id, &mut error => *mut Id);
+                if state.is_null() {
+                    crate::log!("d3d11: can't make the depth packing kernel: {}", error_text(error));
+                }
+                Mtl::owned(state)
+            })
+        });
+        pipeline.as_ref().map(Mtl::id)
     }
 
     /// The pipeline that copies a back buffer into a window's drawable.
@@ -1741,6 +1782,25 @@ vertex Corner present_vertex(uint id [[vertex_id]]) {
 fragment float4 present_fragment(Corner corner [[stage_in]], texture2d<float> image [[texture(0)]],
                                  sampler linear [[sampler(0)]]) {
     return float4(image.sample(linear, corner.uv).rgb, 1);
+}
+"#;
+
+/// Packs each depth and stencil: with `wide` as DXGI_FORMAT_R32G8X24's
+/// float depth then stencil, and otherwise as R24G8's 24-bit depth with
+/// stencil in the top 8 bits.
+const PACK_DEPTH_SHADER: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void pack_depth(const device float* depth [[buffer(0)]], const device uchar* stencil [[buffer(1)]],
+                       device uint* out [[buffer(2)]], constant uint2& count_wide [[buffer(3)]],
+                       uint i [[thread_position_in_grid]]) {
+    if (i >= count_wide.x) return;
+    if (count_wide.y != 0u) {
+        out[i * 2u] = as_type<uint>(depth[i]);
+        out[i * 2u + 1u] = uint(stencil[i]);
+    } else {
+        out[i] = uint(rint(saturate(depth[i]) * 16777215.0f)) | uint(stencil[i]) << 24u;
+    }
 }
 "#;
 
@@ -3190,7 +3250,8 @@ unsafe fn new_device(
         latency: AtomicU32::new(3),
     });
     (*device.ptr()).dxgi.device = device.ptr();
-    let context = new_context(device.clone(), false, 0);
+    // Not counted, as the device owns its immediate context.
+    let context = new_context(Ref(device.0), false, 0);
     let _ = device.context.set(context);
     Ok(device)
 }
@@ -3279,7 +3340,7 @@ unsafe extern "win64" fn device_get_device_removed_reason(_this: *mut Device) ->
 }
 
 unsafe extern "win64" fn device_get_immediate_context(this: *mut Device, out: *mut *mut Context) {
-    give(out, Some((*this).context()));
+    give_context(out, (*this).context());
 }
 
 unsafe extern "win64" fn device_set_exception_mode(this: *mut Device, flags: u32) -> i32 {
@@ -3859,6 +3920,12 @@ impl Resource {
         }
     }
 
+    /// A subresource's width, height and depth in pixels.
+    fn sub_size(&self, sub: u32) -> [u32; 3] {
+        let (_, _, width, height, depth) = self.sub(sub);
+        [width, height, depth]
+    }
+
     /// A subresource's mip level, array slice and size in pixels.
     fn sub(&self, sub: u32) -> (u32, u32, u32, u32, u32) {
         let mips = self.desc.mips.max(1);
@@ -4430,6 +4497,10 @@ pub struct View {
     first_byte: usize,
     bytes: usize,
     elements: usize,
+    /// For typed buffer views: how many texels before `first_byte` their
+    /// Metal texture starts, as Metal needs an aligned start. Shaders add
+    /// it to each element, from [`Buffer::Sizes`].
+    skip: usize,
     buffer_view: Mutex<Option<(usize, Mtl)>>,
     /// For UAVs: the hidden counter of append, consume and counter buffers.
     counter: OnceLock<Option<Mtl>>,
@@ -4572,13 +4643,12 @@ impl View {
         let gpu = self.gpu();
         let alignment = msg!(gpu.device, "minimumLinearTextureAlignmentForPixelFormat:", self.pixel => u64; usize).max(1);
         let texel = fmt_bytes_of_pixel(self.pixel);
-        let offset = self.first_byte / alignment * alignment;
-        let skipped = (self.first_byte - offset) / texel.max(1);
-        if skipped > 0 {
-            log_once("a buffer view starts at an offset Metal can't use");
-        }
+        // The texture starts `skip` texels early, which shaders skip.
+        let offset = self.first_byte - self.skip * texel;
         let total = self.resource.desc.width as usize;
-        let elements = self.elements.min((total - offset) / texel.max(1)).max(1);
+        let elements = (self.skip + self.elements)
+            .min(total.saturating_sub(offset) / texel)
+            .max(1);
         let view = autoreleasepool(|| {
             let desc = msg!(class!("MTLTextureDescriptor"), "textureBufferDescriptorWithPixelFormat:width:resourceOptions:usage:",
                 self.pixel => u64, elements => usize, MTL_RESOURCE_SHARED => u64, MTL_USAGE_SHADER_READ | MTL_USAGE_SHADER_WRITE => u64);
@@ -4593,6 +4663,34 @@ impl View {
 }
 
 impl View {
+    /// Whether writing through this view (a render target, depth-stencil
+    /// or unordered access view) changes what `input` reads.
+    fn writes_into(&self, input: &View) -> bool {
+        if self.resource != input.resource {
+            return false;
+        }
+        if self.kind == VIEW_DSV {
+            // Read-only depth or stencil can be read at the same time.
+            let reads_stencil = input.pixel == MTL_PIXEL_X32S8;
+            let read_only = if reads_stencil { 2 } else { 1 };
+            if self.read_only & read_only != 0 {
+                return false;
+            }
+        }
+        if self.resource.is_buffer() {
+            return self.first_byte < input.first_byte + input.bytes
+                && input.first_byte < self.first_byte + self.bytes;
+        }
+        let meet = |a: u32, n: u32, b: u32, m: u32| a < b + m && b < a + n;
+        meet(self.first_mip, self.mips, input.first_mip, input.mips)
+            && meet(
+                self.first_slice,
+                self.slices,
+                input.first_slice,
+                input.slices,
+            )
+    }
+
     /// The UAV's hidden counter, made when a shader first needs it.
     unsafe fn counter(&self) -> Option<Id> {
         let counter = self.counter.get_or_init(|| {
@@ -4751,6 +4849,7 @@ unsafe fn new_view(
         first_byte: 0,
         bytes: 0,
         elements: 0,
+        skip: 0,
         buffer_view: Mutex::new(None),
         counter: OnceLock::new(),
     };
@@ -4778,7 +4877,10 @@ unsafe fn new_view(
         view.bytes =
             (count as usize * element).min((d.width as usize).saturating_sub(view.first_byte));
         view.pixel = pixel;
-        view.elements = view.bytes / fmt_bytes_of_pixel(pixel);
+        let texel = fmt_bytes_of_pixel(pixel);
+        view.elements = view.bytes / texel;
+        let alignment = msg!(device.gpu.device, "minimumLinearTextureAlignmentForPixelFormat:", pixel => u64; usize).max(1);
+        view.skip = view.first_byte % alignment / texel;
         if kind == VIEW_RTV || kind == VIEW_DSV {
             return Err(E_INVALIDARG);
         }
@@ -5058,6 +5160,10 @@ pub struct SamplerDesc {
     pub MaxLOD: f32,
 }
 
+// `hash_bytes` reads these whole, so they must have no padding.
+const _: () = assert!(size_of::<RasterizerDesc>() == 10 * 4);
+const _: () = assert!(size_of::<SamplerDesc>() == 13 * 4);
+
 const DEFAULT_BLEND: BlendDesc = BlendDesc {
     AlphaToCoverageEnable: 0,
     IndependentBlendEnable: 0,
@@ -5240,7 +5346,7 @@ unsafe extern "win64" fn device_create_depth_stencil_state(
         return E_INVALIDARG;
     }
     let desc = *desc;
-    finish_state(this, StateDesc::Depth(desc), hash_bytes(&desc), out)
+    finish_state(this, StateDesc::Depth(desc), hash_of(desc), out)
 }
 
 unsafe extern "win64" fn device_create_rasterizer_state(
@@ -5801,6 +5907,36 @@ struct State {
     predicate_value: i32,
 }
 
+/// The stages that draws use, which share the output merger's views.
+const GRAPHICS: [usize; 5] = [VS, HS, DS, GS, PS];
+
+impl State {
+    /// Whether a shader resource view for `stage` overlaps a view bound
+    /// for writing. Direct3D binds nothing in its place then.
+    fn writing(&self, stage: usize, input: &View) -> bool {
+        let writes = |output: &Ref<View>| output.writes_into(input);
+        if stage == CS {
+            return self.stages[CS].uavs.iter().flatten().any(writes);
+        }
+        let outputs = self.rtvs.iter().chain([&self.dsv]).chain(&self.ps_uavs);
+        outputs.flatten().any(writes)
+    }
+
+    /// Unbinds the shader resource views of `stages` that `outputs`, just
+    /// bound for writing, overlap, as Direct3D does.
+    fn unbind_inputs(&mut self, stages: &[usize], outputs: &[Option<Ref<View>>]) {
+        for output in outputs.iter().flatten() {
+            for &stage in stages {
+                for slot in &mut self.stages[stage].srvs {
+                    if slot.as_ref().is_some_and(|input| output.writes_into(input)) {
+                        *slot = None;
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl Default for State {
     fn default() -> Self {
         State {
@@ -5876,7 +6012,7 @@ struct PassKey {
 
 struct PendingClear {
     target: Target,
-    _view: Ref<View>,
+    view: Ref<View>,
     color: Option<[f32; 4]>,
     depth: Option<f32>,
     stencil: Option<u8>,
@@ -5905,6 +6041,8 @@ struct Pipe {
     zeros: Option<usize>,
     /// The vertex buffer slots it reads.
     slots: u32,
+    /// The Metal buffer each vertex buffer slot is bound to.
+    vertex_buffers: [u8; VB_SLOTS],
 }
 
 /// A vertex shader drawing as usual.
@@ -6004,6 +6142,14 @@ enum Draw {
         offset: u32,
         indexed: bool,
     },
+}
+
+impl Drop for Exec {
+    /// Sends what's left when the device goes, as Metal stops if an
+    /// encoder is released before it's ended.
+    fn drop(&mut self) {
+        unsafe { autoreleasepool(|| self.flush()) };
+    }
 }
 
 impl Exec {
@@ -6194,7 +6340,10 @@ impl Exec {
                 key.height = (viewport.TopLeftY + viewport.Height).max(1.0) as u32;
             }
         }
-        if self.kind == ENC_RENDER && self.pass.as_ref() == Some(&key) {
+        // Clears of other textures wait for a pass that draws into them,
+        // so a draw that reads one runs them first, in a pass of their own.
+        if self.kind == ENC_RENDER && self.pass.as_ref() == Some(&key) && !self.reads_cleared(state)
+        {
             return self.encoder.as_ref().map_or(null_mut(), Mtl::id);
         }
         self.end_encoder();
@@ -6215,6 +6364,19 @@ impl Exec {
         }
         self.begin_pass(key, &mine);
         self.encoder.as_ref().map_or(null_mut(), Mtl::id)
+    }
+
+    /// Whether a draw reads a texture whose clear hasn't run yet.
+    fn reads_cleared(&self, state: &State) -> bool {
+        if self.clears.is_empty() {
+            return false;
+        }
+        let mut views = GRAPHICS
+            .iter()
+            .flat_map(|&stage| &state.stages[stage].srvs)
+            .chain(&state.ps_uavs)
+            .flatten();
+        views.any(|view| self.clears.iter().any(|c| c.view.resource == view.resource))
     }
 
     unsafe fn begin_pass(&mut self, key: PassKey, clears: &[PendingClear]) {
@@ -6467,15 +6629,26 @@ impl Exec {
                     (counter.unwrap_or(self.gpu.trash.id()), 0)
                 }
                 Some(Buffer::Sizes) => {
+                    // Sizes of raw and structured buffers, and how many
+                    // texels typed ones skip.
+                    let entry = |kind: Buffer, view: &View| match code
+                        .shader
+                        .buffers
+                        .iter()
+                        .any(|(b, _)| *b == kind)
+                    {
+                        true => view.bytes as u32,
+                        false => view.skip as u32,
+                    };
                     let mut sizes = [0u32; 256];
                     for (slot, view) in s.srvs.iter().enumerate().take(128) {
                         if let Some(view) = view.as_ref().filter(|v| v.resource.is_buffer()) {
-                            sizes[slot] = view.bytes as u32;
+                            sizes[slot] = entry(Buffer::Resource(slot as u32), view);
                         }
                     }
                     for (slot, view) in uavs.iter().enumerate() {
                         if let Some(view) = view.as_ref().filter(|v| v.resource.is_buffer()) {
-                            sizes[128 + slot] = view.bytes as u32;
+                            sizes[128 + slot] = entry(Buffer::Uav(slot as u32), view);
                         }
                     }
                     let bytes = std::slice::from_raw_parts(
@@ -6875,7 +7048,8 @@ impl Exec {
                 }
                 None => (zeros, 0),
             };
-            self.set_buffer(encoder, 0, buffer, offset, (VERTEX_BUFFERS + slot) as usize);
+            let index = pipe.vertex_buffers[slot as usize] as usize;
+            self.set_buffer(encoder, 0, buffer, offset, index);
         }
     }
 
@@ -7136,6 +7310,11 @@ impl Exec {
         let ib = match indexed {
             true => {
                 let ib = state.ib.as_ref()?;
+                // The indices are read below, so writes the GPU hasn't done
+                // yet must finish first.
+                if ib.gpu_written.load(Relaxed) {
+                    self.wait_for(ib, true);
+                }
                 self.mark(ib);
                 let size = if state.ib_format == 42 { 4usize } else { 2 };
                 Some((ib.buffer()?, size))
@@ -7391,14 +7570,19 @@ unsafe fn make_pipeline(
         }
         let mut zeros = None;
         let mut used_slots = 0u32;
+        let mut vertex_buffers = [0u8; VB_SLOTS];
         if matches!(key.mode, PIPE_VERTEX | PIPE_TO_BUFFER) {
             // Vertex buffers go below the shader's own buffers, and the
-            // buffer of zeros in the first free slot after them.
-            let taken: u32 = vs
+            // buffer of zeros in the first free slot after them. A shader
+            // with many buffers leaves fewer slots, so then vertex buffers
+            // go wherever the shader leaves room, which may be below.
+            let mut taken: u32 = vs
                 .shader
                 .buffers
                 .iter()
-                .fold(0, |taken, (_, at)| taken | 1 << at);
+                .fold(vs.uses.buffers | ((1 << CB_SLOTS) - 1), |taken, (_, at)| {
+                    taken | 1 << at
+                });
             // Each attribute the function reads, with the layout's element
             // for it. Direct3D matches them by semantic, even ones named like
             // system values, such as an "SV_Position" that isn't one.
@@ -7426,18 +7610,24 @@ unsafe fn make_pipeline(
             for e in reads.iter().filter_map(|(_, _, e)| *e) {
                 used_slots |= 1 << e.slot;
             }
-            if bits(used_slots).any(|slot| {
-                VERTEX_BUFFERS + slot >= METAL_BUFFERS as u32
-                    || taken & 1 << (VERTEX_BUFFERS + slot) != 0
-            }) {
-                log_once(
-                    "a draw's vertex buffer slots run into its shader's buffers, so it's skipped",
-                );
-                msg!(desc, "release"; ());
-                return None;
+            for slot in bits(used_slots) {
+                let usual = VERTEX_BUFFERS + slot;
+                let at = if usual < METAL_BUFFERS as u32 && taken & 1 << usual == 0 {
+                    Some(usual)
+                } else {
+                    (CB_SLOTS as u32..METAL_BUFFERS as u32).find(|at| taken & 1 << at == 0)
+                };
+                let Some(at) = at else {
+                    log_once(
+                        "a draw has more vertex buffers than Metal has slots left, so it's skipped",
+                    );
+                    msg!(desc, "release"; ());
+                    return None;
+                };
+                taken |= 1 << at;
+                vertex_buffers[slot as usize] = at as u8;
             }
-            let free = (VERTEX_BUFFERS..METAL_BUFFERS as u32)
-                .find(|at| taken & 1 << at == 0 && used_slots & 1 << (at - VERTEX_BUFFERS) == 0);
+            let free = (CB_SLOTS as u32..METAL_BUFFERS as u32).find(|at| taken & 1 << at == 0);
             let vertex = msg!(class!("MTLVertexDescriptor"), "vertexDescriptor");
             let attributes = msg!(vertex, "attributes");
             let layouts = msg!(vertex, "layouts");
@@ -7449,10 +7639,11 @@ unsafe fn make_pipeline(
                     Some(e) => {
                         msg!(attribute, "setFormat:", vertex_format(e.format) => u64; ());
                         msg!(attribute, "setOffset:", e.offset as usize => usize; ());
-                        msg!(attribute, "setBufferIndex:", (VERTEX_BUFFERS + e.slot) as usize => usize; ());
+                        let index = vertex_buffers[e.slot as usize] as usize;
+                        msg!(attribute, "setBufferIndex:", index => usize; ());
                         if done_slots & (1 << e.slot) == 0 {
                             done_slots |= 1 << e.slot;
-                            let l = msg!(layouts, "objectAtIndexedSubscript:", (VERTEX_BUFFERS + e.slot) as usize => usize);
+                            let l = msg!(layouts, "objectAtIndexedSubscript:", index => usize);
                             let stride = key.strides[e.slot as usize];
                             let (step, rate) = match (e.per_instance, e.step) {
                                 (true, 0) => (MTL_STEP_CONSTANT, 0),
@@ -7596,6 +7787,7 @@ unsafe fn make_pipeline(
                 state,
                 zeros,
                 slots: used_slots,
+                vertex_buffers,
             }),
             None => {
                 crate::log!(
@@ -7782,12 +7974,9 @@ impl Exec {
         match &r.kind {
             Kind::Buffer(memory) => {
                 let size = r.desc.width as usize;
-                let (start, end) = region.map_or((0, size), |b| {
-                    (b.left as usize, (b.right as usize).min(size))
-                });
-                if start >= end {
+                let Some((start, end)) = buffer_range(region, size) else {
                     return;
-                }
+                };
                 let used = r.used.load(Relaxed);
                 if self.done(used) {
                     ptr::copy_nonoverlapping(data, lock(memory).data.add(start), end - start);
@@ -7810,6 +7999,8 @@ impl Exec {
                     let blit = self.blit();
                     msg!(blit, "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:",
                         temporary.id() => Id, 0usize => usize, target => Id, start => usize, end - start => usize; ());
+                    // The CPU's copy is behind until the GPU runs this.
+                    r.gpu_written.store(true, Relaxed);
                     self.mark(r);
                 }
             }
@@ -7817,20 +8008,9 @@ impl Exec {
                 if sub >= r.subresources() {
                     return;
                 }
-                let (_, _, width, height, depth) = r.sub(sub);
-                let region = region.unwrap_or(Box3 {
-                    left: 0,
-                    top: 0,
-                    front: 0,
-                    right: width,
-                    bottom: height,
-                    back: depth,
-                });
-                let region = Box3 {
-                    right: region.right.min(width),
-                    bottom: region.bottom.min(height),
-                    back: region.back.min(depth),
-                    ..region
+                let size = r.sub_size(sub);
+                let Some(region) = clip_box(region.unwrap_or(whole_box(size)), size) else {
+                    return;
                 };
                 let blit = self.blit();
                 upload_texture(blit, &self.gpu, r, sub, region, data, row, slice);
@@ -7840,15 +8020,11 @@ impl Exec {
                 let Some(layout) = staging.subs.get(sub as usize).copied() else {
                     return;
                 };
+                let size = [layout.width, layout.height, layout.depth];
+                let Some(b) = clip_box(region.unwrap_or(whole_box(size)), size) else {
+                    return;
+                };
                 self.wait_for(r, true);
-                let b = region.unwrap_or(Box3 {
-                    left: 0,
-                    top: 0,
-                    front: 0,
-                    right: layout.width,
-                    bottom: layout.height,
-                    back: layout.depth,
-                });
                 let info = r.fmt;
                 let to = staging.data.add(
                     layout.offset
@@ -7867,7 +8043,7 @@ impl Exec {
                     layout.slice,
                     row_bytes,
                     (b.bottom - b.top).div_ceil(info.block),
-                    (b.back - b.front).max(1),
+                    b.back - b.front,
                 );
             }
         }
@@ -7884,12 +8060,11 @@ impl Exec {
     ) {
         match (&dst.kind, &src.kind) {
             (Kind::Buffer(to), Kind::Buffer(from)) => {
-                let size = src.desc.width as usize;
-                let (start, end) = region.map_or((0, size), |b| {
-                    (b.left as usize, (b.right as usize).min(size))
-                });
-                let length = (end.saturating_sub(start))
-                    .min((dst.desc.width as usize).saturating_sub(at[0] as usize));
+                let Some((start, end)) = buffer_range(region, src.desc.width as usize) else {
+                    return;
+                };
+                let length =
+                    (end - start).min((dst.desc.width as usize).saturating_sub(at[0] as usize));
                 if length == 0 {
                     return;
                 }
@@ -7906,16 +8081,39 @@ impl Exec {
                 else {
                     return;
                 };
+                if dst_sub >= dst.subresources() {
+                    return;
+                }
                 let (dst_mip, dst_slice, ..) = dst.sub(dst_sub);
                 if dst_mip >= to.levels || src_mip >= from.levels {
                     return;
                 }
+                let Some(size) = fit_copy(at, mtl_size(size), dst.sub_size(dst_sub)) else {
+                    return;
+                };
+                let size = MTLSize {
+                    width: size[0] as usize,
+                    height: size[1] as usize,
+                    depth: size[2] as usize,
+                };
                 let dst_origin = MTLOrigin {
                     x: at[0] as usize,
                     y: at[1] as usize,
                     z: at[2] as usize,
                 };
-                if from.pixel == to.pixel || is_depth_pixel(from.pixel) {
+                if has_stencil_pixel(from.pixel) && !is_depth_pixel(to.pixel) {
+                    // Metal only blits between textures of one format, and
+                    // a buffer gets the depths and stencils apart.
+                    let place = (to.mtl.id(), dst_slice, dst_mip, dst_origin);
+                    self.copy_depth_stencil(
+                        from,
+                        (src_slice, src_mip, origin, size),
+                        place,
+                        dst.fmt,
+                    );
+                } else if from.pixel == to.pixel
+                    || is_depth_pixel(from.pixel) && is_depth_pixel(to.pixel)
+                {
                     let blit = self.blit();
                     msg!(blit, "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:",
                         from.mtl.id() => Id, src_slice as usize => usize, src_mip as usize => usize, origin => MTLOrigin, size => MTLSize,
@@ -7961,6 +8159,15 @@ impl Exec {
                 if src_mip >= from.levels {
                     return;
                 }
+                let dims = [layout.width, layout.height, layout.depth];
+                let Some(fitted) = fit_copy(at, mtl_size(size), dims) else {
+                    return;
+                };
+                let size = MTLSize {
+                    width: fitted[0] as usize,
+                    height: fitted[1] as usize,
+                    depth: fitted[2] as usize,
+                };
                 let info = dst.fmt;
                 let offset = layout.offset
                     + at[2] as usize * layout.slice
@@ -7976,8 +8183,11 @@ impl Exec {
                 } else {
                     0
                 };
+                // Metal copies depth buffers out as floats, which Map turns
+                // into Direct3D's layout. Color textures are copied as
+                // they are, even in a depth-stencil format.
                 if matches!(info.dxgi, 19 | 20 | 44 | 45) {
-                    lock(&to.depth_floats)[dst_sub as usize] = true;
+                    lock(&to.depth_floats)[dst_sub as usize] = is_depth_pixel(from.pixel);
                 }
                 let blit = self.blit();
                 msg!(blit, "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:",
@@ -7990,15 +8200,18 @@ impl Exec {
                 let Some(layout) = from.subs.get(src_sub as usize).copied() else {
                     return;
                 };
+                if dst_sub >= dst.subresources() {
+                    return;
+                }
+                let dims = [layout.width, layout.height, layout.depth];
+                let Some(b) = clip_box(region.unwrap_or(whole_box(dims)), dims) else {
+                    return;
+                };
+                let size = [b.right - b.left, b.bottom - b.top, b.back - b.front];
+                let Some(size) = fit_copy(at, size, dst.sub_size(dst_sub)) else {
+                    return;
+                };
                 self.wait_for(src, true);
-                let b = region.unwrap_or(Box3 {
-                    left: 0,
-                    top: 0,
-                    front: 0,
-                    right: layout.width,
-                    bottom: layout.height,
-                    back: layout.depth,
-                });
                 let info = src.fmt;
                 let data = from.data.add(
                     layout.offset
@@ -8010,9 +8223,9 @@ impl Exec {
                     left: at[0],
                     top: at[1],
                     front: at[2],
-                    right: at[0] + (b.right - b.left),
-                    bottom: at[1] + (b.bottom - b.top),
-                    back: at[2] + (b.back - b.front).max(1),
+                    right: at[0] + size[0],
+                    bottom: at[1] + size[1],
+                    back: at[2] + size[2],
                 };
                 let blit = self.blit();
                 upload_texture(
@@ -8034,16 +8247,17 @@ impl Exec {
                 ) else {
                     return;
                 };
+                let dims = [from_layout.width, from_layout.height, from_layout.depth];
+                let Some(b) = clip_box(region.unwrap_or(whole_box(dims)), dims) else {
+                    return;
+                };
+                let size = [b.right - b.left, b.bottom - b.top, b.back - b.front];
+                let to_dims = [to_layout.width, to_layout.height, to_layout.depth];
+                let Some(size) = fit_copy(at, size, to_dims) else {
+                    return;
+                };
                 self.wait_for(src, true);
                 self.wait_for(dst, true);
-                let b = region.unwrap_or(Box3 {
-                    left: 0,
-                    top: 0,
-                    front: 0,
-                    right: from_layout.width,
-                    bottom: from_layout.height,
-                    back: from_layout.depth,
-                });
                 let info = src.fmt;
                 let at_offset = |l: Sub, x: u32, y: u32, z: u32| {
                     l.offset
@@ -8051,8 +8265,7 @@ impl Exec {
                         + (y / info.block) as usize * l.row
                         + (x / info.block) as usize * info.bytes as usize
                 };
-                let row_bytes =
-                    (b.right - b.left).div_ceil(info.block) as usize * info.bytes as usize;
+                let row_bytes = size[0].div_ceil(info.block) as usize * info.bytes as usize;
                 copy_rows(
                     from.data
                         .add(at_offset(from_layout, b.left, b.top, b.front)),
@@ -8062,12 +8275,82 @@ impl Exec {
                     to_layout.row,
                     to_layout.slice,
                     row_bytes,
-                    (b.bottom - b.top).div_ceil(info.block),
-                    (b.back - b.front).max(1),
+                    size[1].div_ceil(info.block),
+                    size[2],
                 );
             }
             _ => log_once("can't copy between a buffer and a texture"),
         }
+    }
+
+    /// Copies part of a depth-stencil texture into a color texture, as
+    /// Direct3D lays the format out: `to` is the texture, slice, mip and
+    /// origin, and `format` the destination's format.
+    unsafe fn copy_depth_stencil(
+        &mut self,
+        from: &Texture,
+        (slice, mip, origin, size): (u32, u32, MTLOrigin, MTLSize),
+        to: (Id, u32, u32, MTLOrigin),
+        format: Fmt,
+    ) {
+        let wide = format.bytes == 8;
+        if format.bytes != 4 && !wide {
+            return log_once(&format!(
+                "can't copy depth and stencil into format {}",
+                format.dxgi
+            ));
+        }
+        let Some(pipeline) = self.gpu.pack_depth_pipeline() else {
+            return;
+        };
+        let pixels = size.width * size.height * size.depth;
+        let (Some(depths), Some(stencils), Some(packed)) = (
+            self.gpu.new_buffer(pixels * 4),
+            self.gpu.new_buffer(pixels),
+            self.gpu.new_buffer(pixels * format.bytes as usize),
+        ) else {
+            return;
+        };
+        let images = |bytes: usize| match from.ty {
+            MTL_TEX_3D => size.width * size.height * bytes,
+            _ => 0,
+        };
+        let blit = self.blit();
+        for (buffer, bytes, option) in [
+            (&depths, 4, MTL_BLIT_DEPTH),
+            (&stencils, 1, MTL_BLIT_STENCIL),
+        ] {
+            msg!(blit, "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:",
+                from.mtl.id() => Id, slice as usize => usize, mip as usize => usize, origin => MTLOrigin, size => MTLSize,
+                buffer.id() => Id, 0usize => usize, size.width * bytes => usize, images(bytes) => usize, option => u64; ());
+        }
+        self.end_encoder();
+        let encoder = self.compute();
+        msg!(encoder, "setComputePipelineState:", pipeline => Id; ());
+        for (index, buffer) in [&depths, &stencils, &packed].into_iter().enumerate() {
+            msg!(encoder, "setBuffer:offset:atIndex:", buffer.id() => Id, 0usize => usize, index => usize; ());
+        }
+        let count_wide = [pixels as u32, wide as u32];
+        msg!(encoder, "setBytes:length:atIndex:", count_wide.as_ptr() => *const u32, 8usize => usize, 3usize => usize; ());
+        let grid = MTLSize {
+            width: pixels,
+            height: 1,
+            depth: 1,
+        };
+        let group = MTLSize {
+            width: 64,
+            height: 1,
+            depth: 1,
+        };
+        msg!(encoder, "dispatchThreads:threadsPerThreadgroup:", grid => MTLSize, group => MTLSize; ());
+        // This encoder's bindings aren't in `bound`, so no one else uses it.
+        self.end_encoder();
+        let (texture, dst_slice, dst_mip, dst_origin) = to;
+        let bytes = format.bytes as usize;
+        let blit = self.blit();
+        msg!(blit, "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:",
+            packed.id() => Id, 0usize => usize, size.width * bytes => usize, images(bytes) => usize, size => MTLSize,
+            texture => Id, dst_slice as usize => usize, dst_mip as usize => usize, dst_origin => MTLOrigin; ());
     }
 
     unsafe fn clear_target(
@@ -8104,7 +8387,7 @@ impl Exec {
             }
             self.clears.push(PendingClear {
                 target,
-                _view: view.clone(),
+                view: view.clone(),
                 color,
                 depth: depth.or(old_depth),
                 stencil: stencil.or(old_stencil),
@@ -8198,11 +8481,24 @@ impl Exec {
         let Some(texture) = view.resource.texture() else {
             return;
         };
-        if texture.levels < 2 || texture.ty == MTL_TEX_1D || texture.ty == MTL_TEX_1D_ARRAY {
+        if view.mips < 2 || texture.ty == MTL_TEX_1D || texture.ty == MTL_TEX_1D_ARRAY {
             return;
         }
+        // Only the view's mips and slices change, from its first mip, so
+        // Metal gets a view of those, in the texture's own format.
+        let ty = match texture.ty {
+            MTL_TEX_CUBE | MTL_TEX_CUBE_ARRAY => MTL_TEX_2D_ARRAY,
+            ty => ty,
+        };
+        let mips = (view.first_mip, view.mips);
+        let slices = (view.first_slice, view.slices);
+        let resource = &view.resource;
+        let Some(part) = texture_view(texture, resource, texture.pixel, ty, mips, slices, false)
+        else {
+            return;
+        };
         let blit = self.blit();
-        msg!(blit, "generateMipmapsForTexture:", texture.mtl.id() => Id; ());
+        msg!(blit, "generateMipmapsForTexture:", part.id() => Id; ());
         self.mark(&view.resource);
     }
 
@@ -8250,7 +8546,7 @@ impl Exec {
         msg!(attachment, "setTexture:", from_view.id() => Id; ());
         msg!(attachment, "setSlice:", src_slice as usize => usize; ());
         msg!(attachment, "setLoadAction:", MTL_LOAD => u64; ());
-        msg!(attachment, "setStoreAction:", MTL_RESOLVE => u64; ());
+        msg!(attachment, "setStoreAction:", MTL_STORE_AND_RESOLVE => u64; ());
         msg!(attachment, "setResolveTexture:", to_view.id() => Id; ());
         msg!(attachment, "setResolveLevel:", dst_mip as usize => usize; ());
         msg!(attachment, "setResolveSlice:", dst_slice as usize => usize; ());
@@ -8384,30 +8680,66 @@ fn copy_region(
     if sub >= src.subresources() {
         return None;
     }
-    let (mip, slice, width, height, depth) = src.sub(sub);
-    let b = region.unwrap_or(Box3 {
-        left: 0,
-        top: 0,
-        front: 0,
-        right: width,
-        bottom: height,
-        back: depth,
-    });
-    let (right, bottom, back) = (b.right.min(width), b.bottom.min(height), b.back.min(depth));
-    if b.left >= right || b.top >= bottom || b.front >= back {
-        return None;
-    }
+    let (mip, slice, ..) = src.sub(sub);
+    let dims = src.sub_size(sub);
+    let b = clip_box(region.unwrap_or(whole_box(dims)), dims)?;
     let origin = MTLOrigin {
         x: b.left as usize,
         y: b.top as usize,
         z: b.front as usize,
     };
     let size = MTLSize {
-        width: (right - b.left) as usize,
-        height: (bottom - b.top) as usize,
-        depth: (back - b.front) as usize,
+        width: (b.right - b.left) as usize,
+        height: (b.bottom - b.top) as usize,
+        depth: (b.back - b.front) as usize,
     };
     Some((origin, size, mip, slice))
+}
+
+fn mtl_size(size: MTLSize) -> [u32; 3] {
+    [size.width as u32, size.height as u32, size.depth as u32]
+}
+
+/// A box over a whole subresource of this size.
+fn whole_box([width, height, depth]: [u32; 3]) -> Box3 {
+    Box3 {
+        left: 0,
+        top: 0,
+        front: 0,
+        right: width,
+        bottom: height,
+        back: depth,
+    }
+}
+
+/// The part of a box inside a subresource of this size, or `None` if that's
+/// empty. Direct3D does nothing for an empty box, even one that's only
+/// empty in depth, so this doesn't make empty depths one slice.
+fn clip_box(b: Box3, [width, height, depth]: [u32; 3]) -> Option<Box3> {
+    let b = Box3 {
+        right: b.right.min(width),
+        bottom: b.bottom.min(height),
+        back: b.back.min(depth),
+        ..b
+    };
+    (b.left < b.right && b.top < b.bottom && b.front < b.back).then_some(b)
+}
+
+/// The size of a copy of `size` texels to `at`, made to fit in a
+/// destination of `dims`, or `None` if none of it does.
+fn fit_copy(at: [u32; 3], size: [u32; 3], dims: [u32; 3]) -> Option<[u32; 3]> {
+    let fitted: [u32; 3] = std::array::from_fn(|i| size[i].min(dims[i].saturating_sub(at[i])));
+    fitted.iter().all(|&n| n > 0).then_some(fitted)
+}
+
+/// A buffer's byte range in a box, or `None` if the box is empty.
+fn buffer_range(region: Option<Box3>, size: usize) -> Option<(usize, usize)> {
+    let (start, end) = match region {
+        Some(b) if b.top >= b.bottom || b.front >= b.back => return None,
+        Some(b) => (b.left as usize, (b.right as usize).min(size)),
+        None => (0, size),
+    };
+    (start < end).then_some((start, end))
 }
 
 /// Turns the 32-bit float depths that Metal copied into Direct3D's layout.
@@ -8476,10 +8808,15 @@ struct DeferredMap {
 }
 
 /// Our ID3D11DeviceContext, immediate or deferred.
+///
+/// The immediate context is part of its device, as in Direct3D: the game's
+/// references to it count as references to the device, and it doesn't hold
+/// one of its own, which would keep the device alive forever.
 #[repr(C)]
 pub struct Context {
     head: Header,
-    device: Ref<Device>,
+    /// Counted only for deferred contexts.
+    device: ManuallyDrop<Ref<Device>>,
     deferred: bool,
     flags: u32,
     imm: Mutex<Imm>,
@@ -8489,11 +8826,12 @@ pub struct Context {
 
 static CONTEXT_IIDS: [Guid; 2] = [IID_D3D11_DEVICE_CHILD, IID_D3D11_DEVICE_CONTEXT];
 
+/// A context. For the immediate one, `device` isn't counted.
 fn new_context(device: Ref<Device>, deferred: bool, flags: u32) -> Ref<Context> {
     let ex = (!deferred).then(|| Exec::new(device.gpu.clone()));
     Ref::new(Context {
         head: Header::new::<Context>(CONTEXT_VTBL.ptr(), &CONTEXT_IIDS),
-        device,
+        device: ManuallyDrop::new(device),
         deferred,
         flags,
         imm: Mutex::new(Imm {
@@ -8503,6 +8841,66 @@ fn new_context(device: Ref<Device>, deferred: bool, flags: u32) -> Ref<Context> 
         commands: Mutex::default(),
         maps: Mutex::default(),
     })
+}
+
+impl Drop for Context {
+    fn drop(&mut self) {
+        if self.deferred {
+            unsafe { ManuallyDrop::drop(&mut self.device) };
+        }
+    }
+}
+
+unsafe extern "win64" fn ctx_add_ref(this: *mut Context) -> u32 {
+    match (*this).deferred {
+        true => add_ref(this.cast()),
+        false => add_ref((*this).device.ptr().cast()),
+    }
+}
+
+unsafe extern "win64" fn ctx_release(this: *mut Context) -> u32 {
+    match (*this).deferred {
+        true => release(this.cast()),
+        false => release((*this).device.ptr().cast()),
+    }
+}
+
+unsafe extern "win64" fn ctx_query_interface(
+    this: *mut Context,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    *out = null_mut();
+    if iid.is_null() {
+        return E_POINTER;
+    }
+    if *iid == IID_IUNKNOWN || CONTEXT_IIDS.contains(&*iid) {
+        ctx_add_ref(this);
+        *out = this.cast();
+        return S_OK;
+    }
+    log_once(&format!("context has no interface {:02x?}", *iid));
+    E_NOINTERFACE
+}
+
+/// The device child methods, counting references as contexts do.
+const fn context_methods() -> [*const c_void; 7] {
+    let mut methods = child_methods!();
+    methods[0] = ctx_query_interface as *const c_void;
+    methods[1] = ctx_add_ref as *const c_void;
+    methods[2] = ctx_release as *const c_void;
+    methods
+}
+
+/// Gives the game a reference to a context, counted as its methods count.
+unsafe fn give_context(out: *mut *mut Context, context: &Ref<Context>) {
+    if !out.is_null() {
+        ctx_add_ref(context.ptr());
+        *out = context.ptr();
+    }
 }
 
 impl Context {
@@ -8600,7 +8998,13 @@ unsafe extern "win64" fn set_srvs<const S: usize>(
     list: *const *mut View,
 ) {
     let list = refs(list, count);
-    (*this).run(move |imm| set_slots(&mut imm.st.stages[S].srvs, start, &list));
+    (*this).run(move |imm| {
+        let list: Vec<_> = list
+            .iter()
+            .map(|view| view.clone().filter(|view| !imm.st.writing(S, view)))
+            .collect();
+        set_slots(&mut imm.st.stages[S].srvs, start, &list);
+    });
 }
 
 unsafe extern "win64" fn set_samplers<const S: usize>(
@@ -8999,6 +9403,8 @@ unsafe extern "win64" fn ctx_om_set_render_targets(
         imm.st.rtvs = nones();
         set_slots(&mut imm.st.rtvs, 0, &rtvs);
         imm.st.dsv = dsv.clone();
+        imm.st.unbind_inputs(&GRAPHICS, &rtvs);
+        imm.st.unbind_inputs(&GRAPHICS, std::slice::from_ref(&dsv));
     });
 }
 
@@ -9023,10 +9429,13 @@ unsafe extern "win64" fn ctx_om_set_render_targets_and_uavs(
             imm.st.rtvs = nones();
             set_slots(&mut imm.st.rtvs, 0, rtvs);
             imm.st.dsv = dsv.clone();
+            imm.st.unbind_inputs(&GRAPHICS, rtvs);
+            imm.st.unbind_inputs(&GRAPHICS, std::slice::from_ref(dsv));
         }
         if let Some(uavs) = &uavs {
             imm.st.ps_uavs = nones();
             set_slots(&mut imm.st.ps_uavs, uav_start, uavs);
+            imm.st.unbind_inputs(&GRAPHICS, uavs);
         }
     });
 }
@@ -9150,31 +9559,25 @@ unsafe extern "win64" fn ctx_copy_resource(
     });
 }
 
-/// How many bytes UpdateSubresource reads from the game.
+/// How many bytes UpdateSubresource reads from the game, which is 0 for an
+/// empty box.
 fn update_size(r: &Resource, sub: u32, region: Option<Box3>, row: usize, slice: usize) -> usize {
     if r.is_buffer() {
-        let width = r.desc.width;
-        return region.map_or(width, |b| b.right.min(width).saturating_sub(b.left)) as usize;
+        return buffer_range(region, r.desc.width as usize).map_or(0, |(start, end)| end - start);
     }
-    let (_, _, width, height, depth) = r.sub(sub);
-    let b = region.unwrap_or(Box3 {
-        left: 0,
-        top: 0,
-        front: 0,
-        right: width,
-        bottom: height,
-        back: depth,
-    });
-    let info = r.fmt;
-    let row_bytes =
-        b.right.saturating_sub(b.left).div_ceil(info.block) as usize * info.bytes as usize;
-    let rows = b.bottom.saturating_sub(b.top).div_ceil(info.block) as usize;
-    let slices = b.back.saturating_sub(b.front).max(1) as usize;
-    let row = if row == 0 { row_bytes } else { row };
-    let slice = if slice == 0 { row * rows } else { slice };
-    if rows == 0 {
+    if sub >= r.subresources() {
         return 0;
     }
+    let dims = r.sub_size(sub);
+    let Some(b) = clip_box(region.unwrap_or(whole_box(dims)), dims) else {
+        return 0;
+    };
+    let info = r.fmt;
+    let row_bytes = (b.right - b.left).div_ceil(info.block) as usize * info.bytes as usize;
+    let rows = (b.bottom - b.top).div_ceil(info.block) as usize;
+    let slices = (b.back - b.front) as usize;
+    let row = if row == 0 { row_bytes } else { row };
+    let slice = if slice == 0 { row * rows } else { slice };
     (slices - 1) * slice + (rows - 1) * row + row_bytes
 }
 
@@ -9198,6 +9601,9 @@ unsafe extern "win64" fn ctx_update_subresource(
     let (row, slice) = (row as usize, slice as usize);
     if context.deferred {
         let size = update_size(&dst, sub, region, row, slice);
+        if size == 0 {
+            return;
+        }
         let bytes = std::slice::from_raw_parts(data.cast::<u8>(), size).to_vec();
         context.exec(move |ex, _| ex.update(&dst, sub, region, bytes.as_ptr(), row, slice));
     } else {
@@ -9345,7 +9751,10 @@ unsafe extern "win64" fn ctx_cs_set_uavs(
 ) {
     let list = refs(list, count);
     set_counters(&*this, &list, initial_counts);
-    (*this).run(move |imm| set_slots(&mut imm.st.stages[CS].uavs, start, &list));
+    (*this).run(move |imm| {
+        set_slots(&mut imm.st.stages[CS].uavs, start, &list);
+        imm.st.unbind_inputs(&[CS], &list);
+    });
 }
 
 unsafe extern "win64" fn ctx_cs_get_uavs(
@@ -9563,7 +9972,7 @@ unsafe extern "win64" fn ctx_finish_command_list(
     }
     let list = Ref::new(CommandList {
         head: Header::new::<CommandList>(COMMAND_LIST_VTBL.ptr(), &COMMAND_LIST_IIDS),
-        device: context.device.clone(),
+        device: Ref::clone(&context.device),
         flags: context.flags,
         commands,
     });
@@ -9590,7 +9999,7 @@ unsafe extern "win64" fn command_list_get_context_flags(this: *mut CommandList) 
     (*this).flags
 }
 
-static CONTEXT_VTBL: Vtbl<115> = vtbl!(child_methods!();
+static CONTEXT_VTBL: Vtbl<115> = vtbl!(context_methods();
     set_cbs::<VS>,
     set_srvs::<PS>,
     set_shader::<PS>,
@@ -10076,7 +10485,7 @@ unsafe fn create_device(
         return Ok(None);
     }
     let device = new_device(adapter, flags, level)?;
-    give(out_context, Some(device.context()));
+    give_context(out_context, device.context());
     if !out_device.is_null() {
         *out_device = device.clone().into_raw();
     }
