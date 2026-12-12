@@ -192,14 +192,19 @@ fn reads_a_programs_arguments_and_environment() {
         .unwrap();
     let pid = child.id() as i32;
     let mut found = None;
-    // Just after it starts, macOS can show its name before its arguments.
+    let named = |process: &mac::Process| process.name == "jom-test-shell";
     wait_until(5, || {
-        found = mac::process(pid).filter(|process| process.name == "jom-test-shell");
-        found
-            .as_ref()
-            .is_some_and(|found| !found.arguments.is_empty())
+        found = mac::process(pid).filter(named);
+        found.is_some()
     });
-    let found = found.expect("the program wasn't found");
+    let mut found = found.unwrap_or_else(|| panic!("not found: {:?}", mac::process(pid)));
+    // Just after it starts, macOS can show its name before its arguments.
+    wait_until(2, || {
+        if let Some(process) = mac::process(pid).filter(named) {
+            found = process;
+        }
+        !found.arguments.is_empty()
+    });
     // Some Macs, such as GitHub's macOS 15 ones, don't show other programs'
     // arguments or environments.
     if found.arguments.is_empty() {
