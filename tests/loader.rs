@@ -410,6 +410,7 @@ mod loader {
         assert_eq!(loader::module_handle(Some("helper.dll")), None);
         assert!(!loader::free_library(helper));
 
+        the_thread_count_includes_threads_still_starting();
         critical_sections_say_which_thread_has_them(kernel32);
         suspending_and_resuming_never_loses_a_thread(kernel32);
         broken_dlls_are_refused(folder);
@@ -443,6 +444,63 @@ mod loader {
             );
             leave(section);
             assert_eq!(*(section.add(0x10) as *const usize), 0);
+        }
+    }
+
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static GO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    unsafe extern "win64" fn start_then_wait(_: usize) -> u32 {
+        use std::sync::atomic::Ordering::SeqCst;
+        STARTED.store(true, SeqCst);
+        while !GO.load(SeqCst) {
+            std::hint::spin_loop();
+        }
+        0
+    }
+
+    /// When the program's first thread calls ExitThread, the program runs
+    /// while `windows_threads` counts another thread. A new thread must be
+    /// counted all the way from `new_thread` until it ends, including the
+    /// moment it moves from starting to running. Busy threads interrupt the
+    /// counting at any point, like a loaded machine does.
+    fn the_thread_count_includes_threads_still_starting() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let stop = Arc::new(AtomicBool::new(false));
+        let cores = std::thread::available_parallelism().map_or(4, |count| count.get());
+        let busy: Vec<_> = (0..cores * 2)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(SeqCst) {
+                        std::hint::spin_loop();
+                    }
+                })
+            })
+            .collect();
+        let before = loader::windows_threads();
+        for _ in 0..2000 {
+            STARTED.store(false, SeqCst);
+            GO.store(false, SeqCst);
+            let (_, thread) = loader::new_thread(start_then_wait as *const () as usize, 0, 0)
+                .expect("the thread starts");
+            loop {
+                let started = STARTED.load(SeqCst);
+                assert!(
+                    loader::windows_threads() > before,
+                    "a thread that hasn't ended wasn't counted"
+                );
+                if started {
+                    break;
+                }
+            }
+            GO.store(true, SeqCst);
+            assert_eq!(thread.join().unwrap(), 0);
+        }
+        stop.store(true, SeqCst);
+        for thread in busy {
+            thread.join().unwrap();
         }
     }
 

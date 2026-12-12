@@ -1900,6 +1900,34 @@ fn structured_buffers_have_sizes_counters_and_offsets() {
     }
 }
 
+/// A geometry shader that sends on only the first triangle, in red.
+fn first_triangle_in_red() -> String {
+    format!(
+        "geometry gs_main\noutputs 2\nextra gs_draw\ngeometry 3 3 3 1\nbuffer Params 30\nbuffer Indices 29\nbuffer StageIn 28\n\
+         buffer StageOut 27\nbuffer Counts 26\n---\n{COMMON}{STAGE_PARAMS}\
+         kernel void gs_main(uint2 id [[thread_position_in_grid]], constant StageParams& params [[buffer(30)]],\n\
+             const device uchar* indices [[buffer(29)]], const device uint4* stage_in [[buffer(28)]],\n\
+             device uint4* stage_out [[buffer(27)]], device uint* counts [[buffer(26)]]) {{\n\
+             if (id.x >= params.count || id.y >= params.instances) return;\n\
+             uint thread_index = id.y * params.count + id.x, written = 0u;\n\
+             if (id.x == 0u) {{\n\
+                 for (uint k = 0u; k < 3u; k++) {{\n\
+                     uint slot = id.y * params.vertices + d3d_vertex(params, indices, id.x * 3u + k);\n\
+                     stage_out[(thread_index * 3u + k) * 2u] = stage_in[slot * params.input_stride];\n\
+                     stage_out[(thread_index * 3u + k) * 2u + 1u] = as_type<uint4>(float4(1, 0, 0, 1));\n\
+                 }}\n\
+                 written = 3u;\n\
+             }}\n\
+             counts[thread_index] = written;\n\
+         }}\n\
+         vertex Out gs_draw(uint vid [[vertex_id]], const device uint4* stage_out [[buffer(27)]], const device uint* counts [[buffer(26)]]) {{\n\
+             Out o; bool used = vid % 3u < counts[vid / 3u];\n\
+             o.position = used ? as_type<float4>(stage_out[vid * 2u]) : float4(2, 2, 2, 1);\n\
+             o.color = as_type<float4>(stage_out[vid * 2u + 1u]); return o;\n\
+         }}\n"
+    )
+}
+
 #[test]
 fn geometry_shaders_draw_what_they_emit() {
     let gfx = Gfx::new();
@@ -1918,30 +1946,7 @@ fn geometry_shaders_draw_what_they_emit() {
         let ib = gfx.buffer(bytes_of(&indices), BIND_INDEX_BUFFER, USAGE_DEFAULT, 0);
         call!(gfx.context, CTX_IA_SET_INDEX_BUFFER, ib => P, R16_UINT => u32, 0u32 => u32; ());
         // Only the first triangle comes out, in red.
-        let code = format!(
-            "geometry gs_main\noutputs 2\nextra gs_draw\ngeometry 3 3 3 1\nbuffer Params 30\nbuffer Indices 29\nbuffer StageIn 28\n\
-             buffer StageOut 27\nbuffer Counts 26\n---\n{COMMON}{STAGE_PARAMS}\
-             kernel void gs_main(uint2 id [[thread_position_in_grid]], constant StageParams& params [[buffer(30)]],\n\
-                 const device uchar* indices [[buffer(29)]], const device uint4* stage_in [[buffer(28)]],\n\
-                 device uint4* stage_out [[buffer(27)]], device uint* counts [[buffer(26)]]) {{\n\
-                 if (id.x >= params.count || id.y >= params.instances) return;\n\
-                 uint thread_index = id.y * params.count + id.x, written = 0u;\n\
-                 if (id.x == 0u) {{\n\
-                     for (uint k = 0u; k < 3u; k++) {{\n\
-                         uint slot = id.y * params.vertices + d3d_vertex(params, indices, id.x * 3u + k);\n\
-                         stage_out[(thread_index * 3u + k) * 2u] = stage_in[slot * params.input_stride];\n\
-                         stage_out[(thread_index * 3u + k) * 2u + 1u] = as_type<uint4>(float4(1, 0, 0, 1));\n\
-                     }}\n\
-                     written = 3u;\n\
-                 }}\n\
-                 counts[thread_index] = written;\n\
-             }}\n\
-             vertex Out gs_draw(uint vid [[vertex_id]], const device uint4* stage_out [[buffer(27)]], const device uint* counts [[buffer(26)]]) {{\n\
-                 Out o; bool used = vid % 3u < counts[vid / 3u];\n\
-                 o.position = used ? as_type<float4>(stage_out[vid * 2u]) : float4(2, 2, 2, 1);\n\
-                 o.color = as_type<float4>(stage_out[vid * 2u + 1u]); return o;\n\
-             }}\n"
-        );
+        let code = first_triangle_in_red();
         let gs = gfx.shader(DEV_CREATE_GEOMETRY_SHADER, code.as_bytes());
         let ps = gfx.shader(DEV_CREATE_PIXEL_SHADER, &color_shader());
         call!(gfx.context, CTX_GS_SET_SHADER, gs => P, null::<P>() => *const P, 0u32 => u32; ());
@@ -1962,6 +1967,120 @@ fn geometry_shaders_draw_what_they_emit() {
         }
     }
 }
+
+/// A geometry shader's indexed draw reads its indices on the CPU, so it
+/// waits for the GPU to write them, but only for that: once they're
+/// written, other GPU work doesn't hold up its draws.
+#[test]
+fn geometry_draws_wait_only_for_writes_to_their_indices() {
+    let gfx = Gfx::new();
+    unsafe {
+        let (texture, rtv) = gfx.target(8, 8, RGBA8);
+        call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &rtv => *const P, null_mut::<c_void>() => P; ());
+        gfx.viewport(gfx.context, 8, 8);
+        let mut vertices = vec![Vertex {
+            position: [9.0; 4],
+            color: [0.0; 4],
+        }];
+        vertices.extend(quad(-1.0, 1.0, 1.0, -1.0, 0.5, [0.0, 0.0, 1.0, 1.0]));
+        let mut objects = gfx.geometry_with(gfx.context, &vertices, &staged_vertex_shader());
+        // The GPU copies the indices into the index buffer.
+        let indices: [u16; 6] = [0, 1, 2, 3, 4, 5];
+        let source = gfx.buffer(bytes_of(&indices), 0, USAGE_DEFAULT, 0);
+        let ib = gfx.buffer(&[0; 12], BIND_INDEX_BUFFER, USAGE_DEFAULT, 0);
+        call!(gfx.context, CTX_COPY_RESOURCE, ib => P, source => P; ());
+        call!(gfx.context, CTX_IA_SET_INDEX_BUFFER, ib => P, R16_UINT => u32, 0u32 => u32; ());
+        let gs = gfx.shader(
+            DEV_CREATE_GEOMETRY_SHADER,
+            first_triangle_in_red().as_bytes(),
+        );
+        let ps = gfx.shader(DEV_CREATE_PIXEL_SHADER, &color_shader());
+        call!(gfx.context, CTX_GS_SET_SHADER, gs => P, null::<P>() => *const P, 0u32 => u32; ());
+        call!(gfx.context, CTX_PS_SET_SHADER, ps => P, null::<P>() => *const P, 0u32 => u32; ());
+        call!(gfx.context, CTX_DRAW_INDEXED, 6u32 => u32, 0u32 => u32, 1i32 => i32; ());
+        let pixels = gfx.read(texture, 8, 8, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 8, 1, 1), [255, 0, 0, 255]);
+        assert_eq!(pixel(&pixels, 8, 6, 6), [0, 0, 0, 0]);
+
+        // A slow dispatch that doesn't touch the indices.
+        let busy = gfx.buffer_desc(
+            BufferDesc {
+                ByteWidth: 16,
+                Usage: USAGE_DEFAULT,
+                BindFlags: BIND_UNORDERED_ACCESS,
+                CPUAccessFlags: 0,
+                MiscFlags: MISC_BUFFER_STRUCTURED,
+                StructureByteStride: 4,
+            },
+            &[0; 16],
+        );
+        let uav_desc: [u32; 5] = [0, 1, 0, 4, 0];
+        let mut uav = null_mut();
+        assert_eq!(
+            call!(gfx.device, DEV_CREATE_UAV, busy => P, &uav_desc => *const [u32; 5], &mut uav => *mut P; i32),
+            0
+        );
+        let rounds = gfx.buffer(
+            bytes_of(&[BUSY_ROUNDS, 1, 0, 0]),
+            BIND_CONSTANT_BUFFER,
+            USAGE_DEFAULT,
+            0,
+        );
+        let code = "compute cs_main 1 1 1\nbuffer Uav 0 29\ncb 0 16\n---\n\
+            #include <metal_stdlib>\nusing namespace metal;\n\
+            kernel void cs_main(device uint* u0 [[buffer(29)]], constant uint4* cb0 [[buffer(0)]]) {\n\
+                uint x = cb0[0].y;\n\
+                for (uint i = 0u; i < cb0[0].x; i++) x = x * 1664525u + 1013904223u;\n\
+                u0[0] = x;\n\
+            }\n";
+        let cs = gfx.shader(DEV_CREATE_COMPUTE_SHADER, code.as_bytes());
+        call!(gfx.context, CTX_CS_SET_SHADER, cs => P, null::<P>() => *const P, 0u32 => u32; ());
+        call!(gfx.context, CTX_CS_SET_CONSTANT_BUFFERS, 0u32 => u32, 1u32 => u32, &rounds => *const P; ());
+        call!(gfx.context, CTX_CS_SET_UAVS, 0u32 => u32, 1u32 => u32, &uav => *const P, null::<u32>() => *const u32; ());
+        call!(gfx.context, CTX_DISPATCH, 1u32 => u32, 1u32 => u32, 1u32 => u32; ());
+        // Two draws, so the second finds the indices used by work that
+        // hasn't run: they're only read, so neither draw waits.
+        let start = std::time::Instant::now();
+        for _ in 0..2 {
+            call!(gfx.context, CTX_DRAW_INDEXED, 6u32 => u32, 0u32 => u32, 1i32 => i32; ());
+        }
+        let drawn = start.elapsed();
+        gfx.read_buffer(busy, 4);
+        let done = start.elapsed();
+        assert!(
+            drawn * 4 < done,
+            "the draws took {drawn:?}, waiting for a dispatch that finished after {done:?}"
+        );
+        // But a GPU write to the indices behind the slow dispatch is waited for.
+        call!(gfx.context, CTX_CLEAR_RENDER_TARGET_VIEW, rtv => P, &[0.0f32; 4] => *const [f32; 4]; ());
+        call!(gfx.context, CTX_DISPATCH, 1u32 => u32, 1u32 => u32, 1u32 => u32; ());
+        let second_first: [u16; 6] = [3, 4, 5, 0, 1, 2];
+        let source2 = gfx.buffer(bytes_of(&second_first), 0, USAGE_DEFAULT, 0);
+        call!(gfx.context, CTX_COPY_RESOURCE, ib => P, source2 => P; ());
+        let start = std::time::Instant::now();
+        call!(gfx.context, CTX_DRAW_INDEXED, 6u32 => u32, 0u32 => u32, 1i32 => i32; ());
+        let drawn = start.elapsed();
+        gfx.read_buffer(busy, 4);
+        let done = start.elapsed();
+        assert!(
+            drawn * 2 > done,
+            "the draw took {drawn:?}, not waiting for indices written after {done:?}"
+        );
+        let pixels = gfx.read(texture, 8, 8, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 8, 1, 1), [0, 0, 0, 0]);
+        assert_eq!(pixel(&pixels, 8, 6, 6), [255, 0, 0, 255]);
+        objects.extend([
+            cs, rounds, uav, busy, gs, ps, ib, source, source2, rtv, texture,
+        ]);
+        for object in objects {
+            release(object);
+        }
+    }
+}
+
+/// How many rounds the slow dispatch above runs: long enough that waiting
+/// for it shows.
+const BUSY_ROUNDS: u32 = 1 << 24;
 
 #[test]
 fn hull_and_domain_shaders_tessellate_patches() {
@@ -2721,6 +2840,81 @@ fn what_is_bound_doesnt_keep_the_device_alive() {
         release(device);
         assert_eq!(release(texture), 0);
         assert_eq!(refs(watch), 1, "the device is freed with the texture");
+
+        // Again with every other kind of binding, an open occlusion query and
+        // the context let go of first.
+        let gfx = Gfx::new();
+        let watch = watch_device(gfx.device);
+        let (texture, rtv) = gfx.target(4, 4, RGBA8);
+        let depth = gfx.texture(
+            tex_desc(4, 4, D32_FLOAT, BIND_DEPTH_STENCIL, USAGE_DEFAULT, 0),
+            &[],
+        );
+        let mut dsv = null_mut();
+        assert_eq!(
+            call!(gfx.device, DEV_CREATE_DSV, depth => P, null::<c_void>() => *const c_void, &mut dsv => *mut P; i32),
+            0
+        );
+        call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &rtv => *const P, dsv => P; ());
+        let written = gfx.buffer_desc(
+            BufferDesc {
+                ByteWidth: 16,
+                Usage: USAGE_DEFAULT,
+                BindFlags: BIND_UNORDERED_ACCESS,
+                CPUAccessFlags: 0,
+                MiscFlags: MISC_BUFFER_STRUCTURED,
+                StructureByteStride: 4,
+            },
+            &[0; 16],
+        );
+        let uav_desc: [u32; 5] = [0, 1, 0, 4, 0];
+        let mut uav = null_mut();
+        assert_eq!(
+            call!(gfx.device, DEV_CREATE_UAV, written => P, &uav_desc => *const [u32; 5], &mut uav => *mut P; i32),
+            0
+        );
+        call!(gfx.context, CTX_CS_SET_UAVS, 0u32 => u32, 1u32 => u32, &uav => *const P, null::<u32>() => *const u32; ());
+        let cb = gfx.buffer(&[0; 16], BIND_CONSTANT_BUFFER, USAGE_DEFAULT, 0);
+        call!(gfx.context, CTX_CS_SET_CONSTANT_BUFFERS, 0u32 => u32, 1u32 => u32, &cb => *const P; ());
+        call!(gfx.context, CTX_PS_SET_CONSTANT_BUFFERS, 0u32 => u32, 1u32 => u32, &cb => *const P; ());
+        let sampler_desc = SamplerDesc {
+            AddressU: 3,
+            AddressV: 3,
+            AddressW: 3,
+            MaxAnisotropy: 1,
+            ComparisonFunc: 1,
+            ..SamplerDesc::default()
+        };
+        let mut sampler = null_mut();
+        assert_eq!(
+            call!(gfx.device, DEV_CREATE_SAMPLER_STATE, &sampler_desc => *const SamplerDesc, &mut sampler => *mut P; i32),
+            0
+        );
+        call!(gfx.context, CTX_PS_SET_SAMPLERS, 0u32 => u32, 1u32 => u32, &sampler => *const P; ());
+        let query = |create: usize, kind: u32| {
+            let desc = [kind, 0u32];
+            let mut query = null_mut();
+            assert_eq!(
+                call!(gfx.device, create, &desc => *const [u32; 2], &mut query => *mut P; i32),
+                0
+            );
+            query
+        };
+        let occlusion = query(DEV_CREATE_QUERY, 1);
+        let predicate = query(DEV_CREATE_PREDICATE, 5);
+        call!(gfx.context, CTX_BEGIN, occlusion => P; ());
+        call!(gfx.context, CTX_SET_PREDICATION, predicate => P, 0i32 => i32; ());
+        let black = [0.0f32; 4];
+        call!(gfx.context, CTX_CLEAR_RENDER_TARGET_VIEW, rtv => P, &black => *const [f32; 4]; ());
+        for object in [
+            predicate, occlusion, sampler, cb, uav, written, dsv, depth, rtv, texture,
+        ] {
+            release(object);
+        }
+        release(gfx.context);
+        assert_eq!(refs(watch), 2, "the game still holds the device");
+        release(gfx.device);
+        assert_eq!(refs(watch), 1, "the device is freed");
     }
 }
 

@@ -3830,6 +3830,9 @@ pub struct Resource {
     used: AtomicU64,
     /// Whether the GPU writes it, so the CPU's copy may be stale.
     gpu_written: AtomicBool,
+    /// The newest command buffer that writes it. Once that's done, the CPU
+    /// sees what the GPU wrote.
+    written: AtomicU64,
     eviction: AtomicU32,
     min_lod: AtomicU32,
     kind: Kind,
@@ -4103,6 +4106,7 @@ unsafe fn new_buffer_resource(
         fmt: fmt(0),
         used: AtomicU64::new(0),
         gpu_written: AtomicBool::new(gpu_writes),
+        written: AtomicU64::new(0),
         eviction: AtomicU32::new(0),
         min_lod: AtomicU32::new(0),
         kind: Kind::Buffer(Mutex::new(BufferMemory {
@@ -4253,6 +4257,7 @@ unsafe fn new_texture_resource(
         fmt: info,
         used: AtomicU64::new(0),
         gpu_written: AtomicBool::new(false),
+        written: AtomicU64::new(0),
         eviction: AtomicU32::new(0),
         min_lod: AtomicU32::new(0),
         kind,
@@ -6280,6 +6285,13 @@ impl Exec {
         resource.used.fetch_max(self.serial, Relaxed);
     }
 
+    /// Notes that the current command buffer writes a resource with the GPU.
+    fn mark_written(&self, resource: &Resource) {
+        self.mark(resource);
+        resource.gpu_written.store(true, Relaxed);
+        resource.written.fetch_max(self.serial, Relaxed);
+    }
+
     unsafe fn end_encoder(&mut self) {
         if let Some(encoder) = self.encoder.take() {
             if self.kind == ENC_RENDER && self.occlusion.is_some() {
@@ -6713,8 +6725,7 @@ impl Exec {
                 }
                 Some(Buffer::Uav(slot)) => match uavs.get(slot as usize).and_then(Option::as_ref) {
                     Some(view) => {
-                        self.mark(&view.resource);
-                        view.resource.gpu_written.store(true, Relaxed);
+                        self.mark_written(&view.resource);
                         (view.resource.buffer().unwrap_or(zeros), view.first_byte)
                     }
                     // The sizes buffer says it's empty, so nothing is written.
@@ -6806,9 +6817,10 @@ impl Exec {
                 s.srvs.get(index as usize)
             };
             let texture = view.and_then(Option::as_ref).and_then(|view| {
-                self.mark(&view.resource);
                 if view.kind == VIEW_UAV {
-                    view.resource.gpu_written.store(true, Relaxed);
+                    self.mark_written(&view.resource);
+                } else {
+                    self.mark(&view.resource);
                 }
                 view.bind_texture()
             });
@@ -7410,10 +7422,8 @@ impl Exec {
             true => {
                 let ib = state.ib.as_ref()?;
                 // The indices are read below, so writes the GPU hasn't done
-                // yet must finish first.
-                if ib.gpu_written.load(Relaxed) {
-                    self.wait_for(ib, true);
-                }
+                // yet must finish first. Draws that only read them don't.
+                self.wait(ib.written.load(Relaxed));
                 self.mark(ib);
                 let size = if state.ib_format == 42 { 4usize } else { 2 };
                 Some((ib.buffer()?, size))
@@ -8030,6 +8040,8 @@ impl Exec {
         let old = std::mem::replace(&mut m.current, fresh);
         m.spare.push((old, used));
         r.used.store(0, Relaxed);
+        // Nothing has written the new memory but the CPU.
+        r.written.store(0, Relaxed);
     }
 
     /// Writes a deferred context's mapped memory into a resource.
@@ -8099,8 +8111,7 @@ impl Exec {
                     msg!(blit, "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:",
                         temporary.id() => Id, 0usize => usize, target => Id, start => usize, end - start => usize; ());
                     // The CPU's copy is behind until the GPU runs this.
-                    r.gpu_written.store(true, Relaxed);
-                    self.mark(r);
+                    self.mark_written(r);
                 }
             }
             Kind::Texture(_) => {
@@ -8171,9 +8182,8 @@ impl Exec {
                 let blit = self.blit();
                 msg!(blit, "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:",
                     from => Id, start => usize, to => Id, at[0] as usize => usize, length => usize; ());
-                dst.gpu_written.store(true, Relaxed);
                 self.mark(src);
-                self.mark(dst);
+                self.mark_written(dst);
             }
             (Kind::Texture(to), Kind::Texture(from)) => {
                 let Some((origin, size, src_mip, src_slice)) = copy_region(src, src_sub, region)
@@ -8503,7 +8513,6 @@ impl Exec {
         as_uint: bool,
     ) {
         let r = &view.resource;
-        r.gpu_written.store(true, Relaxed);
         if let Kind::Buffer(memory) = &r.kind {
             let info = fmt(view.desc[0]);
             let pixel = if view.pixel == MTL_PIXEL_R32U || info.bytes == 0 {
@@ -8534,7 +8543,7 @@ impl Exec {
             let blit = self.blit();
             msg!(blit, "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:",
                 temporary.id() => Id, 0usize => usize, target => Id, view.first_byte => usize, bytes.len() => usize; ());
-            self.mark(r);
+            self.mark_written(r);
             return;
         }
         let Some(texture) = r.texture() else { return };
@@ -8573,7 +8582,7 @@ impl Exec {
                 temporary.id() => Id, 0usize => usize, layout.row => usize, image => usize, size => MTLSize,
                 texture.mtl.id() => Id, slice as usize => usize, mip.min(texture.levels - 1) as usize => usize, MTLOrigin::default() => MTLOrigin; ());
         }
-        self.mark(r);
+        self.mark_written(r);
     }
 
     unsafe fn generate_mips(&mut self, view: &Ref<View>) {
@@ -9766,8 +9775,7 @@ unsafe extern "win64" fn ctx_copy_structure_count(
         if offset as usize + 4 > dst.desc.width as usize {
             return;
         }
-        ex.mark(&dst);
-        dst.gpu_written.store(true, Relaxed);
+        ex.mark_written(&dst);
         let blit = ex.blit();
         msg!(blit, "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:",
             counter => Id, 0usize => usize, target => Id, offset as usize => usize, 4usize => usize; ());

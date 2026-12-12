@@ -97,6 +97,10 @@ mod tests {
                 "unchanged_positions_send_nothing",
                 unchanged_positions_send_nothing,
             ),
+            (
+                "style_changes_resize_the_client_area",
+                style_changes_resize_the_client_area,
+            ),
             ("message_only_windows_hide", message_only_windows_hide),
             ("streams_share_their_memory", streams_share_their_memory),
             ("modifiers_without_side_bits", modifiers_without_side_bits),
@@ -1663,6 +1667,49 @@ mod tests {
         assert!(
             resized.contains(&WM_SIZE) && !resized.contains(&WM_MOVE),
             "{resized:x?}"
+        );
+        destroy_window(hwnd);
+    }
+
+    /// A new style keeps the window where it is but changes its client
+    /// area, so SetWindowPos with SWP_FRAMECHANGED sends WM_SIZE and WM_MOVE.
+    fn style_changes_resize_the_client_area() {
+        let hwnd = create_window(WS_POPUP, [10, 20, 300, 200]);
+        drain();
+        let set_long = win!("user32.dll", "SetWindowLongW", fn(usize, i32, i32) -> i32);
+        let set_position = win!(
+            "user32.dll",
+            "SetWindowPos",
+            fn(usize, usize, i32, i32, i32, i32, u32) -> i32
+        );
+        let caption = unsafe { win!("user32.dll", "GetSystemMetrics", fn(i32) -> i32)(4) };
+        assert!(caption > 0);
+        unsafe { set_long(hwnd, -16, WS_OVERLAPPEDWINDOW as i32) };
+        // SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED.
+        unsafe { assert_eq!(set_position(hwnd, 0, 0, 0, 0, 0, 0x37), 1) };
+        let changed = seen();
+        let lparam_of = |message: u32| {
+            changed
+                .iter()
+                .find(|&&(window, seen, _, _)| window == hwnd && seen == message)
+                .map(|&(_, _, _, lparam)| lparam)
+        };
+        assert_eq!(
+            lparam_of(WM_SIZE),
+            Some(((200 - caption) as isize) << 16 | 300),
+            "{changed:x?}"
+        );
+        assert_eq!(
+            lparam_of(WM_MOVE),
+            Some(((20 + caption) as isize) << 16 | 10),
+            "{changed:x?}"
+        );
+        // Nothing changes the second time.
+        unsafe { assert_eq!(set_position(hwnd, 0, 0, 0, 0, 0, 0x37), 1) };
+        let same = messages();
+        assert!(
+            !same.contains(&WM_SIZE) && !same.contains(&WM_MOVE),
+            "{same:x?}"
         );
         destroy_window(hwnd);
     }
