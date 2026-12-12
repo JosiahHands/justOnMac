@@ -1302,14 +1302,13 @@ fn draws_text_vertices_from_an_r8_atlas() {
         gfx.viewport(gfx.context, 16, 16);
         let black = [0.0f32, 0.0, 0.0, 1.0];
         call!(gfx.context, CTX_CLEAR_RENDER_TARGET_VIEW, view => P, &black => *const [f32; 4]; ());
-        let vs_code = format!(
-            "vertex vs_text\nCOLOR 0 0\nTEXCOORD 0 1\nSV_Position 0 2\n---\n\
+        let vs_code = "vertex vs_text\nCOLOR 0 0\nTEXCOORD 0 1\nSV_Position 0 2\n---\n\
              #include <metal_stdlib>\nusing namespace metal;\n\
-             struct Out {{ float4 position [[position]]; float4 uv [[user(TEXCOORD0)]]; float4 color [[user(COLOR0)]]; }};\n\
-             struct In {{ float4 color [[attribute(0)]]; float4 uv [[attribute(1)]]; float4 position [[attribute(2)]]; }};\n\
-             vertex Out vs_text(In input [[stage_in]]) {{ Out o; o.position = input.position; o.uv = input.uv; o.color = input.color; return o; }}\n"
-        )
-        .into_bytes();
+             struct Out { float4 position [[position]]; float4 uv [[user(TEXCOORD0)]]; float4 color [[user(COLOR0)]]; };\n\
+             struct In { float4 color [[attribute(0)]]; float4 uv [[attribute(1)]]; float4 position [[attribute(2)]]; };\n\
+             vertex Out vs_text(In input [[stage_in]]) { Out o; o.position = input.position; o.uv = input.uv; o.color = input.color; return o; }\n"
+            .as_bytes()
+            .to_vec();
         let ps_code = "pixel ps_text\n---\n#include <metal_stdlib>\nusing namespace metal;\n\
              struct Out { float4 position [[position]]; float4 uv [[user(TEXCOORD0)]]; float4 color [[user(COLOR0)]]; };\n\
              fragment float4 ps_text(Out input [[stage_in]], texture2d<float> atlas [[texture(0)]], sampler s [[sampler(0)]]) {\n\
