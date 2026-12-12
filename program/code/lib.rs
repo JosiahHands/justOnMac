@@ -3,7 +3,12 @@
 //! Bridgeplay does the actual work of running the game. It adds Wine to Mac
 //! Steam, so the game starts from Steam's Play button.
 
+pub mod crypto;
+pub mod download;
 pub mod launcher;
+pub mod mac;
+pub mod objc;
+pub mod unzip;
 
 use std::ffi::{CString, c_char, c_int};
 use std::fmt::Display;

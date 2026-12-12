@@ -26,5 +26,21 @@ path = "code/main.rs"
 name = "tests"
 path = "../tests/tests.rs"
 
+[[test]]
+name = "crypto"
+path = "../tests/crypto.rs"
+
+[[test]]
+name = "unzip"
+path = "../tests/unzip.rs"
+
+[[test]]
+name = "mac"
+path = "../tests/mac.rs"
+
+[[test]]
+name = "download"
+path = "../tests/download.rs"
+
 [profile.release]
 strip = true
