@@ -76,6 +76,30 @@ mod tests {
             ("posted_messages_are_filtered", posted_messages_are_filtered),
             ("quit_ends_the_queue", quit_ends_the_queue),
             ("other_threads_send_messages", other_threads_send_messages),
+            (
+                "sent_messages_are_answered_or_withdrawn",
+                sent_messages_are_answered_or_withdrawn,
+            ),
+            (
+                "quit_comes_whatever_the_range",
+                quit_comes_whatever_the_range,
+            ),
+            (
+                "window_filters_include_children",
+                window_filters_include_children,
+            ),
+            (
+                "get_message_refuses_a_missing_window",
+                get_message_refuses_a_missing_window,
+            ),
+            ("filtered_waits_dont_spin", filtered_waits_dont_spin),
+            (
+                "unchanged_positions_send_nothing",
+                unchanged_positions_send_nothing,
+            ),
+            ("message_only_windows_hide", message_only_windows_hide),
+            ("streams_share_their_memory", streams_share_their_memory),
+            ("modifiers_without_side_bits", modifiers_without_side_bits),
             ("key_presses_become_messages", key_presses_become_messages),
             (
                 "direct_input_reads_the_keyboard",
@@ -937,6 +961,11 @@ mod tests {
         SEEN.lock().unwrap().push((hwnd, message, wparam, lparam));
         match message {
             m if m == WM_USER + 2 => 42,
+            // Longer than SendMessage waits for a thread to take a message.
+            m if m == WM_USER + 50 => {
+                thread::sleep(Duration::from_millis(10_500));
+                7
+            }
             _ => unsafe { DefWindowProcA(hwnd, message, wparam, lparam) },
         }
     }
@@ -1423,6 +1452,360 @@ mod tests {
         destroy_window(hwnd);
     }
 
+    fn sent_messages_are_answered_or_withdrawn() {
+        let send = || {
+            win!(
+                "user32.dll",
+                "SendMessageA",
+                fn(usize, u32, usize, isize) -> isize
+            )
+        };
+        // A window on another thread that won't check its messages for a
+        // while, so SendMessage gives up and takes its message back.
+        let (made, window) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let owner = thread::spawn(move || {
+            let hwnd = create_window(WS_POPUP, [0, 0, 10, 10]);
+            made.send(hwnd).unwrap();
+            wait.recv().unwrap();
+            for _ in 0..10 {
+                peek(0, 0, 0, true);
+            }
+            destroy_window(hwnd);
+        });
+        let slow = window.recv().unwrap();
+        let withdrawn = thread::spawn(move || {
+            let mut text = [0_u8; 16];
+            let start = Instant::now();
+            let result = unsafe { send()(slow, WM_USER + 51, 16, text.as_mut_ptr() as isize) };
+            (result, start.elapsed())
+        });
+
+        // A window on this thread whose answer takes longer than that, so
+        // SendMessage waits for it.
+        let hwnd = create_window(WS_POPUP, [0, 0, 10, 10]);
+        drain();
+        let answered = thread::spawn(move || unsafe { send()(hwnd, WM_USER + 50, 0, 0) });
+        let start = Instant::now();
+        while !answered.is_finished() && start.elapsed() < Duration::from_secs(15) {
+            peek(0, 0, 0, true);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            answered.join().unwrap(),
+            7,
+            "the answer, though it was slow"
+        );
+
+        let (result, waited) = withdrawn.join().unwrap();
+        assert_eq!(result, 0);
+        assert!(waited >= Duration::from_secs(10), "{waited:?}");
+        go.send(()).unwrap();
+        owner.join().unwrap();
+        assert!(
+            !SEEN
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|&(window, message, _, _)| window == slow && message == WM_USER + 51),
+            "the withdrawn message never arrives"
+        );
+        destroy_window(hwnd);
+    }
+
+    fn quit_comes_whatever_the_range() {
+        drain();
+        let quit = win!("user32.dll", "PostQuitMessage", fn(i32));
+        unsafe { quit(5) };
+        let msg = peek(0, WM_USER, WM_USER, true).expect("WM_QUIT");
+        assert_eq!((msg.message, msg.wparam), (WM_QUIT, 5));
+        assert_eq!(peek(0, 0, 0, true), None);
+    }
+
+    fn window_filters_include_children() {
+        let parent = create_window(WS_POPUP, [0, 0, 100, 100]);
+        let create = win!(
+            "user32.dll",
+            "CreateWindowExA",
+            fn(
+                u32,
+                *const u8,
+                *const u8,
+                u32,
+                i32,
+                i32,
+                i32,
+                i32,
+                usize,
+                usize,
+                usize,
+                usize,
+            ) -> usize
+        );
+        let class = c(CLASS_NAME);
+        let child = unsafe {
+            create(
+                0,
+                class.as_ptr(),
+                ptr::null(),
+                WS_CHILD,
+                0,
+                0,
+                10,
+                10,
+                parent,
+                0,
+                0,
+                0,
+            )
+        };
+        assert_ne!(child, 0);
+        drain();
+        let post = win!(
+            "user32.dll",
+            "PostMessageA",
+            fn(usize, u32, usize, isize) -> i32
+        );
+        unsafe { assert_eq!(post(child, WM_USER + 4, 0, 0), 1) };
+        let msg = peek(parent, 0, 0, true).expect("the child's message");
+        assert_eq!((msg.hwnd, msg.message), (child, WM_USER + 4));
+        destroy_window(parent);
+    }
+
+    fn get_message_refuses_a_missing_window() {
+        let worker = thread::spawn(|| {
+            let get = win!(
+                "user32.dll",
+                "GetMessageA",
+                fn(*mut Msg, usize, u32, u32) -> i32
+            );
+            let mut msg = Msg::default();
+            unsafe { get(&mut msg, 0xBAD0, 0, 0) }
+        });
+        let start = Instant::now();
+        while !worker.is_finished() {
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "GetMessage waits forever"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(worker.join().unwrap(), -1);
+    }
+
+    unsafe extern "C" {
+        fn clock() -> u64;
+    }
+
+    fn filtered_waits_dont_spin() {
+        let (ready, thread_id) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            let post = win!(
+                "user32.dll",
+                "PostThreadMessageA",
+                fn(u32, u32, usize, isize) -> i32
+            );
+            let get = win!(
+                "user32.dll",
+                "GetMessageA",
+                fn(*mut Msg, usize, u32, u32) -> i32
+            );
+            let me = test_thread_id();
+            // A message the wait doesn't want stays in the queue.
+            unsafe { assert_eq!(post(me, WM_USER + 61, 0, 0), 1) };
+            ready.send(me).unwrap();
+            let mut msg = Msg::default();
+            let cpu = unsafe { clock() };
+            unsafe { assert_eq!(get(&mut msg, 0, WM_USER + 60, WM_USER + 60), 1) };
+            let used = Duration::from_micros(unsafe { clock() } - cpu);
+            assert_eq!(msg.message, WM_USER + 60);
+            assert_eq!(
+                peek(0, 0, 0, true).map(|msg| msg.message),
+                Some(WM_USER + 61)
+            );
+            used
+        });
+        let target = thread_id.recv().unwrap();
+        thread::sleep(Duration::from_millis(300));
+        let post = win!(
+            "user32.dll",
+            "PostThreadMessageA",
+            fn(u32, u32, usize, isize) -> i32
+        );
+        unsafe { assert_eq!(post(target, WM_USER + 60, 0, 0), 1) };
+        let used = worker.join().unwrap();
+        assert!(used < Duration::from_millis(100), "{used:?} of CPU time");
+    }
+
+    fn unchanged_positions_send_nothing() {
+        let hwnd = create_window(WS_POPUP, [10, 20, 300, 200]);
+        drain();
+        let set_position = win!(
+            "user32.dll",
+            "SetWindowPos",
+            fn(usize, usize, i32, i32, i32, i32, u32) -> i32
+        );
+        // SWP_NOZORDER | SWP_NOACTIVATE.
+        unsafe { assert_eq!(set_position(hwnd, 0, 10, 20, 300, 200, 0x14), 1) };
+        let same = messages();
+        assert!(
+            !same.contains(&WM_SIZE) && !same.contains(&WM_MOVE),
+            "{same:x?}"
+        );
+        unsafe { assert_eq!(set_position(hwnd, 0, 50, 60, 300, 200, 0x14), 1) };
+        let moved = messages();
+        assert!(
+            moved.contains(&WM_MOVE) && !moved.contains(&WM_SIZE),
+            "{moved:x?}"
+        );
+        unsafe { assert_eq!(set_position(hwnd, 0, 50, 60, 320, 200, 0x14), 1) };
+        let resized = messages();
+        assert!(
+            resized.contains(&WM_SIZE) && !resized.contains(&WM_MOVE),
+            "{resized:x?}"
+        );
+        destroy_window(hwnd);
+    }
+
+    static LISTED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+    unsafe extern "win64" fn list_window(hwnd: usize, _: isize) -> i32 {
+        LISTED.lock().unwrap().push(hwnd);
+        1
+    }
+
+    fn message_only_windows_hide() {
+        register_class();
+        let create = win!(
+            "user32.dll",
+            "CreateWindowExA",
+            fn(
+                u32,
+                *const u8,
+                *const u8,
+                u32,
+                i32,
+                i32,
+                i32,
+                i32,
+                usize,
+                usize,
+                usize,
+                usize,
+            ) -> usize
+        );
+        let class = c(CLASS_NAME);
+        let title = c("Messages only");
+        // HWND_MESSAGE.
+        let hwnd = unsafe {
+            create(
+                0,
+                class.as_ptr(),
+                title.as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                -3_isize as usize,
+                0,
+                0,
+                0,
+            )
+        };
+        assert_ne!(hwnd, 0);
+        let enumerate = win!(
+            "user32.dll",
+            "EnumWindows",
+            fn(unsafe extern "win64" fn(usize, isize) -> i32, isize) -> i32
+        );
+        LISTED.lock().unwrap().clear();
+        unsafe { enumerate(list_window, 0) };
+        assert!(!LISTED.lock().unwrap().contains(&hwnd), "not listed");
+        let find = win!(
+            "user32.dll",
+            "FindWindowA",
+            fn(*const u8, *const u8) -> usize
+        );
+        unsafe { assert_ne!(find(ptr::null(), title.as_ptr()), hwnd, "not found") };
+        let show = win!("user32.dll", "ShowWindow", fn(usize, i32) -> i32);
+        let active = win!("user32.dll", "GetActiveWindow", fn() -> usize);
+        unsafe {
+            show(hwnd, 5);
+            assert_ne!(active(), hwnd, "not activated");
+        }
+        drain();
+        let post = win!(
+            "user32.dll",
+            "PostMessageA",
+            fn(usize, u32, usize, isize) -> i32
+        );
+        // HWND_BROADCAST.
+        unsafe { post(0xFFFF, WM_USER + 5, 0, 0) };
+        while let Some(msg) = peek(0, 0, 0, true) {
+            assert_ne!(msg.hwnd, hwnd, "no broadcasts");
+        }
+        destroy_window(hwnd);
+    }
+
+    fn kernel32<F: Copy>(name: &str) -> F {
+        assert_eq!(size_of::<F>(), size_of::<usize>());
+        let export = just_on_mac::windows::exports()
+            .into_iter()
+            .find(|export| export.dll == "kernel32.dll" && export.name == name)
+            .unwrap_or_else(|| panic!("no kernel32!{name}"));
+        unsafe { transmute_copy(&export.address) }
+    }
+
+    fn streams_share_their_memory() {
+        type Write = unsafe extern "win64" fn(*mut c_void, *const u8, u32, *mut u32) -> i32;
+        type Read = unsafe extern "win64" fn(*mut c_void, *mut u8, u32, *mut u32) -> i32;
+        type Seek = unsafe extern "win64" fn(*mut c_void, i64, u32, *mut u64) -> i32;
+        let create = win!(
+            "ole32.dll",
+            "CreateStreamOnHGlobal",
+            fn(usize, i32, *mut *mut c_void) -> i32
+        );
+        let alloc: unsafe extern "win64" fn(u32, usize) -> *mut u8 = kernel32("GlobalAlloc");
+        let free: unsafe extern "win64" fn(*mut u8) -> usize = kernel32("GlobalFree");
+        unsafe {
+            // GMEM_MOVEABLE.
+            let memory = alloc(2, 8);
+            ptr::copy_nonoverlapping(b"abcdefgh".as_ptr(), memory, 8);
+            let mut stream = ptr::null_mut();
+            assert_eq!(create(memory as usize, 0, &mut stream), 0);
+            let write: Write = method(stream, 4);
+            let read: Read = method(stream, 3);
+            let seek: Seek = method(stream, 5);
+            let mut buffer = [0_u8; 8];
+            let mut count = 0;
+            assert_eq!(read(stream, buffer.as_mut_ptr(), 8, &mut count), 0);
+            assert_eq!(&buffer, b"abcdefgh");
+            assert_eq!(seek(stream, 0, 0, ptr::null_mut()), 0);
+            assert_eq!(write(stream, b"XY".as_ptr(), 2, &mut count), 0);
+            assert_eq!(
+                std::slice::from_raw_parts(memory, 8),
+                b"XYcdefgh",
+                "writes reach the HGLOBAL"
+            );
+            // Past the end, it grows.
+            assert_eq!(seek(stream, 0, 2, ptr::null_mut()), 0);
+            assert_eq!(write(stream, b"ij".as_ptr(), 2, &mut count), 0);
+            assert_eq!(seek(stream, 6, 0, ptr::null_mut()), 0);
+            assert_eq!(read(stream, buffer.as_mut_ptr(), 8, &mut count), 1);
+            assert_eq!(&buffer[..count as usize], b"ghij");
+            assert_eq!(call_release(stream), 0);
+            // Without fDeleteOnRelease, the HGLOBAL is still the game's.
+            assert_eq!(std::slice::from_raw_parts(memory, 8), b"XYcdefgh");
+            assert_eq!(free(memory), 0);
+
+            // With it, the last Release frees it.
+            let memory = alloc(2, 4);
+            assert_eq!(create(memory as usize, 1, &mut stream), 0);
+            assert_eq!(call_release(stream), 0);
+        }
+    }
+
     // ---- Input from AppKit ----
 
     #[repr(C)]
@@ -1447,6 +1830,36 @@ mod tests {
             assert!(!event.is_null());
             send!(app(), "postEvent:atStart:", event => Id, false => bool; ());
         }
+    }
+
+    /// Posts a modifier key's change, as if the keyboard sent it.
+    fn post_flags(key_code: u16, flags: u64) {
+        unsafe {
+            let event = send!(class("NSEvent"),
+                "keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:",
+                12_u64 => u64, Point { x: 0.0, y: 0.0 } => Point, flags => u64,
+                0.0_f64 => f64, 0_isize => isize, ptr::null_mut::<c_void>() => Id,
+                string("") => Id, string("") => Id, false => bool, key_code => u16);
+            assert!(!event.is_null());
+            send!(app(), "postEvent:atStart:", event => Id, false => bool; ());
+        }
+    }
+
+    fn modifiers_without_side_bits() {
+        let hwnd = focused_window();
+        // Shift, and 0x100, which AppKit sets on every event, but neither
+        // side's bit.
+        post_flags(0x38, (1 << 17) | 0x100);
+        let down = next_message(hwnd, &[WM_KEYDOWN, WM_KEYUP]).expect("a key message");
+        assert_eq!(
+            (down.message, down.wparam),
+            (WM_KEYDOWN, 0x10),
+            "Shift down"
+        );
+        post_flags(0x38, 0x100);
+        let up = next_message(hwnd, &[WM_KEYDOWN, WM_KEYUP]).expect("a key message");
+        assert_eq!((up.message, up.wparam), (WM_KEYUP, 0x10), "Shift up");
+        destroy_window(hwnd);
     }
 
     /// A window that has the keyboard.

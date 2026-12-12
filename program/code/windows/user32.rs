@@ -469,6 +469,7 @@ const E_NOINTERFACE: i32 = 0x8000_4002_u32 as i32;
 const E_POINTER: i32 = 0x8000_4003_u32 as i32;
 const E_FAIL: i32 = 0x8000_4005_u32 as i32;
 const E_INVALIDARG: i32 = 0x8007_0057_u32 as i32;
+const E_OUTOFMEMORY: i32 = 0x8007_000E_u32 as i32;
 const REGDB_E_CLASSNOTREG: i32 = 0x8004_0154_u32 as i32;
 const CO_E_CLASSSTRING: i32 = 0x8004_01F3_u32 as i32;
 
@@ -861,6 +862,9 @@ struct Window {
     ns_window: usize,
     dialog: Option<Dialog>,
     icons: [usize; 2],
+    /// Made with `HWND_MESSAGE` as its parent: it only gets messages. It
+    /// isn't shown, activated or listed, and broadcasts skip it.
+    message_only: bool,
 }
 
 impl Window {
@@ -1000,6 +1004,17 @@ impl State {
             right: x + rect.width(),
             bottom: y + rect.height(),
         })
+    }
+
+    /// A window and its children, and theirs.
+    fn family(&self, hwnd: usize) -> Vec<usize> {
+        let mut family = vec![hwnd];
+        let mut index = 0;
+        while index < family.len() {
+            family.extend(self.children(family[index]));
+            index += 1;
+        }
+        family
     }
 
     fn children(&self, hwnd: usize) -> Vec<usize> {
@@ -1305,6 +1320,7 @@ unsafe fn create_window(
         }
         let hwnd = state.next_window;
         state.next_window += 4;
+        let message_only = !child && parent == HWND_MESSAGE;
         let window = Window {
             atom,
             wndproc,
@@ -1334,9 +1350,10 @@ unsafe fn create_window(
             ns_window: 0,
             dialog: None,
             icons: [0; 2],
+            message_only,
         };
         state.windows.insert(hwnd, window);
-        if !child {
+        if !child && !message_only {
             state.z.push(hwnd);
         }
         hwnd
@@ -1376,21 +1393,13 @@ unsafe fn create_window(
 
 /// Sends WM_SIZE and WM_MOVE, as Windows does after a window changes.
 fn send_size_and_move(hwnd: usize) {
-    let (client, origin, minimized) = {
-        let state = state();
-        let Some(window) = state.windows.get(&hwnd) else {
-            return;
-        };
-        let origin = if window.child() {
-            let client = window.client();
-            (window.rect.left + client.left, window.rect.top + client.top)
-        } else {
-            state
-                .origin(hwnd)
-                .map(|(_, client)| client)
-                .unwrap_or_default()
-        };
-        (window.client(), origin, window.minimized)
+    send_size(hwnd);
+    send_move(hwnd);
+}
+
+fn send_size(hwnd: usize) {
+    let Some((client, _, minimized)) = client_and_origin(hwnd) else {
+        return;
     };
     let maximized = state()
         .windows
@@ -1409,7 +1418,30 @@ fn send_size_and_move(hwnd: usize) {
         kind,
         make_long(client.width(), client.height()),
     );
+}
+
+fn send_move(hwnd: usize) {
+    let Some((_, origin, _)) = client_and_origin(hwnd) else {
+        return;
+    };
     send(hwnd, WM_MOVE, 0, make_long(origin.0, origin.1));
+}
+
+/// A window's client area, where it is in its parent's client area or on
+/// the screen, and whether it's minimized.
+fn client_and_origin(hwnd: usize) -> Option<(Rect, (i32, i32), bool)> {
+    let state = state();
+    let window = state.windows.get(&hwnd)?;
+    let origin = if window.child() {
+        let client = window.client();
+        (window.rect.left + client.left, window.rect.top + client.top)
+    } else {
+        state
+            .origin(hwnd)
+            .map(|(_, client)| client)
+            .unwrap_or_default()
+    };
+    Some((window.client(), origin, window.minimized))
 }
 
 unsafe extern "win64" fn DestroyWindow(hwnd: usize) -> i32 {
@@ -1499,7 +1531,8 @@ unsafe extern "win64" fn ShowWindow(hwnd: usize, command: i32) -> i32 {
         let minimize = matches!(command, 2 | 6 | 7 | 11);
         let maximize = command == 3;
         let restore = matches!(command, 1 | 9) && window.minimized;
-        let activate = matches!(command, 1 | 3 | 5 | 9 | 10) && !window.child();
+        let activate =
+            matches!(command, 1 | 3 | 5 | 9 | 10) && !window.child() && !window.message_only;
         (was_visible, show, activate, minimize, maximize, restore)
     };
     if show != was_visible {
@@ -1619,6 +1652,7 @@ unsafe extern "win64" fn SetWindowPos(
     height: i32,
     flags: u32,
 ) -> i32 {
+    let mut flags = flags;
     let rect = {
         let mut state = state();
         let Some(window) = state.windows.get_mut(&hwnd) else {
@@ -1626,13 +1660,21 @@ unsafe extern "win64" fn SetWindowPos(
             set_last_error(ERROR_INVALID_WINDOW_HANDLE);
             return 0;
         };
-        let mut rect = window.rect;
+        let old = window.rect;
+        let mut rect = old;
         if flags & SWP_NOMOVE == 0 {
             rect = rect.offset(x - rect.left, y - rect.top);
         }
         if flags & SWP_NOSIZE == 0 {
             rect.right = rect.left + width.max(0);
             rect.bottom = rect.top + height.max(0);
+        }
+        // Like Windows, what didn't change gets no WM_MOVE or WM_SIZE.
+        if (rect.left, rect.top) == (old.left, old.top) {
+            flags |= SWP_NOMOVE;
+        }
+        if (rect.width(), rect.height()) == (old.width(), old.height()) {
+            flags |= SWP_NOSIZE;
         }
         window.rect = rect;
         if flags & SWP_NOZORDER == 0 {
@@ -1642,7 +1684,7 @@ unsafe extern "win64" fn SetWindowPos(
                 0xFFFF_FFFF_FFFF_FFFE => window.ex_style &= !WS_EX_TOPMOST,
                 _ => {}
             }
-            if !window.child() {
+            if !window.child() && !window.message_only {
                 state.z.retain(|&other| other != hwnd);
                 if insert_after == 1 {
                     state.z.push(hwnd);
@@ -2347,7 +2389,12 @@ unsafe fn find_window(class: *const c_void, name: *const c_void, wide: bool) -> 
 fn set_active(hwnd: usize, from_appkit: bool) {
     let old = {
         let mut state = state();
-        if hwnd != 0 && !state.windows.contains_key(&hwnd) {
+        if hwnd != 0
+            && state
+                .windows
+                .get(&hwnd)
+                .is_none_or(|window| window.message_only)
+        {
             return;
         }
         if state.active == hwnd {
@@ -2518,8 +2565,11 @@ fn send(hwnd: usize, message: u32, wparam: usize, lparam: isize) -> isize {
     });
     QUEUES.changed.notify_all();
     // Windows waits forever. A thread that never checks its messages would
-    // stop the game, so this gives up after a while.
+    // stop the game, so this gives up after a while, but only while the
+    // message is still waiting: once the window has it, `lparam` may point
+    // at this thread's memory, so this waits for the answer.
     let start = Instant::now();
+    let mut gave_up = false;
     loop {
         process_sent(thread);
         let result = reply.result.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2530,12 +2580,30 @@ fn send(hwnd: usize, message: u32, wparam: usize, lparam: isize) -> isize {
         if let Some(result) = result.take() {
             return result;
         }
-        if start.elapsed() > Duration::from_secs(10) {
-            log!("user32: thread {owner} didn't answer message {message:#x}");
-            return 0;
+        drop(result);
+        if !gave_up && start.elapsed() > SEND_TIMEOUT {
+            let mut queues = queues();
+            let queue = queues.entry(owner).or_default();
+            let waiting = queue.sent.iter().position(|sent| {
+                sent.reply
+                    .as_ref()
+                    .is_some_and(|other| Arc::ptr_eq(other, &reply))
+            });
+            if let Some(index) = waiting {
+                queue.sent.remove(index);
+                drop(queues);
+                log!("user32: thread {owner} didn't answer message {message:#x}");
+                return 0;
+            }
+            gave_up = true;
+            drop(queues);
+            log!("user32: thread {owner} is still answering message {message:#x}");
         }
     }
 }
+
+/// How long SendMessage waits for another thread to take its message.
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Tells a window something without waiting, like SendNotifyMessage. It
 /// arrives the next time its thread checks for messages, before posted ones.
@@ -2572,13 +2640,39 @@ fn process_sent(thread: u32) {
 
 const PM_REMOVE: u32 = 1;
 
-fn filter_matches(msg: &Msg, hwnd: usize, min: u32, max: u32) -> bool {
-    let window_matches = match hwnd {
-        0 => true,
-        usize::MAX => msg.hwnd == 0,
-        hwnd => msg.hwnd == hwnd,
-    };
-    window_matches && in_range(msg.message, min, max)
+/// Which messages PeekMessage and GetMessage look for.
+struct Filter {
+    /// None for any window's and the thread's own messages. Otherwise
+    /// these windows': a window and its children, or 0 for the thread's.
+    windows: Option<Vec<usize>>,
+    min: u32,
+    max: u32,
+}
+
+impl Filter {
+    fn new(hwnd: usize, min: u32, max: u32) -> Filter {
+        let windows = match hwnd {
+            0 => None,
+            usize::MAX => Some(vec![0]),
+            hwnd => Some(state().family(hwnd)),
+        };
+        Filter { windows, min, max }
+    }
+
+    fn window(&self, hwnd: usize) -> bool {
+        self.windows
+            .as_ref()
+            .is_none_or(|windows| windows.contains(&hwnd))
+    }
+
+    fn matches(&self, msg: &Msg) -> bool {
+        self.window(msg.hwnd) && in_range(msg.message, self.min, self.max)
+    }
+
+    /// Whether WM_QUIT counts. It comes whatever the range is.
+    fn quit(&self) -> bool {
+        self.windows.is_none() || self.window(0)
+    }
 }
 
 fn in_range(message: u32, min: u32, max: u32) -> bool {
@@ -2596,13 +2690,14 @@ fn peek(hwnd: usize, min: u32, max: u32, flags: u32) -> Option<Msg> {
     pump_events();
     process_sent(thread);
     let remove = flags & PM_REMOVE != 0;
+    let filter = Filter::new(hwnd, min, max);
     {
         let mut queues = queues();
         let queue = queues.entry(thread).or_default();
         if let Some(index) = queue
             .posted
             .iter()
-            .position(|posted| filter_matches(&posted.msg, hwnd, min, max))
+            .position(|posted| filter.matches(&posted.msg))
         {
             let (msg, text) = if remove {
                 let posted = queue.posted.remove(index).unwrap();
@@ -2616,8 +2711,7 @@ fn peek(hwnd: usize, min: u32, max: u32, flags: u32) -> Option<Msg> {
             return Some(msg);
         }
         if let Some(code) = queue.quit
-            && (hwnd == 0 || hwnd == usize::MAX)
-            && in_range(WM_QUIT, min, max)
+            && filter.quit()
         {
             if remove {
                 queue.quit = None;
@@ -2633,7 +2727,7 @@ fn peek(hwnd: usize, min: u32, max: u32, flags: u32) -> Option<Msg> {
             window.thread == thread
                 && window.needs_paint
                 && window.visible()
-                && (hwnd == 0 || **handle == hwnd)
+                && filter.window(**handle)
         });
         if let Some((&handle, _)) = painting {
             drop(state);
@@ -2671,11 +2765,15 @@ unsafe extern "win64" fn PeekMessageW(
 
 unsafe extern "win64" fn GetMessageA(msg: *mut Msg, hwnd: usize, min: u32, max: u32) -> i32 {
     loop {
+        if hwnd != 0 && hwnd != usize::MAX && !is_window(hwnd) {
+            set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+            return -1;
+        }
         if let Some(found) = peek(hwnd, min, max, PM_REMOVE) {
             unsafe { put(msg, found) };
             return (found.message != WM_QUIT) as i32;
         }
-        wait_for_messages(Duration::from_millis(10));
+        wait_for_messages(&Filter::new(hwnd, min, max), Duration::from_millis(10));
     }
 }
 
@@ -2684,12 +2782,13 @@ unsafe extern "win64" fn GetMessageW(msg: *mut Msg, hwnd: usize, min: u32, max: 
 }
 
 unsafe extern "win64" fn WaitMessage() -> i32 {
-    wait_for_messages(Duration::from_millis(10));
+    wait_for_messages(&Filter::new(0, 0, 0), Duration::from_millis(10));
     1
 }
 
-/// Waits a little for an AppKit event or a message from another thread.
-fn wait_for_messages(timeout: Duration) {
+/// Waits a little for an AppKit event, or for a message from another
+/// thread that `filter` takes.
+fn wait_for_messages(filter: &Filter, timeout: Duration) {
     if is_main_thread() {
         autoreleasepool(|| unsafe {
             let app = app();
@@ -2703,9 +2802,14 @@ fn wait_for_messages(timeout: Duration) {
         let _ = QUEUES
             .changed
             .wait_timeout_while(queues, timeout, |queues| {
-                queues
-                    .get(&thread)
-                    .is_none_or(|queue| queue.posted.is_empty() && queue.sent.is_empty())
+                queues.get(&thread).is_none_or(|queue| {
+                    queue.sent.is_empty()
+                        && !queue
+                            .posted
+                            .iter()
+                            .any(|posted| filter.matches(&posted.msg))
+                        && (queue.quit.is_none() || !filter.quit())
+                })
             });
     }
 }
@@ -2957,8 +3061,11 @@ fn def_window_proc(hwnd: usize, message: u32, wparam: usize, lparam: isize, wide
         }
         WM_WINDOWPOSCHANGED => {
             let flags = unsafe { (lparam as *const WindowPos).as_ref() }.map_or(0, |pos| pos.flags);
-            if flags & (SWP_NOSIZE | SWP_NOMOVE) != SWP_NOSIZE | SWP_NOMOVE {
-                send_size_and_move(hwnd);
+            if flags & SWP_NOSIZE == 0 {
+                send_size(hwnd);
+            }
+            if flags & SWP_NOMOVE == 0 {
+                send_move(hwnd);
             }
             0
         }
@@ -3087,8 +3194,15 @@ fn app_activated(active: bool) {
     if !active {
         release_all_keys();
     }
+    // AppKit waits for this, so windows on other threads hear it when they
+    // next check their messages, instead of AppKit waiting for them.
+    let thread = thread_id();
     for hwnd in windows {
-        send(hwnd, WM_ACTIVATEAPP, active as usize, 0);
+        if window_thread(hwnd) == Some(thread) {
+            call_window(hwnd, WM_ACTIVATEAPP, active as usize, 0);
+        } else {
+            notify(hwnd, WM_ACTIVATEAPP, active as usize, 0);
+        }
     }
     gamma_activated(active);
     update_presentation();
@@ -3155,7 +3269,7 @@ fn sync_now(hwnd: usize) {
         let Some(window) = state.windows.get(&hwnd) else {
             return;
         };
-        if window.child() {
+        if window.child() || window.message_only {
             return;
         }
         let client = window.client().offset(window.rect.left, window.rect.top);
@@ -3174,6 +3288,10 @@ fn sync_now(hwnd: usize) {
         return;
     }
     let layer = ensure_layer(hwnd);
+    if layer == 0 {
+        // Destroyed since, on another thread.
+        return;
+    }
     let mask: u64 = if full_screen || style & WS_CAPTION != WS_CAPTION {
         0
     } else {
@@ -3207,6 +3325,9 @@ fn sync_now(hwnd: usize) {
             // The first window: the app gets its Dock icon and comes forward.
             send!(app, "setActivationPolicy:", 0_isize => isize; bool);
             ns_window = create_ns_window(hwnd, content, mask, layer as Id) as usize;
+            if ns_window == 0 {
+                return;
+            }
             send!(app, "activateIgnoringOtherApps:", true => bool; ());
         }
         let window = ns_window as Id;
@@ -3271,9 +3392,16 @@ unsafe fn create_ns_window(hwnd: usize, content: CGRect, mask: u64, layer: Id) -
         send!(window, "makeFirstResponder:", view => Id; bool);
         send!(view, "release"; ());
         let mut state = state();
-        if let Some(record) = state.windows.get_mut(&hwnd) {
-            record.ns_window = window as usize;
-        }
+        let Some(record) = state.windows.get_mut(&hwnd) else {
+            // Another thread destroyed the window while this made it. It
+            // saw no NSWindow to close, so this closes it.
+            drop(state);
+            send!(window, "setDelegate:", ptr::null_mut::<c_void>() => Id; ());
+            send!(window, "close"; ());
+            send!(window, "release"; ());
+            return ptr::null_mut();
+        };
+        record.ns_window = window as usize;
         state.by_ns_window.insert(window as usize, hwnd);
         window
     }
@@ -3692,8 +3820,10 @@ fn modifier_down(key_code: u16, flags: u64) -> Option<bool> {
         0x36 => (0x10, NS_COMMAND),
         _ => return None,
     };
-    // Some keyboards don't set the device bits.
-    if flags & 0xFFFF == 0 {
+    // Some keyboards don't set the device bits. 0x100, which AppKit sets on
+    // every event, isn't one of them.
+    const DEVICE_BITS: u64 = 0x01 | 0x02 | 0x04 | 0x08 | 0x10 | 0x20 | 0x40 | 0x2000;
+    if flags & DEVICE_BITS == 0 {
         return Some(flags & general != 0);
     }
     Some(flags & device_bit != 0)
@@ -3920,6 +4050,27 @@ fn cursor_position() -> (i32, i32) {
     (x.floor() as i32, y.floor() as i32)
 }
 
+/// Whether ClipCursor's rectangle holds AppKit's cursor: while one of the
+/// game's windows is active, as it can't hold it outside the game.
+fn confining() -> bool {
+    let state = state();
+    state.app_active && state.active != 0
+}
+
+/// Moves AppKit's cursor back inside `clip` if it left, and says where it
+/// is now.
+fn confine(clip: Rect, position: (f64, f64)) -> (f64, f64) {
+    let inside = clamp_to_clip(Some(clip), position);
+    if inside != position {
+        unsafe {
+            CGWarpMouseCursorPosition(mapping().to_points(inside.0, inside.1));
+            // Without this, macOS ignores the mouse for a moment.
+            CGAssociateMouseAndMouseCursorPosition(1);
+        }
+    }
+    inside
+}
+
 fn clamp_to_clip(clip: Option<Rect>, (x, y): (f64, f64)) -> (f64, f64) {
     let area = clip.unwrap_or_else(desktop_rect);
     (
@@ -3951,6 +4102,7 @@ fn key_flags() -> usize {
 unsafe fn mouse_event(event: Id, kind: u64) {
     let (dx, dy) = unsafe { (send!(event, "deltaX"; f64), send!(event, "deltaY"; f64)) };
     let scale = mapping().scale;
+    let confining = confining();
     // Where the game's cursor is now.
     let position = {
         let mut cursor = cursor();
@@ -3962,7 +4114,11 @@ unsafe fn mouse_event(event: Id, kind: u64) {
             }
             None => unsafe {
                 let location = CGEventGetLocation(send!(event, "CGEvent"));
-                mapping().to_pixels(location)
+                let position = mapping().to_pixels(location);
+                match clip {
+                    Some(clip) if confining => confine(clip, position),
+                    _ => position,
+                }
             },
         }
     };
@@ -4255,8 +4411,18 @@ unsafe extern "win64" fn ClipCursor(rect: *const Rect) -> i32 {
             && clip.right >= desktop.right
             && clip.bottom >= desktop.bottom
     });
-    cursor().clip = if full { None } else { clip };
+    let clip = if full { None } else { clip };
+    cursor().clip = clip;
     update_cursor();
+    // A visible cursor outside the new rectangle moves into it, as on Windows.
+    if let Some(clip) = clip
+        && confining()
+    {
+        let unlocked = cursor().locked.is_none();
+        if unlocked {
+            confine(clip, mac_cursor_position());
+        }
+    }
     1
 }
 
@@ -5255,6 +5421,7 @@ unsafe fn dialog_box(
                 result: None,
             }),
             icons: [0; 2],
+            message_only: false,
         };
         state.windows.insert(hwnd, window);
         state.z.push(hwnd);
@@ -5292,6 +5459,7 @@ unsafe fn dialog_box(
                     ns_window: 0,
                     dialog: None,
                     icons: [0; 2],
+                    message_only: false,
                 },
             );
         }
@@ -7453,7 +7621,9 @@ fn refresh_pads(pads: &mut Pads) {
         for slot in 0..4 {
             let controller = pads.slots[slot];
             if controller != 0 && !connected.contains(&controller) {
-                stop_rumble(&mut pads.rumble[slot]);
+                // The engine belongs to this controller, so the next one in
+                // the slot makes its own.
+                forget_rumble(&mut pads.rumble[slot]);
                 send!(controller as Id, "release"; ());
                 pads.slots[slot] = 0;
             }
@@ -7595,6 +7765,19 @@ fn stop_rumble(rumble: &mut Rumble) {
         rumble.player = 0;
     }
     rumble.level = 0;
+}
+
+/// Stops a controller's rumble and lets go of its haptic engine.
+fn forget_rumble(rumble: &mut Rumble) {
+    stop_rumble(rumble);
+    if rumble.engine != 0 {
+        unsafe {
+            let engine = rumble.engine as Id;
+            send!(engine, "stopWithCompletionHandler:", ptr::null_mut::<c_void>() => Id; ());
+            send!(engine, "release"; ());
+        }
+        rumble.engine = 0;
+    }
 }
 
 /// Starts or changes a controller's rumble, through Core Haptics.
@@ -9087,8 +9270,112 @@ const IID_ISEQUENTIALSTREAM: Guid = guid(
 struct Stream {
     vtable: *const Vtable<14>,
     references: AtomicU32,
-    data: Arc<Mutex<Vec<u8>>>,
+    data: Arc<Mutex<Global>>,
     position: Mutex<u64>,
+}
+
+/// The HGLOBAL under a stream, which its clones share.
+struct Global {
+    /// The memory the stream reads and writes: the game's, until the
+    /// stream outgrows it, or the stream's own.
+    handle: usize,
+    /// The stream's size, which may be less than the memory's.
+    size: usize,
+    /// The game's HGLOBAL, or 0 if it gave none.
+    given: usize,
+    /// Whether the last Release frees the game's HGLOBAL.
+    delete: bool,
+}
+
+// The memory is the stream's, behind its Mutex.
+unsafe impl Send for Global {}
+
+/// A kernel32 function the stream uses.
+fn global_function(name: &str) -> usize {
+    windows_function("kernel32.dll", name).unwrap_or_else(|| panic!("no kernel32!{name}"))
+}
+
+unsafe fn global_size(handle: usize) -> usize {
+    let size: unsafe extern "win64" fn(usize) -> usize =
+        unsafe { mem::transmute(global_function("GlobalSize")) };
+    if handle == 0 {
+        0
+    } else {
+        unsafe { size(handle) }
+    }
+}
+
+unsafe fn global_lock(handle: usize) -> *mut u8 {
+    let lock: unsafe extern "win64" fn(usize) -> *mut u8 =
+        unsafe { mem::transmute(global_function("GlobalLock")) };
+    unsafe { lock(handle) }
+}
+
+unsafe fn global_alloc(size: usize) -> usize {
+    let alloc: unsafe extern "win64" fn(u32, usize) -> usize =
+        unsafe { mem::transmute(global_function("GlobalAlloc")) };
+    // GMEM_MOVEABLE, as CreateStreamOnHGlobal makes it.
+    unsafe { alloc(2, size) }
+}
+
+unsafe fn global_free(handle: usize) {
+    let free: unsafe extern "win64" fn(usize) -> usize =
+        unsafe { mem::transmute(global_function("GlobalFree")) };
+    unsafe { free(handle) };
+}
+
+impl Global {
+    /// The stream's bytes.
+    fn bytes(&mut self) -> &mut [u8] {
+        if self.size == 0 {
+            return &mut [];
+        }
+        unsafe { slice::from_raw_parts_mut(global_lock(self.handle), self.size) }
+    }
+
+    /// Makes the stream `size` bytes long. New bytes are zeros. False if
+    /// there's no memory for it.
+    fn resize(&mut self, size: usize) -> bool {
+        let room = unsafe { global_size(self.handle) };
+        if size > room {
+            // kernel32's moveable memory is only a pointer, so the game's
+            // HGLOBAL can't grow in place: the stream moves to a copy, and
+            // the game's keeps what fit.
+            let new = unsafe { global_alloc(size.max(room * 2)) };
+            if new == 0 {
+                return false;
+            }
+            unsafe {
+                if self.size > 0 {
+                    ptr::copy_nonoverlapping(global_lock(self.handle), global_lock(new), self.size);
+                }
+                if self.handle != self.given {
+                    global_free(self.handle);
+                }
+            }
+            self.handle = new;
+        }
+        if size > self.size {
+            let old = self.size;
+            self.size = size;
+            self.bytes()[old..].fill(0);
+        }
+        self.size = size;
+        true
+    }
+}
+
+impl Drop for Global {
+    fn drop(&mut self) {
+        unsafe {
+            if self.handle != self.given {
+                global_free(self.handle);
+            }
+            if self.given != 0 && self.delete {
+                global_free(self.given);
+            }
+        }
+    }
 }
 
 static STREAM_VTABLE: Vtable<14> = Vtable([
@@ -9108,34 +9395,29 @@ static STREAM_VTABLE: Vtable<14> = Vtable([
     stream_clone as *const (),
 ]);
 
+/// A stream that reads and writes `memory`, an HGLOBAL, or new memory.
 unsafe extern "win64" fn CreateStreamOnHGlobal(
     memory: usize,
-    _delete: i32,
+    delete: i32,
     out: *mut *mut c_void,
 ) -> i32 {
     if out.is_null() {
         return E_INVALIDARG;
     }
-    // A stream over existing memory starts with a copy of it.
-    let mut data = Vec::new();
-    if memory != 0
-        && let (Some(size), Some(lock), Some(unlock)) = (
-            windows_function("kernel32.dll", "GlobalSize"),
-            windows_function("kernel32.dll", "GlobalLock"),
-            windows_function("kernel32.dll", "GlobalUnlock"),
-        )
-    {
-        unsafe {
-            let size: unsafe extern "win64" fn(usize) -> usize = mem::transmute(size);
-            let lock: unsafe extern "win64" fn(usize) -> *const u8 = mem::transmute(lock);
-            let unlock: unsafe extern "win64" fn(usize) -> i32 = mem::transmute(unlock);
-            let bytes = lock(memory);
-            if !bytes.is_null() {
-                data.extend_from_slice(slice::from_raw_parts(bytes, size(memory)));
-                unlock(memory);
-            }
-        }
+    let handle = if memory != 0 {
+        memory
+    } else {
+        unsafe { global_alloc(0) }
+    };
+    if handle == 0 {
+        return E_OUTOFMEMORY;
     }
+    let data = Global {
+        handle,
+        size: unsafe { global_size(handle) },
+        given: memory,
+        delete: delete != 0,
+    };
     let stream = Box::new(Stream {
         vtable: &STREAM_VTABLE,
         references: AtomicU32::new(1),
@@ -9183,7 +9465,7 @@ unsafe extern "win64" fn stream_release(this: *mut Stream) -> u32 {
 
 unsafe fn stream_parts(
     this: *mut Stream,
-) -> (MutexGuard<'static, Vec<u8>>, MutexGuard<'static, u64>) {
+) -> (MutexGuard<'static, Global>, MutexGuard<'static, u64>) {
     // SAFETY: the stream lives while the game uses it.
     let stream: &'static Stream = unsafe { &*this };
     (
@@ -9201,7 +9483,8 @@ unsafe extern "win64" fn stream_read(
     size: u32,
     read: *mut u32,
 ) -> i32 {
-    let (data, mut position) = unsafe { stream_parts(this) };
+    let (mut data, mut position) = unsafe { stream_parts(this) };
+    let data = data.bytes();
     let start = (*position as usize).min(data.len());
     let count = (size as usize).min(data.len() - start);
     if count > 0 && !buffer.is_null() {
@@ -9224,11 +9507,13 @@ unsafe extern "win64" fn stream_write(
     let (mut data, mut position) = unsafe { stream_parts(this) };
     let start = *position as usize;
     let end = start + size as usize;
-    if data.len() < end {
-        data.resize(end, 0);
+    if data.size < end && !data.resize(end) {
+        // STG_E_MEDIUMFULL.
+        return 0x8003_0070_u32 as i32;
     }
     if size > 0 {
-        unsafe { ptr::copy_nonoverlapping(buffer, data.as_mut_ptr().add(start), size as usize) };
+        let bytes = data.bytes();
+        unsafe { ptr::copy_nonoverlapping(buffer, bytes.as_mut_ptr().add(start), size as usize) };
     }
     *position = end as u64;
     unsafe { put(written, size) };
@@ -9245,7 +9530,7 @@ unsafe extern "win64" fn stream_seek(
     let base = match origin {
         0 => 0,
         1 => *position as i64,
-        2 => data.len() as i64,
+        2 => data.size as i64,
         _ => return E_INVALIDARG,
     };
     let target = base + distance;
@@ -9260,7 +9545,10 @@ unsafe extern "win64" fn stream_seek(
 
 unsafe extern "win64" fn stream_set_size(this: *mut Stream, size: u64) -> i32 {
     let (mut data, _position) = unsafe { stream_parts(this) };
-    data.resize(size as usize, 0);
+    if !data.resize(size as usize) {
+        // STG_E_MEDIUMFULL.
+        return 0x8003_0070_u32 as i32;
+    }
     S_OK
 }
 
@@ -9275,7 +9563,8 @@ unsafe extern "win64" fn stream_copy_to(
         return E_POINTER;
     }
     let chunk: Vec<u8> = {
-        let (data, mut position) = unsafe { stream_parts(this) };
+        let (mut data, mut position) = unsafe { stream_parts(this) };
+        let data = data.bytes();
         let start = (*position as usize).min(data.len());
         let count = (size as usize).min(data.len() - start);
         *position = (start + count) as u64;
@@ -9302,7 +9591,7 @@ unsafe extern "win64" fn stream_stat(this: *mut Stream, stat: *mut u8, _flags: u
         ptr::write_bytes(stat, 0, 80);
         // STGTY_STREAM.
         ptr::write_unaligned(stat.add(8).cast::<u32>(), 2);
-        ptr::write_unaligned(stat.add(16).cast::<u64>(), data.len() as u64);
+        ptr::write_unaligned(stat.add(16).cast::<u64>(), data.size as u64);
     }
     S_OK
 }

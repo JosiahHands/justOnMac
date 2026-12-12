@@ -548,6 +548,82 @@ fn wasapi_refuses_what_windows_refuses() {
     release(device);
 }
 
+#[test]
+fn wasapi_8_bit_silence_is_silent() {
+    let _guard = speakers(true);
+    let device = first_device();
+    let client = audio_client(device);
+    let format = pcm(48_000, 1, 8);
+    assert_eq!(
+        com!(client, 3, (0 => u32, 0 => u32, 0 => i64, 0 => i64, format.as_ptr() => *const u8, null() => *const Guid) -> i32),
+        0
+    );
+    let render = get_service(client, IID_IAUDIO_RENDER_CLIENT);
+    let mut buffer: *mut u8 = null_mut();
+    assert_eq!(
+        com!(render, 3, (4 => u32, &mut buffer => *mut *mut u8) -> i32),
+        0
+    );
+    let bytes = unsafe { std::slice::from_raw_parts_mut(buffer, 4) };
+    assert_eq!(bytes, [0x80; 4], "8-bit silence is 0x80");
+    bytes.copy_from_slice(&[0, 255, 0, 255]);
+    // AUDCLNT_BUFFERFLAGS_SILENT
+    assert_eq!(com!(render, 4, (4 => u32, 2 => u32) -> i32), 0);
+    assert_eq!(com!(client, 10, () -> i32), 0);
+    let out = &testing::play(4)[0];
+    assert!(out.iter().all(|&sample| sample == 0.0), "{out:?}");
+
+    release(render);
+    release(client);
+    release(device);
+}
+
+#[test]
+fn wasapi_events_are_set_after_each_render() {
+    let _guard = speakers(true);
+    let create_event = export("kernel32.dll", "CreateEventW");
+    let wait = export("kernel32.dll", "WaitForSingleObject");
+    let create_event: unsafe extern "win64" fn(usize, i32, i32, *const u16) -> usize =
+        unsafe { std::mem::transmute(create_event) };
+    let wait: unsafe extern "win64" fn(usize, u32) -> u32 = unsafe { std::mem::transmute(wait) };
+    // Auto-reset, not set.
+    let event = unsafe { create_event(0, 0, 0, null()) };
+    assert_ne!(event, 0);
+
+    let device = first_device();
+    let client = audio_client(device);
+    let format = mix_format(client);
+    // AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+    assert_eq!(
+        com!(client, 3, (0 => u32, 0x40000 => u32, 0 => i64, 0 => i64, format.as_ptr() => *const u8, null() => *const Guid) -> i32),
+        0
+    );
+    assert_eq!(com!(client, 13, (event => usize) -> i32), 0);
+    assert_eq!(com!(client, 10, () -> i32), 0);
+    assert_eq!(unsafe { wait(event, 0) }, 0x102, "not before a render");
+    testing::play(10);
+    assert_eq!(unsafe { wait(event, 2000) }, 0, "set after the render");
+
+    release(client);
+    release(device);
+}
+
+#[test]
+fn outputs_that_cant_start_fail_to_open() {
+    let _guard = speakers(true);
+    testing::fail_starts(true);
+    let mut sound = null_mut();
+    let created = win!("dsound.dll", "DirectSoundCreate", (null() => *const Guid, &mut sound => *mut *mut c_void, null_mut() => *mut c_void) -> i32);
+    assert_ne!(created, 0, "DirectSound");
+    assert!(sound.is_null());
+
+    let format = pcm(44_100, 2, 16);
+    let mut handle = 0usize;
+    let opened = win!("winmm.dll", "waveOutOpen", (&mut handle => *mut usize, u32::MAX => u32, format.as_ptr() => *const u8, 0 => usize, 0 => usize, 0 => u32) -> u32);
+    assert_eq!(opened, 4, "waveOut: MMSYSERR_ALLOCATED");
+    testing::fail_starts(false);
+}
+
 /// A DSBUFFERDESC, the 24-byte one Bink uses.
 fn buffer_description(flags: u32, bytes: u32, format: *const u8) -> [u8; 24] {
     let mut description = [0u8; 24];
@@ -710,6 +786,51 @@ fn direct_sound_buffers_stop_at_their_end() {
     assert!(out[4..].iter().all(|&sample| sample == 0.0));
 
     release(copy);
+    release(buffer);
+    release(sound);
+}
+
+#[test]
+fn direct_sound_plays_what_was_unlocked() {
+    let _guard = speakers(true);
+    let mut sound = null_mut();
+    let created = win!("dsound.dll", "DirectSoundCreate8", (null() => *const Guid, &mut sound => *mut *mut c_void, null_mut() => *mut c_void) -> i32);
+    assert_eq!(created, 0);
+    let format = pcm(48_000, 1, 16);
+    let buffer = create_buffer(sound, &buffer_description(0xE0, 8, format.as_ptr()));
+    // Playing, looping.
+    assert_eq!(com!(buffer, 12, (0 => u32, 0 => u32, 1 => u32) -> i32), 0);
+    let (mut first, mut first_bytes, mut second, mut second_bytes) =
+        (null_mut::<u8>(), 0u32, null_mut::<u8>(), 0u32);
+    // Bytes 4 to 8, then round to 0 to 2.
+    assert_eq!(
+        com!(buffer, 11, (4 => u32, 6 => u32, &mut first => *mut *mut u8, &mut first_bytes => *mut u32, &mut second => *mut *mut u8, &mut second_bytes => *mut u32, 0 => u32) -> i32),
+        0
+    );
+    assert_eq!((first_bytes, second_bytes), (4, 2));
+    unsafe {
+        std::slice::from_raw_parts_mut(first as *mut i16, 2).fill(8192);
+        std::slice::from_raw_parts_mut(second as *mut i16, 1).fill(8192);
+    }
+    // Locked memory is the game's until it unlocks it.
+    assert!(testing::play(4)[0].iter().all(|&sample| sample == 0.0));
+    // A pointer Lock didn't give is refused.
+    let other = [0u8; 4];
+    assert_eq!(
+        com!(buffer, 19, (other.as_ptr() as *mut u8 => *mut u8, 4 => u32, null_mut() => *mut u8, 0 => u32) -> i32),
+        0x8007_0057u32 as i32
+    );
+    assert_eq!(
+        com!(buffer, 19, (first => *mut u8, first_bytes => u32, second => *mut u8, second_bytes => u32) -> i32),
+        0
+    );
+    let out = &testing::play(4)[0];
+    let expected = [0.25, 0.25, 0.0, 0.0, 0.25, 0.25, 0.25, 0.25];
+    assert!(
+        out.iter().zip(expected).all(|(&a, b)| close(a, b)),
+        "{out:?}"
+    );
+
     release(buffer);
     release(sound);
 }

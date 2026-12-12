@@ -53,7 +53,7 @@ use std::mem::offset_of;
 use std::panic::AssertUnwindSafe;
 use std::ptr::{self, null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError, Weak};
 
 use super::{ComClass, Export, Guid};
 
@@ -116,9 +116,16 @@ pub mod testing {
         FAKE.store(on, Ordering::SeqCst);
     }
 
-    /// Forgets every fake stream, so the next [`play`] only has new ones.
+    /// Forgets every fake stream, so the next [`play`] only has new ones,
+    /// and lets them start again.
     pub fn reset() {
         lock(&FAKE_OUTPUTS).clear();
+        FAKE_STARTS_FAIL.store(false, Ordering::SeqCst);
+    }
+
+    /// With `true`, fake streams fail to start, as CoreAudio's can.
+    pub fn fail_starts(on: bool) {
+        FAKE_STARTS_FAIL.store(on, Ordering::SeqCst);
     }
 
     /// Plays `frames` frames of every started fake stream, oldest first.
@@ -148,6 +155,17 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Locks `mutex` if no other thread has it. CoreAudio's thread uses this
+/// instead of waiting for the game's threads, and skips its work if it
+/// can't.
+fn try_lock<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(error)) => Some(error.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
 const fn hr(code: u32) -> i32 {
     code as i32
 }
@@ -167,7 +185,12 @@ unsafe extern "C" {
     fn malloc(size: usize) -> *mut c_void;
     fn clock_gettime_nsec_np(clock: i32) -> u64;
     fn pthread_set_qos_class_self_np(class: u32, priority: i32) -> i32;
+    fn dispatch_semaphore_create(value: isize) -> *mut c_void;
+    fn dispatch_semaphore_signal(semaphore: *mut c_void) -> isize;
+    fn dispatch_semaphore_wait(semaphore: *mut c_void, timeout: u64) -> isize;
 }
+
+const DISPATCH_TIME_FOREVER: u64 = !0;
 
 const CLOCK_MONOTONIC: i32 = 6;
 const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
@@ -283,38 +306,93 @@ const IID_IUNKNOWN: Guid = guid("00000000-0000-0000-C000-000000000046");
 
 type Job = Box<dyn FnOnce() + Send>;
 
-static JOBS: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
-static JOB_QUEUE: OnceLock<Mutex<mpsc::Receiver<Job>>> = OnceLock::new();
+/// A stream that CoreAudio's thread can ask to tell the game something. It
+/// does the telling on our Windows thread.
+trait Notify: Send + Sync {
+    fn notify(&self);
+}
 
-/// Runs `job` soon on our Windows thread. Jobs run one at a time, in order.
-fn on_windows_thread(job: Job) {
-    let jobs = JOBS.get_or_init(|| {
-        let (sender, receiver) = mpsc::channel();
-        let _ = JOB_QUEUE.set(Mutex::new(receiver));
+/// What our Windows thread does: jobs from the game's threads, and the
+/// streams that rendered something the game should hear about.
+struct Jobs {
+    queue: Mutex<VecDeque<Job>>,
+    streams: Mutex<Vec<Weak<dyn Notify>>>,
+    /// A dispatch semaphore, signalled for each job and render. CoreAudio's
+    /// thread can signal it without waiting or allocating.
+    wake: usize,
+}
+
+static JOBS: OnceLock<&'static Jobs> = OnceLock::new();
+
+/// The Windows thread's work, which starts the thread the first time. Only
+/// the game's threads call this, never CoreAudio's.
+fn jobs() -> &'static Jobs {
+    JOBS.get_or_init(|| {
+        let jobs: &'static Jobs = Box::leak(Box::new(Jobs {
+            queue: Mutex::new(VecDeque::new()),
+            streams: Mutex::new(Vec::new()),
+            wake: unsafe { dispatch_semaphore_create(0) } as usize,
+        }));
+        let parameter = jobs as *const Jobs as usize;
         if FAKE.load(Ordering::SeqCst) {
             let _ = std::thread::Builder::new()
                 .name("audio callbacks".into())
-                .spawn(run_jobs);
+                .spawn(move || run_jobs(parameter));
         } else if let Err(error) =
-            super::loader::new_thread(jobs_thread as *const () as usize, 0, 0)
+            super::loader::new_thread(jobs_thread as *const () as usize, parameter, 0)
         {
             crate::log!("audio: can't start the callback thread: {error}");
         }
-        sender
-    });
-    let _ = jobs.send(job);
+        jobs
+    })
 }
 
-unsafe extern "win64" fn jobs_thread(_parameter: usize) -> u32 {
-    run_jobs();
+/// Runs `job` soon on our Windows thread. Jobs run one at a time, in order.
+fn on_windows_thread(job: Job) {
+    let jobs = jobs();
+    lock(&jobs.queue).push_back(job);
+    unsafe { dispatch_semaphore_signal(jobs.wake as *mut c_void) };
+}
+
+/// Has our Windows thread call `stream`'s `notify` after each render that
+/// asks with [`wake_jobs`].
+fn watch(stream: Weak<dyn Notify>) {
+    let jobs = jobs();
+    let mut streams = lock(&jobs.streams);
+    streams.retain(|stream| stream.strong_count() > 0);
+    streams.push(stream);
+}
+
+/// Wakes our Windows thread to notify the watched streams. CoreAudio's
+/// thread calls this, so it doesn't wait, allocate or start a thread.
+fn wake_jobs() {
+    if let Some(jobs) = JOBS.get() {
+        unsafe { dispatch_semaphore_signal(jobs.wake as *mut c_void) };
+    }
+}
+
+unsafe extern "win64" fn jobs_thread(parameter: usize) -> u32 {
+    run_jobs(parameter);
     0
 }
 
-fn run_jobs() {
-    let Some(queue) = JOB_QUEUE.get() else { return };
-    let queue = lock(queue);
-    while let Ok(job) = queue.recv() {
-        job();
+fn run_jobs(jobs: usize) {
+    let jobs = unsafe { &*(jobs as *const Jobs) };
+    loop {
+        unsafe { dispatch_semaphore_wait(jobs.wake as *mut c_void, DISPATCH_TIME_FOREVER) };
+        loop {
+            // The queue is unlocked while the job runs.
+            let job = lock(&jobs.queue).pop_front();
+            let Some(job) = job else { break };
+            job();
+        }
+        let streams: Vec<Arc<dyn Notify>> = lock(&jobs.streams)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for stream in streams {
+            stream.notify();
+        }
     }
 }
 
@@ -535,6 +613,16 @@ impl Format {
             gains: stereo_gains(channels, mask),
             raw: wave_bytes(format),
         })
+    }
+
+    /// The byte that silence is made of: 8-bit samples are unsigned, so
+    /// theirs is 0x80.
+    fn silence(&self) -> u8 {
+        if matches!(self.sample, Sample::U8) {
+            0x80
+        } else {
+            0
+        }
     }
 
     /// One channel of the frame at `frame`, from -1 to 1.
@@ -782,6 +870,7 @@ impl Device {
 }
 
 static FAKE: AtomicBool = AtomicBool::new(false);
+static FAKE_STARTS_FAIL: AtomicBool = AtomicBool::new(false);
 
 struct FakeOutput {
     id: u64,
@@ -1048,6 +1137,9 @@ impl Output {
 
     fn start(&self) -> bool {
         if self.fake != 0 {
+            if FAKE_STARTS_FAIL.load(Ordering::SeqCst) {
+                return false;
+            }
             self.set_fake_started(true);
             return true;
         }
@@ -1765,6 +1857,8 @@ struct Stream {
     muted: AtomicBool,
     /// The event to set each time CoreAudio takes some frames, or 0.
     event: AtomicUsize,
+    /// Whether CoreAudio took frames since the event was last set.
+    rendered: AtomicBool,
 }
 
 struct Scratch {
@@ -1824,7 +1918,10 @@ impl Source for Stream {
     fn render(&self, out: &mut [f32]) {
         let block = self.format.block;
         let played = {
-            let mut ring = lock(&self.ring);
+            // A game thread is writing: this time, play nothing.
+            let Some(mut ring) = try_lock(&self.ring) else {
+                return;
+            };
             let frames = (ring.len / block).min(out.len() / 2);
             for (frame, pair) in out
                 .as_chunks_mut::<2>()
@@ -1852,9 +1949,18 @@ impl Source for Stream {
                 .iter_mut()
                 .for_each(|sample| *sample *= gain);
         }
+        if self.event.load(Ordering::Relaxed) != 0 {
+            self.rendered.store(true, Ordering::Release);
+            wake_jobs();
+        }
+    }
+}
+
+impl Notify for Stream {
+    fn notify(&self) {
         let event = self.event.load(Ordering::Relaxed);
-        if event != 0 {
-            on_windows_thread(Box::new(move || set_event(event)));
+        if self.rendered.swap(false, Ordering::Acquire) && event != 0 {
+            set_event(event);
         }
     }
 }
@@ -1953,6 +2059,7 @@ unsafe extern "win64" fn client_initialize(
         volume: AtomicU32::new(1.0f32.to_bits()),
         muted: AtomicBool::new(false),
         event: AtomicUsize::new(0),
+        rendered: AtomicBool::new(false),
         format,
     });
     let output = match Output::open(&client.device, stream.format.rate, stream.clone()) {
@@ -2115,7 +2222,11 @@ unsafe extern "win64" fn client_set_event_handle(this: *mut c_void, event: usize
     if event == 0 {
         return E_INVALIDARG;
     }
-    stream.event.store(event, Ordering::Relaxed);
+    let first = stream.event.swap(event, Ordering::Relaxed) == 0;
+    if first {
+        let weak: Weak<Stream> = Arc::downgrade(stream);
+        watch(weak);
+    }
     S_OK
 }
 
@@ -2210,7 +2321,7 @@ unsafe extern "win64" fn render_client_get_buffer(
     if frames > lock(&stream.ring).free() / stream.format.block {
         return AUDCLNT_E_BUFFER_TOO_LARGE;
     }
-    scratch.data[..frames * stream.format.block].fill(0);
+    scratch.data[..frames * stream.format.block].fill(stream.format.silence());
     scratch.given = Some(frames);
     *out = scratch.data.as_mut_ptr();
     S_OK
@@ -2232,7 +2343,7 @@ unsafe extern "win64" fn render_client_release_buffer(
     }
     let bytes = &mut scratch.data[..frames * stream.format.block];
     if flags & AUDCLNT_BUFFERFLAGS_SILENT != 0 {
-        bytes.fill(0);
+        bytes.fill(stream.format.silence());
     }
     lock(&stream.ring).push(bytes);
     S_OK
@@ -2477,10 +2588,12 @@ struct VoiceState {
     frequency: u32,
 }
 
-/// A secondary buffer's bytes. Duplicates share them, and the game writes
-/// them while they play, like on Windows.
+/// A secondary buffer's bytes, which duplicates share. The game writes
+/// them while they play, like on Windows, but not where the mixer reads:
+/// `Lock` gives it `staging`, and `Unlock` copies what it wrote to `live`.
 struct Memory {
-    data: *mut u8,
+    staging: *mut u8,
+    live: Mutex<Box<[u8]>>,
     len: usize,
 }
 
@@ -2489,8 +2602,28 @@ unsafe impl Sync for Memory {}
 
 impl Memory {
     fn new(len: usize) -> Memory {
-        let data = Box::into_raw(vec![0u8; len].into_boxed_slice()) as *mut u8;
-        Memory { data, len }
+        let staging = Box::into_raw(vec![0u8; len].into_boxed_slice()) as *mut u8;
+        Memory {
+            staging,
+            live: Mutex::new(vec![0u8; len].into_boxed_slice()),
+            len,
+        }
+    }
+
+    /// Plays the `bytes` bytes the game wrote at `pointer`, which `Lock`
+    /// gave it. False if `Lock` didn't.
+    unsafe fn publish(&self, pointer: *const u8, bytes: usize) -> bool {
+        if pointer.is_null() {
+            return true;
+        }
+        let offset = (pointer as usize).wrapping_sub(self.staging as usize);
+        if offset >= self.len {
+            return false;
+        }
+        let bytes = bytes.min(self.len - offset);
+        let mut live = lock(&self.live);
+        ptr::copy_nonoverlapping(pointer, live.as_mut_ptr().add(offset), bytes);
+        true
     }
 }
 
@@ -2498,7 +2631,8 @@ impl Drop for Memory {
     fn drop(&mut self) {
         unsafe {
             drop(Box::from_raw(ptr::slice_from_raw_parts_mut(
-                self.data, self.len,
+                self.staging,
+                self.len,
             )))
         };
     }
@@ -2538,11 +2672,19 @@ impl Voice {
 
     /// Adds this buffer's sound to `out` at the mixer's `rate`.
     fn mix(&self, out: &mut [f32], rate: u32) {
-        let mut state = lock(&self.state);
+        // A game thread is changing the buffer: it stays where it is this
+        // time.
+        let Some(mut state) = try_lock(&self.state) else {
+            return;
+        };
         let frames = self.frames();
         if !state.playing || frames == 0 {
             return;
         }
+        let Some(live) = try_lock(&self.memory.live) else {
+            return;
+        };
+        let data = live.as_ptr();
         let step = state.rate(&self.format) as f64 / rate as f64;
         let [to_left, to_right] = state.gains();
         let block = self.format.block;
@@ -2557,9 +2699,8 @@ impl Voice {
                 index
             };
             let (left, right, next_left, next_right) = unsafe {
-                let (left, right) = self.format.stereo(self.memory.data.add(index * block));
-                let (next_left, next_right) =
-                    self.format.stereo(self.memory.data.add(next * block));
+                let (left, right) = self.format.stereo(data.add(index * block));
+                let (next_left, next_right) = self.format.stereo(data.add(next * block));
                 (left, right, next_left, next_right)
             };
             pair[0] += (left + (next_left - left) * fraction) * to_left;
@@ -2580,9 +2721,9 @@ impl Voice {
 
 impl Source for Mixer {
     fn render(&self, out: &mut [f32]) {
-        {
-            let mut voices = lock(&self.voices);
-            voices.retain(|voice| voice.strong_count() > 0);
+        // The game's threads add and forget voices, so nothing here
+        // allocates or frees.
+        if let Some(voices) = try_lock(&self.voices) {
             for voice in voices.iter().filter_map(Weak::upgrade) {
                 voice.mix(out, self.rate);
             }
@@ -2836,7 +2977,10 @@ unsafe extern "win64" fn sound_initialize(this: *mut c_void, device: *const Guid
             return DSERR_ALLOCATED;
         }
     };
-    output.start();
+    if !output.start() {
+        crate::log!("audio: can't start {} for DirectSound", device.name);
+        return DSERR_ALLOCATED;
+    }
     match sound.device.set(Arc::new(DsDevice {
         mixer,
         _output: output,
@@ -2912,7 +3056,11 @@ unsafe extern "win64" fn sound_create_sound_buffer(
 fn new_secondary(device: &Arc<DsDevice>, voice: Voice) -> *mut c_void {
     let flags = voice.flags;
     let voice = Arc::new(voice);
-    lock(&device.mixer.voices).push(Arc::downgrade(&voice));
+    {
+        let mut voices = lock(&device.mixer.voices);
+        voices.retain(|voice| voice.strong_count() > 0);
+        voices.push(Arc::downgrade(&voice));
+    }
     let secondary = Secondary {
         _device: device.clone(),
         voice,
@@ -3341,11 +3489,11 @@ unsafe extern "win64" fn buffer_lock(
         return DSERR_INVALIDPARAM;
     }
     let first_length = bytes.min(length - offset);
-    *first = memory.data.add(offset);
+    *first = memory.staging.add(offset);
     *first_bytes = first_length as u32;
     if !second.is_null() {
         *second = if bytes > first_length {
-            memory.data
+            memory.staging
         } else {
             null_mut()
         };
@@ -3463,13 +3611,24 @@ unsafe extern "win64" fn buffer_stop(this: *mut c_void) -> i32 {
     DS_OK
 }
 
+/// Plays what the game wrote where `Lock` pointed it.
 unsafe extern "win64" fn buffer_unlock(
-    _this: *mut c_void,
-    _first: *mut u8,
-    _first_bytes: u32,
-    _second: *mut u8,
-    _second_bytes: u32,
+    this: *mut c_void,
+    first: *mut u8,
+    first_bytes: u32,
+    second: *mut u8,
+    second_bytes: u32,
 ) -> i32 {
+    let memory = match &buffer(this).kind {
+        Buffer::Secondary(secondary) => &secondary.voice.memory,
+        Buffer::Primary(_) => return DSERR_INVALIDCALL,
+    };
+    if first.is_null()
+        || !memory.publish(first, first_bytes as usize)
+        || !memory.publish(second, second_bytes as usize)
+    {
+        return DSERR_INVALIDPARAM;
+    }
     DS_OK
 }
 
@@ -3576,6 +3735,11 @@ struct WaveState {
     played: u64,
     /// Left volume in the low 16 bits, right in the high.
     volume: u32,
+    /// Headers that finished, for our Windows thread to give back. It has
+    /// room for every queued header, so CoreAudio's thread never grows it.
+    done: VecDeque<usize>,
+    /// Set by waveOutClose, after which nothing more can be queued.
+    closed: bool,
 }
 
 struct WaveEntry {
@@ -3597,31 +3761,53 @@ impl WaveOut {
     /// Tells the game about `message`, now on this thread if it's a function.
     fn send(&self, message: u32, parameter: usize) {
         match self.callback {
-            Callback::Function { function, instance } => unsafe {
-                call_wave_function(function, self.handle, message, instance, parameter);
-            },
+            Callback::Function { .. } => self.tell(message, parameter),
             _ => self.post(message, parameter),
         }
     }
 
     /// Tells the game about `message` soon, from our Windows thread.
     fn post(&self, message: u32, parameter: usize) {
-        let handle = self.handle;
-        match self.callback {
-            Callback::Null => {}
-            Callback::Function { function, instance } => {
-                on_windows_thread(Box::new(move || unsafe {
-                    call_wave_function(function, handle, message, instance, parameter);
-                }))
-            }
-            Callback::Event(event) => on_windows_thread(Box::new(move || set_event(event))),
-            Callback::Window(window) => on_windows_thread(Box::new(move || {
-                post_message(window, message, handle, parameter)
-            })),
-            Callback::Thread(thread) => on_windows_thread(Box::new(move || {
-                post_thread_message(thread, message, handle, parameter)
-            })),
+        if matches!(self.callback, Callback::Null) {
+            return;
         }
+        let (callback, handle) = (self.callback, self.handle);
+        on_windows_thread(Box::new(move || tell(callback, handle, message, parameter)));
+    }
+
+    /// Tells the game about `message` on this thread.
+    fn tell(&self, message: u32, parameter: usize) {
+        tell(self.callback, self.handle, message, parameter);
+    }
+
+    /// Gives back the headers that finished, in order, on this thread.
+    fn give_back(&self, tell_now: bool) {
+        let done: Vec<usize> = lock(&self.state).done.drain(..).collect();
+        for header in done {
+            if tell_now {
+                self.tell(WOM_DONE, header);
+            } else {
+                self.send(WOM_DONE, header);
+            }
+        }
+    }
+}
+
+impl Notify for WaveOut {
+    fn notify(&self) {
+        self.give_back(true);
+    }
+}
+
+fn tell(callback: Callback, handle: usize, message: u32, parameter: usize) {
+    match callback {
+        Callback::Null => {}
+        Callback::Function { function, instance } => unsafe {
+            call_wave_function(function, handle, message, instance, parameter);
+        },
+        Callback::Event(event) => set_event(event),
+        Callback::Window(window) => post_message(window, message, handle, parameter),
+        Callback::Thread(thread) => post_thread_message(thread, message, handle, parameter),
     }
 }
 
@@ -3645,12 +3831,15 @@ unsafe fn finish_header(header: usize) {
 
 impl Source for WaveOut {
     fn render(&self, out: &mut [f32]) {
-        let mut done = Vec::new();
-        {
-            let mut state = lock(&self.state);
+        let finished = {
+            // A game thread is queueing or resetting: this time, play nothing.
+            let Some(mut state) = try_lock(&self.state) else {
+                return;
+            };
             if state.paused {
                 return;
             }
+            let mut finished = false;
             let block = self.format.block;
             let to_left = (state.volume & 0xFFFF) as f32 / 65535.0;
             let to_right = (state.volume >> 16) as f32 / 65535.0;
@@ -3668,7 +3857,8 @@ impl Source for WaveOut {
                     state.queue.pop_front();
                     state.offset = 0;
                     unsafe { finish_header(header) };
-                    done.push(header);
+                    state.done.push_back(header);
+                    finished = true;
                     continue;
                 }
                 let Some(pair) = pairs.next() else { break };
@@ -3678,9 +3868,10 @@ impl Source for WaveOut {
                 state.offset += block;
                 state.played += block as u64;
             }
-        }
-        for header in done {
-            self.post(WOM_DONE, header);
+            finished
+        };
+        if finished {
+            wake_jobs();
         }
     }
 }
@@ -3798,6 +3989,8 @@ unsafe extern "win64" fn waveOutOpen(
             paused: false,
             played: 0,
             volume: u32::MAX,
+            done: VecDeque::new(),
+            closed: false,
         }),
         device: device.clone(),
     });
@@ -3808,7 +4001,12 @@ unsafe extern "win64" fn waveOutOpen(
             return MMSYSERR_ALLOCATED;
         }
     };
-    output.start();
+    if !output.start() {
+        crate::log!("audio: can't start {} for waveOut", device.name);
+        return MMSYSERR_ALLOCATED;
+    }
+    let weak: Weak<WaveOut> = Arc::downgrade(&wave);
+    watch(weak);
     lock(&WAVE_OUTS).get_or_insert_with(HashMap::new).insert(
         handle,
         WaveEntry {
@@ -3830,15 +4028,23 @@ unsafe extern "win64" fn waveOutClose(handle: usize) -> u32 {
         let Some(entry) = waves.get(&handle) else {
             return MMSYSERR_INVALHANDLE;
         };
-        if !lock(&entry.wave.state).queue.is_empty() {
-            return WAVERR_STILLPLAYING;
+        {
+            // waveOutWrite checks this under the same lock, so nothing can
+            // be queued after the queue is found empty.
+            let mut state = lock(&entry.wave.state);
+            if !state.queue.is_empty() {
+                return WAVERR_STILLPLAYING;
+            }
+            state.closed = true;
         }
         waves.remove(&handle)
     };
     if let Some(entry) = entry {
         let wave = entry.wave.clone();
-        // Stops the output before the game hears it's closed.
+        // Stops the output before the game hears it's closed, and gives
+        // back the last headers first.
         drop(entry);
+        wave.give_back(false);
         wave.send(WOM_CLOSE, 0);
     }
     MMSYSERR_NOERROR
@@ -3882,6 +4088,9 @@ unsafe extern "win64" fn waveOutWrite(handle: usize, header: *mut u8, size: u32)
         return MMSYSERR_INVALPARAM;
     }
     let mut state = lock(&wave.state);
+    if state.closed {
+        return MMSYSERR_INVALHANDLE;
+    }
     let flags: u32 = get(header, HEADER_FLAGS);
     if flags & WHDR_PREPARED == 0 {
         return WAVERR_UNPREPARED;
@@ -3891,6 +4100,8 @@ unsafe extern "win64" fn waveOutWrite(handle: usize, header: *mut u8, size: u32)
     }
     set(header, HEADER_FLAGS, (flags & !WHDR_DONE) | WHDR_INQUEUE);
     state.queue.push_back(header as usize);
+    let queued = state.queue.len();
+    state.done.reserve(queued);
     MMSYSERR_NOERROR
 }
 
@@ -3915,17 +4126,18 @@ unsafe extern "win64" fn waveOutReset(handle: usize) -> u32 {
     let Some(wave) = wave_out(handle) else {
         return MMSYSERR_INVALHANDLE;
     };
-    let headers: Vec<usize> = {
+    {
+        // They go back after any that finished before, in order.
         let mut state = lock(&wave.state);
         state.offset = 0;
         state.played = 0;
         state.paused = false;
-        state.queue.drain(..).collect()
-    };
-    for header in headers {
-        finish_header(header);
-        wave.post(WOM_DONE, header);
+        while let Some(header) = state.queue.pop_front() {
+            finish_header(header);
+            state.done.push_back(header);
+        }
     }
+    wake_jobs();
     MMSYSERR_NOERROR
 }
 
