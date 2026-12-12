@@ -1593,6 +1593,18 @@ fn samples_textures_and_makes_mipmaps() {
 
 #[test]
 fn samplers_add_their_mip_bias() {
+    // Metal's samplers have a bias from macOS 26. Before that it's ignored.
+    let has_bias: bool = unsafe {
+        send!(
+            objc::class("MTLSamplerDescriptor"),
+            "instancesRespondToSelector:",
+            objc::selector("setLodBias:") => Id;
+            bool
+        )
+    };
+    if !has_bias {
+        return;
+    }
     let gfx = Gfx::new();
     unsafe {
         // A 4x4 texture whose mips are red, green and blue.
