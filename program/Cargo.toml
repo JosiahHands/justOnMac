@@ -58,5 +58,12 @@ path = "../tests/loader.rs"
 name = "kernel32"
 path = "../tests/kernel32.rs"
 
+# AppKit only works on the main thread, so this file runs its own tests.
+
+[[test]]
+name = "user32"
+path = "../tests/user32.rs"
+harness = false
+
 [profile.release]
 strip = true
