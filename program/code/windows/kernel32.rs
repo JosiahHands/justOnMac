@@ -7548,6 +7548,19 @@ pub fn get_env(name: &str) -> Option<String> {
 
 /// Sets or, with `None`, removes a Windows environment variable.
 pub fn set_env(name: &str, value: Option<&str>) {
+    // Mac Steam reads these with getenv, such as SteamAppId, so they have to
+    // be in the Mac environment too. Only these, because changing the Mac
+    // environment isn't safe while other threads read it.
+    if name.starts_with("Steam") {
+        // SAFETY: Steam's variables are set by the game's start-up code,
+        // before Steam's library reads them.
+        unsafe {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+    }
     let mut variables = lock(&ENVIRONMENT);
     let found = variables
         .iter()

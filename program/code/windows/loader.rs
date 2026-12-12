@@ -417,6 +417,7 @@ pub fn start(drives: Drives) {
             install_signal_handlers();
         }
         ensure_windows_thread();
+        super::connect();
     });
 }
 
@@ -984,7 +985,15 @@ fn load_dependency(name: &str, for_import: bool) -> Result<Arc<Module>, String> 
         return Ok(module);
     }
     let file = if has_path {
-        mac_name(name).filter(|path| path.is_file())
+        let file = mac_name(name).filter(|path| path.is_file());
+        // A Windows path to one of our own DLLs, such as Steam's
+        // steamclient64.dll, has no file behind it.
+        if file.is_none()
+            && let Some(module) = builtin_module(&key)
+        {
+            return Ok(module);
+        }
+        file
     } else {
         let folders = lock(&SEARCH_FOLDERS).clone();
         folders.iter().find_map(|folder| find_file(folder, &key))

@@ -157,6 +157,33 @@ macro_rules! variadic {
     };
 }
 
+/// Connects the parts that need each other. The loader runs this once, before
+/// any of the game's code.
+pub fn connect() {
+    // Swap chains draw into the Metal layer of the game's window.
+    d3d11::set_layer_provider(|hwnd| {
+        user32::metal_layer(hwnd).map_or(std::ptr::null_mut(), |layer| layer.cast())
+    });
+
+    // steam_api64.dll finds steamclient64.dll, and checks that Steam is
+    // open, through these registry values.
+    const REG_SZ: u32 = 1;
+    const REG_DWORD: u32 = 4;
+    for value in steam::registry() {
+        let (kind, data) = match value.data {
+            steam::RegistryData::Text(text) => (
+                REG_SZ,
+                text.encode_utf16()
+                    .chain([0])
+                    .flat_map(u16::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            ),
+            steam::RegistryData::Number(number) => (REG_DWORD, number.to_le_bytes().to_vec()),
+        };
+        kernel32::set_registry_value(value.key, value.name, kind, &data);
+    }
+}
+
 /// Where Windows paths point on this Mac. The loader sets this once at start.
 pub fn drives() -> &'static Drives {
     loader::drives()
