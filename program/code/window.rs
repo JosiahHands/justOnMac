@@ -2,27 +2,17 @@
 //! the result. It uses AppKit, which is part of macOS, so it needs no
 //! libraries. AppKit is written in Objective-C, so this calls it by name.
 
-use std::ffi::{CString, c_char, c_void};
-use std::mem::transmute;
+use std::ffi::c_void;
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use std::{panic, process, ptr, thread};
 
 use just_on_mac::Message;
-
-/// An Objective-C object, class or method name.
-type Id = *mut c_void;
-
-#[link(name = "objc")]
-unsafe extern "C" {
-    fn objc_getClass(name: *const c_char) -> Id;
-    fn objc_allocateClassPair(parent: Id, name: *const c_char, extra: usize) -> Id;
-    fn objc_registerClassPair(class: Id);
-    fn class_addMethod(class: Id, name: Id, method: *const c_void, types: *const c_char) -> bool;
-    fn sel_registerName(name: *const c_char) -> Id;
-    fn objc_msgSend();
-}
+use just_on_mac::objc::{
+    Id, class, class_addMethod, objc_allocateClassPair, objc_registerClassPair, selector, string,
+};
+use just_on_mac::send;
 
 #[link(name = "AppKit", kind = "framework")]
 unsafe extern "C" {
@@ -44,19 +34,6 @@ struct Rect(f64, f64, f64, f64);
 struct Insets(f64, f64, f64, f64);
 #[repr(C)]
 struct Range(usize, usize);
-
-/// Calls an Objective-C method. Each argument and the result need the exact
-/// types from Apple's documentation, because nothing else checks them.
-macro_rules! send {
-    ($object:expr, $name:expr $(, $argument:expr => $type:ty)*) => {
-        send!($object, $name $(, $argument => $type)*; Id)
-    };
-    ($object:expr, $name:expr $(, $argument:expr => $type:ty)*; $result:ty) => {{
-        let method: unsafe extern "C" fn(Id, Id $(, $type)*) -> $result =
-            transmute(objc_msgSend as *const ());
-        method($object, selector($name) $(, $argument)*)
-    }};
-}
 
 const WIDTH: f64 = 520.0;
 const MARGIN: f64 = 24.0;
@@ -359,24 +336,4 @@ unsafe fn set_width(view: Id, width: f64) {
         let rule = send!(anchor, "constraintEqualToConstant:", width => f64);
         send!(rule, "setActive:", true => bool; ());
     }
-}
-
-unsafe fn string(text: &str) -> Id {
-    unsafe {
-        let text = c_string(text);
-        send!(class("NSString"), "stringWithUTF8String:", text.as_ptr() => *const c_char)
-    }
-}
-
-unsafe fn class(name: &str) -> Id {
-    unsafe { objc_getClass(c_string(name).as_ptr()) }
-}
-
-unsafe fn selector(name: &str) -> Id {
-    unsafe { sel_registerName(c_string(name).as_ptr()) }
-}
-
-/// C marks the end of text with a NUL, so it can't contain any.
-fn c_string(text: &str) -> CString {
-    CString::new(text.replace('\0', "")).unwrap_or_default()
 }
