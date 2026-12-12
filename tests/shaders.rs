@@ -622,6 +622,17 @@ fn run_kernel(
     grid: [usize; 3],
     buffers: &[(Buffer, Vec<u32>)],
 ) -> BTreeMap<Buffer, Vec<u32>> {
+    run_kernel_with_textures(dxbc, grid, buffers, &[]).0
+}
+
+/// Also with R32Uint typed buffers at the texture slots `textures` lists,
+/// and returns what they hold afterwards too.
+fn run_kernel_with_textures(
+    dxbc: &[u8],
+    grid: [usize; 3],
+    buffers: &[(Buffer, Vec<u32>)],
+    textures: &[(u32, Vec<u32>)],
+) -> (BTreeMap<Buffer, Vec<u32>>, Vec<Vec<u32>>) {
     let translated = shaders::translate(dxbc).unwrap();
     if env::var_os("JUSTONMAC_SHOW_MSL").is_some() {
         eprintln!("{}", numbered(&translated.msl));
@@ -653,6 +664,21 @@ fn run_kernel(
             send!(encoder, "setBuffer:offset:atIndex:", buffer => Id, 0usize => usize, *slot as usize => usize; ());
             made.push((*kind, buffer, data.len()));
         }
+        let mut typed = Vec::new();
+        for (slot, data) in textures {
+            const R32_UINT: usize = 53;
+            let length = data.len() * 4;
+            let buffer = send!(device.0, "newBufferWithBytes:length:options:",
+                data.as_ptr() => *const u32, length => usize, 0usize => usize);
+            let descriptor = send!(class("MTLTextureDescriptor"), "textureBufferDescriptorWithPixelFormat:width:resourceOptions:usage:",
+                R32_UINT => usize, data.len() => usize, 0usize => usize, 3usize => usize);
+            let alignment = send!(device.0, "minimumLinearTextureAlignmentForPixelFormat:", R32_UINT => usize; usize);
+            let texture = send!(buffer, "newTextureWithDescriptor:offset:bytesPerRow:",
+                descriptor => Id, 0usize => usize, length.next_multiple_of(alignment) => usize);
+            assert!(!texture.is_null());
+            send!(encoder, "setTexture:atIndex:", texture => Id, *slot as usize => usize; ());
+            typed.push((buffer, texture, data.len()));
+        }
         let [x, y, z] = translated.threads.map(|n| n as usize);
         let grid = Size(grid[0], grid[1], grid[2]);
         send!(encoder, "dispatchThreads:threadsPerThreadgroup:", grid => Size, Size(x, y, z) => Size; ());
@@ -665,10 +691,17 @@ fn run_kernel(
             results.insert(kind, std::slice::from_raw_parts(contents, length).to_vec());
             send!(buffer, "release"; ());
         }
+        let mut contents = Vec::new();
+        for (buffer, texture, length) in typed {
+            let data = send!(buffer, "contents"; *const u32);
+            contents.push(std::slice::from_raw_parts(data, length).to_vec());
+            send!(texture, "release"; ());
+            send!(buffer, "release"; ());
+        }
         for object in [queue, pipeline, function, library] {
             send!(object, "release"; ());
         }
-        results
+        (results, contents)
     })
 }
 
@@ -858,8 +891,9 @@ fn instructions_compute_what_direct3d_does() {
 struct Region(usize, usize, usize, usize, usize, usize);
 
 /// Draws one triangle that covers a 4 × 4 target with a vertex and pixel
-/// shader, and returns the middle pixel of each of two RGBA32Float targets.
-fn draw(vertex: &[u8], pixel: &[u8], positions: &[[f32; 4]; 3]) -> [[f32; 4]; 2] {
+/// shader, and returns every pixel of each of two RGBA32Float targets, row
+/// by row.
+fn draw(vertex: &[u8], pixel: &[u8], positions: &[[f32; 4]; 3]) -> [[[f32; 4]; 16]; 2] {
     let vertex = shaders::translate(vertex).unwrap();
     let pixel = shaders::translate(pixel).unwrap();
     let device = device();
@@ -913,11 +947,11 @@ fn draw(vertex: &[u8], pixel: &[u8], positions: &[[f32; 4]; 3]) -> [[f32; 4]; 2]
         send!(encoder, "endEncoding"; ());
         send!(commands, "commit"; ());
         send!(commands, "waitUntilCompleted"; ());
-        let mut pixels = [[0f32; 4]; 2];
+        let mut pixels = [[[0f32; 4]; 16]; 2];
         for (number, texture) in targets.into_iter().enumerate() {
             send!(texture, "getBytes:bytesPerRow:fromRegion:mipmapLevel:",
-                pixels[number].as_mut_ptr() => *mut f32, 64usize => usize,
-                Region(2, 2, 0, 1, 1, 1) => Region, 0usize => usize; ());
+                pixels[number].as_mut_ptr() => *mut [f32; 4], 64usize => usize,
+                Region(0, 0, 0, 4, 4, 1) => Region, 0usize => usize; ());
             send!(texture, "release"; ());
         }
         for object in [
@@ -994,10 +1028,71 @@ fn values_pass_from_vertex_to_pixel_shaders_by_semantic() {
         [6.0, -2.0, 1.0, 2.0],
         [-2.0, 6.0, 1.0, 2.0],
     ];
-    let [color, position] = draw(&vertex, &pixel, &positions);
+    let [colors, positions] = draw(&vertex, &pixel, &positions);
+    // The pixel at (2, 2).
+    let (color, position) = (colors[10], positions[10]);
     assert_eq!(color, [0.25, 0.5, 0.75, 0.125]);
     // Direct3D's SV_Position has w, not 1 / w, and the pixel's center.
     assert_eq!(position, [2.0, 0.5, 2.5, 2.5]);
+}
+
+#[test]
+fn coarse_derivatives_have_one_value_for_each_quad() {
+    const INPUT: u32 = 1;
+    const OUTPUT: u32 = 2;
+    let vertex = container_with(
+        1,
+        &[("POSITION", 0, 0, 3, 0, 0xf)],
+        &[("SV_Position", 0, 1, 3, 0, 0xf)],
+        &[
+            ins(95, &[dst(INPUT, 0, "xyzw")]),
+            ins(103, &[dst(OUTPUT, 0, "xyzw"), vec![1]]),
+            ins(54, &[dst(OUTPUT, 0, "xyzw"), src(INPUT, 0, "xyzw")]),
+            ins(62, &[]),
+        ],
+    );
+    // Both targets get the derivatives of x * y: coarse, then fine.
+    let pixel = container_with(
+        0,
+        &[("SV_Position", 0, 1, 3, 0, 0xf)],
+        &[
+            ("SV_Target", 0, 0, 3, 0, 0xf),
+            ("SV_Target", 1, 0, 3, 1, 0xf),
+        ],
+        &[
+            ins(100 | 4 << 11, &[dst(INPUT, 0, "xy"), vec![1]]),
+            ins(101, &[dst(OUTPUT, 0, "xyzw")]),
+            ins(101, &[dst(OUTPUT, 1, "xyzw")]),
+            vec![104 | 2 << 24, 2],
+            ins(
+                56,
+                &[dst(TEMP, 0, "x"), one(INPUT, 0, "x"), one(INPUT, 0, "y")],
+            ),
+            ins(122, &[dst(TEMP, 1, "x"), one(TEMP, 0, "x")]),
+            ins(124, &[dst(TEMP, 1, "y"), one(TEMP, 0, "x")]),
+            ins(123, &[dst(TEMP, 1, "z"), one(TEMP, 0, "x")]),
+            ins(125, &[dst(TEMP, 1, "w"), one(TEMP, 0, "x")]),
+            ins(54, &[dst(OUTPUT, 0, "xyzw"), src(TEMP, 1, "xyzw")]),
+            ins(54, &[dst(OUTPUT, 1, "xyzw"), src(TEMP, 1, "xyzw")]),
+            ins(62, &[]),
+        ],
+    );
+    let positions = [
+        [-1.0, -1.0, 0.5, 1.0],
+        [3.0, -1.0, 0.5, 1.0],
+        [-1.0, 3.0, 0.5, 1.0],
+    ];
+    let [pixels, _] = draw(&vertex, &pixel, &positions);
+    for (at, &[coarse_x, coarse_y, fine_x, fine_y]) in pixels.iter().enumerate() {
+        let (x, y) = ((at % 4) as f32 + 0.5, (at / 4) as f32 + 0.5);
+        // The quad's top left pixel.
+        let (left, top) = ((at % 4 / 2 * 2) as f32 + 0.5, (at / 4 / 2 * 2) as f32 + 0.5);
+        assert_eq!(
+            [coarse_x, coarse_y, fine_x, fine_y],
+            [top, left, y, x],
+            "pixel ({x}, {y})"
+        );
+    }
 }
 
 /// A `StageParams` as the uints a buffer holds.
@@ -1366,10 +1461,79 @@ fn typed_buffers_skip_what_their_texture_starts_with() {
         "{:?}",
         translated.buffers
     );
-    for wanted in ["+ sizes[0])", "+ sizes[129])", "get_width() - sizes[0])"] {
+    for wanted in [
+        "d3d_buffer_index(2u, sizes[0], t0.get_width())",
+        "d3d_buffer_index(1u, sizes[129], u1.get_width())",
+        "get_width() - sizes[0])",
+    ] {
         assert!(msl.contains(wanted), "no {wanted} in\n{}", numbered(msl));
     }
     let library = compile(&device(), &translated)
         .unwrap_or_else(|error| panic!("{error}\n{}", numbered(msl)));
     unsafe { send!(library, "release"; ()) };
+}
+
+#[test]
+fn typed_buffer_elements_outside_the_view_miss_what_their_texture_starts_with() {
+    const RESOURCE: u32 = 7;
+    let far = 0xffff_ffff;
+    let program = vec![
+        // dcl_uav_raw u0, dcl_resource_buffer (uint) t0 and
+        // dcl_uav_typed_buffer (uint) u1
+        ins(157, &[vec![UAV << 12 | 1 << 20, 0]]),
+        ins(
+            88 | 1 << 11,
+            &[vec![RESOURCE << 12 | 1 << 20, 0], vec![0x4444]],
+        ),
+        ins(156 | 1 << 11, &[vec![UAV << 12 | 1 << 20, 1], vec![0x4444]]),
+        vec![104 | 2 << 24, 3],
+        vec![155 | 4 << 24, 1, 1, 1],
+        // Element -1, which plus the skipped element is the texture's first.
+        ins(
+            45,
+            &[
+                dst(TEMP, 0, "xyzw"),
+                imm4([far, 0, 0, 0]),
+                src(RESOURCE, 0, "xyzw"),
+            ],
+        ),
+        ins(
+            45,
+            &[
+                dst(TEMP, 1, "xyzw"),
+                imm4([1, 0, 0, 0]),
+                src(RESOURCE, 0, "xyzw"),
+            ],
+        ),
+        ins(
+            163,
+            &[
+                dst(TEMP, 2, "xyzw"),
+                imm4([far, 0, 0, 0]),
+                src(UAV, 1, "xyzw"),
+            ],
+        ),
+        ins(
+            164,
+            &[dst(UAV, 1, "xyzw"), imm4([far, 0, 0, 0]), imm4([99; 4])],
+        ),
+        ins(166, &[dst(UAV, 0, "x"), imm(0), one(TEMP, 0, "x")]),
+        ins(166, &[dst(UAV, 0, "x"), imm(4), one(TEMP, 1, "x")]),
+        ins(166, &[dst(UAV, 0, "x"), imm(8), one(TEMP, 2, "x")]),
+        ins(62, &[]),
+    ];
+    // Both views skip one element.
+    let mut sizes = vec![0; 256];
+    sizes[0] = 1;
+    sizes[128] = 16;
+    sizes[129] = 1;
+    let buffers = [(Buffer::Uav(0), vec![0; 4]), (Buffer::Sizes, sizes)];
+    let textures = [
+        (0, vec![7, 8, 9, 10]),
+        (shaders::UAVS + 1, vec![5, 6, 7, 8]),
+    ];
+    let (mut results, typed) =
+        run_kernel_with_textures(&container(5, &program), [1, 1, 1], &buffers, &textures);
+    assert_eq!(results.remove(&Buffer::Uav(0)).unwrap()[..3], [0, 9, 0]);
+    assert_eq!(typed[1], [5, 6, 7, 8]);
 }

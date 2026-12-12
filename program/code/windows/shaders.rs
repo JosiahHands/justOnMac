@@ -1083,6 +1083,20 @@ static inline uint d3d_msad(uint r, uint s, uint a) {
     }
     return a;
 }
+/// Coarse derivatives: one for the whole quad, from its top left pixel and
+/// the one right of or below it.
+template <typename T> static inline T d3d_coarse_x(T v) {
+    return quad_broadcast(v, ushort(1)) - quad_broadcast(v, ushort(0));
+}
+template <typename T> static inline T d3d_coarse_y(T v) {
+    return quad_broadcast(v, ushort(2)) - quad_broadcast(v, ushort(0));
+}
+/// A typed buffer's element `i` in a texture that starts `skip` elements
+/// before the view. Elements outside the view, even ones whose sum wraps
+/// into the texture's start, go past the texture's end.
+static inline uint d3d_buffer_index(uint i, uint skip, uint width) {
+    return i < width - min(skip, width) ? i + skip : width;
+}
 /// Direct3D rounds a texture array index and keeps it inside the array.
 static inline uint d3d_array(float a, uint size) { return min(uint(max(rint(a), 0.0f)), size - 1u); }
 constant char2 d3d_two[2] = {{4, 4}, {-4, -4}};
@@ -2835,11 +2849,15 @@ impl Generator<'_> {
             SQRT => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("sqrt({})", s[0])),
             RSQ => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("rsqrt({})", s[0])),
             RCP => self.each(ins, Ty::F, Ty::F, |s, t, _| format!("{t}(1.0f) / {}", s[0])),
-            DERIV_RTX | DERIV_RTX_COARSE | DERIV_RTX_FINE => {
-                self.each(ins, Ty::F, Ty::F, |s, _, _| format!("dfdx({})", s[0]))
+            // Metal's derivatives are fine ones, a value for each row or
+            // column of the quad. Coarse ones have one for the whole quad.
+            DERIV_RTX_FINE => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("dfdx({})", s[0])),
+            DERIV_RTY_FINE => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("dfdy({})", s[0])),
+            DERIV_RTX | DERIV_RTX_COARSE => {
+                self.each(ins, Ty::F, Ty::F, |s, _, _| format!("d3d_coarse_x({})", s[0]))
             }
-            DERIV_RTY | DERIV_RTY_COARSE | DERIV_RTY_FINE => {
-                self.each(ins, Ty::F, Ty::F, |s, _, _| format!("dfdy({})", s[0]))
+            DERIV_RTY | DERIV_RTY_COARSE => {
+                self.each(ins, Ty::F, Ty::F, |s, _, _| format!("d3d_coarse_y({})", s[0]))
             }
             EQ | NE | LT | GE | IEQ | INE | ILT | IGE | ULT | UGE => {
                 let (ty, operator) = match ins.opcode {
@@ -3299,7 +3317,7 @@ impl Generator<'_> {
         let name = Self::texture_name(&o[2]);
         let (mut coordinates, array) = self.coordinates(texture.dimension, &o[1], Ty::U)?;
         if let Some(skip) = self.buffer_skip(&o[2])? {
-            coordinates = format!("({coordinates} + {skip})");
+            coordinates = format!("d3d_buffer_index({coordinates}, {skip}, {name}.get_width())");
         }
         let mut arguments = Vec::new();
         if let Some(offset) = self.offset(ins, texture.dimension) {
@@ -3582,7 +3600,8 @@ impl Generator<'_> {
         let uav = self.texture(target)?;
         let (mut coordinates, array) = self.coordinates(uav.dimension, o, Ty::U)?;
         if let Some(skip) = self.buffer_skip(target)? {
-            coordinates = format!("({coordinates} + {skip})");
+            let name = Self::texture_name(target);
+            coordinates = format!("d3d_buffer_index({coordinates}, {skip}, {name}.get_width())");
         }
         Ok(match array {
             Some(array) => format!("{coordinates}, {array}"),
