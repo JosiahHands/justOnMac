@@ -18,6 +18,7 @@
 //! functions without catching what they throw.
 
 use std::ffi::c_void;
+use std::sync::Once;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{Lock, Shared, code, free, malloc, named, text, w_text, w_units};
@@ -136,11 +137,11 @@ static GLOBAL: Shared<Locimp> = Shared::new(Locimp {
 });
 
 fn global_locale() -> *mut Locimp {
-    unsafe {
-        let global = GLOBAL.get();
-        (*global).facet.vtable = LOCIMP_VTABLE.address();
-        global
-    }
+    static ONCE: Once = Once::new();
+    let global = GLOBAL.get();
+    // Other threads may be reading it, so it's written only once.
+    ONCE.call_once(|| unsafe { (*global).facet.vtable = LOCIMP_VTABLE.address() });
+    global
 }
 
 unsafe extern "win64" fn get_global_locale() -> *mut Locimp {
@@ -158,11 +159,13 @@ unsafe extern "win64" fn facet_incref(facet: *mut Facet) {
 /// caller to delete.
 unsafe extern "win64" fn facet_decref(facet: *mut Facet) -> *mut Facet {
     let references = &(*facet).references;
-    let _ = references.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+    // What the count was before is what tells whether this took the last:
+    // reading it again afterwards could see another thread's 0 too.
+    let before = references.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
         (n != 0 && n != FOREVER).then(|| n - 1)
     });
-    match references.load(Ordering::Acquire) {
-        0 => facet,
+    match before {
+        Ok(1) | Err(0) => facet,
         _ => std::ptr::null_mut(),
     }
 }

@@ -150,8 +150,16 @@ fn wait_until(mut done: impl FnMut() -> bool) {
 
 // ---- Winsock ----
 
+/// Keeps Winsock started for the whole test program, so a test's last
+/// WSACleanup doesn't close the other tests' sockets.
+fn keep_started() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| assert_eq!(unsafe { WSAStartup(0x0202, [0u8; 408].as_mut_ptr()) }, 0));
+}
+
 #[test]
 fn starts_winsock() {
+    keep_started();
     unsafe {
         let mut data = [0u8; 408];
         assert_eq!(WSAStartup(0x0202, data.as_mut_ptr()), 0);
@@ -174,6 +182,53 @@ fn starts_winsock() {
         WSASetLastError(10054);
         expect_error(10054);
     }
+}
+
+/// Run by [`the_last_cleanup_closes_sockets`] in a program of its own, as
+/// no other test can be using sockets.
+#[test]
+#[ignore]
+fn cleanup_alone() {
+    if std::env::var_os("JUSTONMAC_CLEANUP_ALONE").is_none() {
+        return;
+    }
+    unsafe {
+        let mut data = [0u8; 408];
+        assert_eq!(WSAStartup(0x0202, data.as_mut_ptr()), 0);
+        assert_eq!(WSAStartup(0x0202, data.as_mut_ptr()), 0);
+        let (server, _) = listener();
+        let mut host = [0u8; 1024];
+        let lookup =
+            WSAAsyncGetHostByName(1, 0x400, c"localhost".as_ptr(), host.as_mut_ptr(), 1024);
+        assert_ne!(lookup, 0);
+        assert_eq!(WSACleanup(), 0);
+        // Still started once.
+        let mut length = 4;
+        let mut value = 0u32;
+        assert_eq!(
+            getsockopt(server, 0xffff, 0x1007, (&raw mut value).cast(), &mut length),
+            0
+        );
+        assert_eq!(WSACleanup(), 0);
+        assert_eq!(
+            getsockopt(server, 0xffff, 0x1007, (&raw mut value).cast(), &mut length),
+            SOCKET_ERROR
+        );
+        // The lookup was dropped, so it's too late to cancel it.
+        assert_eq!(WSACancelAsyncRequest(lookup), SOCKET_ERROR);
+    }
+}
+
+#[test]
+fn the_last_cleanup_closes_sockets() {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "cleanup_alone", "--test-threads=1"])
+        .env("JUSTONMAC_CLEANUP_ALONE", "1")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("1 passed"), "{text}");
 }
 
 #[test]
@@ -474,6 +529,26 @@ fn connects_without_blocking() {
         assert_eq!(ready, 1);
         assert_eq!(write.sockets(), [client]);
         assert!(except.sockets().is_empty());
+        closesocket(client);
+        closesocket(server);
+    }
+}
+
+#[test]
+fn waits_for_exceptions_after_connecting() {
+    unsafe {
+        let (server, port) = listener();
+        let client = socket(2, 1, 0);
+        let mut on = 1u32;
+        assert_eq!(ioctlsocket(client, FIONBIO, &mut on), 0);
+        connect(client, v4(LOOPBACK, port).as_ptr(), 16);
+        // Connecting isn't an exception, so select waits it out.
+        let soon = [0i32, 300_000];
+        let mut except = FdSet::of(&[client]);
+        let start = Instant::now();
+        let ready = select(0, null_mut(), null_mut(), except.pointer(), soon.as_ptr());
+        assert_eq!(ready, 0);
+        assert!(start.elapsed() >= Duration::from_millis(250));
         closesocket(client);
         closesocket(server);
     }
@@ -890,6 +965,15 @@ fn respond(request: &Received) -> Vec<u8> {
             response
         }
         "/redirect" => reply("302 Found", "Location: /hello\r\n", b""),
+        // Answers late, or not at all.
+        "/slow" => {
+            thread::sleep(Duration::from_millis(1500));
+            reply("200 OK", "", b"late")
+        }
+        "/silent" => {
+            thread::sleep(Duration::from_secs(5));
+            Vec::new()
+        }
         _ => reply("404 Not Found", "", b"missing"),
     }
 }
@@ -1343,6 +1427,48 @@ fn gets_asynchronously_with_winhttp() {
         with_callbacks(1, |seen| *seen.statuses.last().unwrap()),
         0x800
     );
+}
+
+#[test]
+fn sends_without_waiting_for_the_response() {
+    let port = serve();
+    let (session, connect, request) = winhttp_request(port, "GET", "/slow", 0);
+    let start = Instant::now();
+    assert_eq!(
+        unsafe { WinHttpSendRequest(request, null(), 0, null(), 0, 0, 0) },
+        1
+    );
+    assert!(start.elapsed() < Duration::from_millis(1000));
+    assert_eq!(unsafe { WinHttpReceiveResponse(request, null_mut()) }, 1);
+    assert!(start.elapsed() >= Duration::from_millis(1400));
+    assert_eq!(winhttp_body(request, 64), b"late");
+    close_all([session, connect, request]);
+}
+
+#[test]
+fn closing_cancels_what_is_still_going() {
+    let port = serve();
+    // WINHTTP_FLAG_ASYNC
+    let session = unsafe { WinHttpOpen(null(), 0, null(), null(), 0x1000_0000) };
+    let connect = unsafe { WinHttpConnect(session, w("127.0.0.1").as_ptr(), port, 0) };
+    let path = w("/silent");
+    let request =
+        unsafe { WinHttpOpenRequest(connect, null(), path.as_ptr(), null(), null(), null(), 0) };
+    unsafe { WinHttpSetStatusCallback(request, callback as *const () as usize, u32::MAX, 0) };
+    let context = 10;
+    assert_eq!(
+        unsafe { WinHttpSendRequest(request, null(), 0, null(), 0, 0, context) },
+        1
+    );
+    // The callback asks for the response, which doesn't come.
+    wait_until(|| with_callbacks(context, |seen| seen.statuses.contains(&0x40_0000)));
+    close_all([session, connect, request]);
+    wait_until(|| with_callbacks(context, |seen| seen.closed));
+    with_callbacks(context, |seen| {
+        // API_RECEIVE_RESPONSE and ERROR_WINHTTP_OPERATION_CANCELLED
+        assert_eq!(seen.error, Some((1, 12017)));
+        assert_eq!(seen.statuses.last(), Some(&0x800));
+    });
 }
 
 #[test]
@@ -2010,6 +2136,59 @@ fn keeps_certificates_in_stores() {
             assert_eq!(CertFreeCertificateContext(context), 1);
         }
         assert_eq!(CertCloseStore(store, 0), 1);
+    }
+}
+
+#[test]
+fn ignores_only_the_certificate_problems_asked_for() {
+    // SECURITY_FLAG_IGNORE_UNKNOWN_CA, _CERT_CN_INVALID and _CERT_DATE_INVALID
+    const CA_FLAG: u32 = 0x100;
+    const NAME: u32 = 0x1000;
+    const DATE: u32 = 0x2000;
+    let (ca, leaf, old) = (hex(CA), hex(LEAF), hex(OLD_LEAF));
+    let current = [leaf.clone(), ca.clone()];
+    let expired = [old, ca];
+    for (ignore, host, chain, accepted) in [
+        (CA_FLAG, "test.example", &current, true),
+        // Ignoring the date doesn't ignore an untrusted CA or a wrong name.
+        (DATE, "test.example", &current, false),
+        (CA_FLAG | DATE, "other.example", &current, false),
+        (CA_FLAG | NAME, "other.example", &current, true),
+        (CA_FLAG, "test.example", &expired, false),
+        (CA_FLAG | DATE, "test.example", &expired, true),
+    ] {
+        assert_eq!(
+            accepts_server(ignore, host, chain),
+            accepted,
+            "{ignore:#x} {host}"
+        );
+    }
+    assert!(!accepts_server(CA_FLAG, "test.example", &[]));
+}
+
+#[test]
+fn stores_stay_open_for_their_certificates() {
+    unsafe {
+        let store = CertOpenStore(2, 0, 0, 0, null());
+        let mut leaf = null();
+        for (der, out) in [(hex(CA), null_mut()), (hex(LEAF), &raw mut leaf)] {
+            assert_eq!(
+                CertAddEncodedCertificateToStore(store, 1, der.as_ptr(), der.len() as u32, 4, out),
+                1
+            );
+        }
+        // CERT_CLOSE_STORE_CHECK_FLAG says the leaf keeps it open.
+        assert_eq!(CertCloseStore(store, 2), 0);
+        expect_error(0x8009_200F);
+        // The chain still finds the CA in the leaf's store.
+        let mut chain = null();
+        assert_eq!(
+            CertGetCertificateChain(0, leaf, null(), 0, null(), 0, null_mut(), &mut chain),
+            1
+        );
+        assert_eq!(CertFreeCertificateContext(leaf), 1);
+        assert_eq!(elements(chain).len(), 2);
+        CertFreeCertificateChain(chain);
     }
 }
 

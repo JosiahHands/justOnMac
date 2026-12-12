@@ -203,6 +203,8 @@ const IS_CONST: u32 = 1;
 const IS_VOLATILE: u32 = 2;
 const IS_REFERENCE: u32 = 8;
 const IS_SIMPLE_TYPE: u32 = 1;
+/// The type can only be caught by reference, not copied.
+const BY_REFERENCE_ONLY: u32 = 2;
 const HAS_VIRTUAL_BASE: u32 = 4;
 /// /EHs: the function only catches C++ exceptions.
 const SYNCHRONOUS: u32 = 1;
@@ -510,6 +512,9 @@ unsafe fn find_type(
         if throw.attributes & IS_VOLATILE != 0 && adjectives & IS_VOLATILE == 0 {
             continue;
         }
+        if (*found).properties & BY_REFERENCE_ONLY != 0 && adjectives & IS_REFERENCE == 0 {
+            continue;
+        }
         return Some(found);
     }
     None
@@ -679,9 +684,8 @@ unsafe extern "win64" fn throw_parameters(
     }
     let parameters = std::slice::from_raw_parts_mut(parameters, 4);
     parameters.copy_from_slice(&[MAGIC_VC6 as usize, object, throw_info, base]);
-    if object != 0 || throw_info != 0 {
-        THROWING.set(THROWING.get() + 1);
-    }
+    // `throw;` sends the handled exception on its way again too.
+    THROWING.set(THROWING.get() + 1);
     raise_exception()
 }
 
@@ -705,6 +709,12 @@ unsafe fn raise_exception() -> usize {
 /// Our exception objects. The first part is std::exception's layout; the
 /// string after it is empty, as std::logic_error's would be.
 const OBJECT_SIZE: usize = 56;
+/// std::exception's size, which std::bad_alloc and
+/// std::tr1::bad_function_call add nothing to.
+const EXCEPTION_SIZE: usize = 24;
+/// Which of the names below are std::logic_error or derive from it, so have
+/// the string.
+const HAS_STRING: [bool; 6] = [false, false, true, true, true, false];
 
 /// Builds a standard exception in `object` and its exception parameters.
 /// Returns RaiseException.
@@ -758,19 +768,28 @@ unsafe fn build_standard_types(types: *mut StandardTypes) {
     // assembly's numbering.
     const LISTS: [&[usize]; 4] = [&[1, 0], &[3, 2, 0], &[4, 2, 0], &[5, 0]];
     let copy = standard_copy as *const () as usize;
+    let copy_exception = exception_copy as *const () as usize;
     let destructor = exception_drop as *const () as usize;
-    let base = (types as usize).min(copy).min(destructor);
+    let base = (types as usize)
+        .min(copy)
+        .min(copy_exception)
+        .min(destructor);
     let rva = |address: usize| u32::try_from(address - base).expect("our code is under 4 GB");
     let types = &mut *types;
     for (i, name) in NAMES.iter().enumerate() {
         types.names[i][16..16 + name.len()].copy_from_slice(name);
+        // A catch by value has room for just the type it names.
+        let (size, copy) = match HAS_STRING[i] {
+            true => (OBJECT_SIZE, copy),
+            false => (EXCEPTION_SIZE, copy_exception),
+        };
         types.types[i] = CatchableType {
             properties: 0,
             type_descriptor: rva(types.names[i].as_ptr() as usize),
             this_offset: 0,
             vbase_offset: -1,
             vbase_index: 0,
-            size: OBJECT_SIZE as i32,
+            size: size as i32,
             copy: rva(copy),
         };
     }
@@ -813,6 +832,8 @@ struct Exception {
     what: *const u8,
     owned: bool,
 }
+
+const _: () = assert!(size_of::<Exception>() == EXCEPTION_SIZE);
 
 unsafe extern "win64" fn exception_new(this: *mut Exception) -> *mut Exception {
     this.write(Exception {
@@ -988,6 +1009,10 @@ unsafe extern "win64" fn c_specific_handler(
                 return CONTINUE_EXECUTION;
             }
             if value > 0 {
+                // A C++ exception that `__except` takes is caught too.
+                if (*record).is_cxx() {
+                    THROWING.set((THROWING.get() - 1).max(0));
+                }
                 let target = base + scope.target as usize;
                 let code = (*record).code as usize;
                 unwind_with_context(frame, target, record, code, dispatch);

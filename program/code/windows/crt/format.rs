@@ -222,15 +222,18 @@ pub(super) unsafe fn printf<U: Unit>(format: *const U, args: &mut Args) -> Vec<U
             }
             'c' | 'C' => {
                 let value = args.next() as u32;
-                let text = if wide_argument(size, conversion, U::WIDE) {
-                    char::from_u32(value & 0xffff)
-                        .unwrap_or('\u{fffd}')
-                        .to_string()
-                } else {
-                    super::text(&[value as u8])
-                };
+                let wide = wide_argument(size, conversion, U::WIDE);
                 let mut body = Vec::new();
-                push_text(&mut body, &text);
+                match (wide, U::WIDE) {
+                    // The same kind of character goes in as it is.
+                    (true, true) => body.push(U::from_u32(value & 0xffff)),
+                    (false, false) => body.push(U::from_u32(value & 0xff)),
+                    (true, false) => {
+                        let text = char::from_u32(value & 0xffff).unwrap_or('\u{fffd}');
+                        push_text(&mut body, &text.to_string());
+                    }
+                    (false, true) => push_text(&mut body, &super::text(&[value as u8])),
+                }
                 pad_units(&mut out, &spec, &body);
             }
             's' | 'S' => {
