@@ -6916,17 +6916,18 @@ unsafe fn make_pipeline(
         if let Some(t) = tessellation.filter(|_| key.mode == PIPE_DOMAIN) {
             // Direct3D numbers partitioning integer, pow2, fractional odd,
             // fractional even, and Metal pow2, integer, odd, even.
-            let (partition, most) = match t.partitioning {
-                2 => (0u64, 64.0),
-                3 => (2, 63.0),
-                4 => (3, 64.0),
-                _ => (1, 64.0),
+            let partition = match t.partitioning {
+                2 => 0u64,
+                3 => 2,
+                4 => 3,
+                _ => 1,
             };
-            let most = (t.max_factor.max(1.0) as f64).min(most);
+            // Metal wants a power of two for pow2 and an even number for the
+            // others, even fractional odd, which then stops one below it.
+            let most = (t.max_factor.max(1.0).min(64.0)).ceil() as u32;
             let most = match partition {
-                0 => (most as u32).next_power_of_two().min(64),
-                2 => (most as u32) | 1,
-                _ => (most as u32).next_multiple_of(2),
+                0 => most.next_power_of_two(),
+                _ => most.next_multiple_of(2),
             };
             msg!(desc, "setTessellationPartitionMode:", partition => u64; ());
             msg!(desc, "setMaxTessellationFactor:", most as usize => usize; ());
