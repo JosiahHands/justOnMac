@@ -3,10 +3,11 @@
 Sets up the Steam version of Just Cause 3 to run on Apple Silicon Macs with
 macOS 26 or later. Then just press **Play** in Steam.
 
-**New in v0.4.0:** on our M5 Pro, the game starts in about 3.6 seconds
-instead of 10, closes about 2.5 seconds after you quit instead of 33, and its
-1% low FPS in a big battle rose from about 65 to over 100. See the
-[release notes](https://github.com/JosiahHands/justOnMac/releases/latest).
+**New in v0.5.0:** justOnMac is one program that contains only our own code.
+It no longer uses other people's libraries or runs other programs, except
+Bridgeplay and Wine, which run the game. v0.4.0 made the game start in about
+3.6 seconds instead of 10 and raised its 1% low FPS in a big battle to over
+100. See the [release notes](https://github.com/JosiahHands/justOnMac/releases/latest).
 
 ## Install
 
@@ -135,8 +136,8 @@ or push a `vX.X.X` tag.
 
 ## License
 
-[MIT](LICENSE). Notices for included code are in
-[licenses.html](program/licenses.html) and shown by `justOnMac --licenses`.
+[MIT](LICENSE). justOnMac includes Rust's standard library, whose notices are
+in [licenses.html](program/licenses.html) and shown by `justOnMac --licenses`.
 Bridgeplay, Wine, Apple's software, Steam and the game have their own licenses
 and aren't included.
 

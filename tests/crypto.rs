@@ -406,14 +406,16 @@ fn accepts_what_ed25519_compact_accepts_for_mixed_order_points() {
     }
 }
 
-const ZIPS: &str = "/private/tmp/claude-501/-Users-josiahhands-projects-justOnMac/f385eb71-372f-435d-8b70-451cdf2836d9/scratchpad/zips";
+#[path = "real_downloads.rs"]
+mod real_downloads;
+use real_downloads::real_download;
 
 /// Checks a real download of Apple's graphics the way check_download does.
 #[test]
-#[ignore = "needs graphics.zip and graphics.zip.sig in ZIPS; run with --release --ignored"]
+#[ignore = "downloads Apple's graphics; run with --release --ignored to check the time"]
 fn checks_the_real_graphics_download() {
-    let data = std::fs::read(format!("{ZIPS}/graphics.zip")).unwrap();
-    let text = std::fs::read_to_string(format!("{ZIPS}/graphics.zip.sig")).unwrap();
+    let data = std::fs::read(real_download("graphics.zip")).unwrap();
+    let text = std::fs::read_to_string(real_download("graphics.zip.sig")).unwrap();
     let [signature, size] = text.split_whitespace().collect::<Vec<_>>()[..] else {
         panic!("{text:?}");
     };
@@ -437,9 +439,9 @@ fn checks_the_real_graphics_download() {
 
 /// Checks a real download of Bridgeplay against the checksum in lib.rs.
 #[test]
-#[ignore = "needs Bridgeplay.zip in ZIPS; run with --release --ignored"]
+#[ignore = "downloads Bridgeplay; run with --release --ignored to check the time"]
 fn checksums_the_real_bridgeplay_download() {
-    let data = std::fs::read(format!("{ZIPS}/Bridgeplay.zip")).unwrap();
+    let data = std::fs::read(real_download("Bridgeplay.zip")).unwrap();
     let start = std::time::Instant::now();
     let checksum = sha256_hex(&data);
     println!("Checksummed {} bytes in {:?}", data.len(), start.elapsed());

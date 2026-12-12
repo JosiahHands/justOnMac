@@ -15,8 +15,9 @@ use std::{env, fs};
 
 use just_on_mac::unzip::unzip;
 
-/// The real downloads, for the ignored tests.
-const DOWNLOADS: &str = "/private/tmp/claude-501/-Users-josiahhands-projects-justOnMac/f385eb71-372f-435d-8b70-451cdf2836d9/scratchpad/zips";
+#[path = "real_downloads.rs"]
+mod real_downloads;
+use real_downloads::real_download;
 
 /// A temporary folder. Deleted when dropped.
 struct Temp(PathBuf);
@@ -1267,18 +1268,6 @@ fn refuses_damaged_deflate_data() {
 // ---------------------------------------------------------------------------
 // The real downloads
 
-fn download(name: &str) -> PathBuf {
-    let folder =
-        env::var_os("JUST_ON_MAC_ZIPS").map_or_else(|| PathBuf::from(DOWNLOADS), PathBuf::from);
-    let zip = folder.join(name);
-    assert!(
-        zip.exists(),
-        "Put {name} in {}, or set JUST_ON_MAC_ZIPS to its folder",
-        folder.display()
-    );
-    zip
-}
-
 fn assert_signed(path: &Path, requirement: &[&str]) {
     let output = Command::new("/usr/bin/codesign")
         .args(["--verify", "--deep", "--strict"])
@@ -1296,9 +1285,9 @@ fn assert_signed(path: &Path, requirement: &[&str]) {
 
 /// Run in a release build to check the time: cargo test --release -- --ignored
 #[test]
-#[ignore = "needs the real Bridgeplay.zip"]
+#[ignore = "downloads Bridgeplay"]
 fn unzips_the_real_bridgeplay_like_ditto() {
-    let zip = download("Bridgeplay.zip");
+    let zip = real_download("Bridgeplay.zip");
     let (ours, ditto) = unzip_like_ditto(&zip);
     println!("Bridgeplay.zip: {ours:?}, ditto took {ditto:?}");
     if cfg!(not(debug_assertions)) {
@@ -1314,9 +1303,9 @@ fn unzips_the_real_bridgeplay_like_ditto() {
 }
 
 #[test]
-#[ignore = "needs the real graphics.zip"]
+#[ignore = "downloads Apple's graphics"]
 fn unzips_the_real_graphics_like_ditto() {
-    let zip = download("graphics.zip");
+    let zip = real_download("graphics.zip");
     let (ours, ditto) = unzip_like_ditto(&zip);
     println!("graphics.zip: {ours:?}, ditto took {ditto:?}");
 
