@@ -9,6 +9,7 @@ pub mod launcher;
 pub mod mac;
 pub mod objc;
 pub mod unzip;
+pub mod windows;
 
 use std::ffi::{CString, c_char, c_int};
 use std::fmt::Display;
