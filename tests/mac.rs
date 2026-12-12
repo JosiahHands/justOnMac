@@ -312,21 +312,11 @@ fn opens_a_link_with_an_app_like_open() {
         .is_ok_and(|log| log == "opened\nopened\n")));
 }
 
-/// These would make `open` show a macOS dialog, so only our version is
-/// checked. It doesn't show one.
+/// Only text that isn't a link is checked. An unknown scheme or a missing app
+/// can still make macOS show a dialog on the screen of whoever runs the tests,
+/// even though `open_url` asks it not to.
 #[test]
-fn fails_to_open_what_open_fails_to_open() {
-    let folder = Folder::new();
-    let missing = folder.0.join("Missing.app");
-    let note = folder.0.join("note.txt");
-    fs::write(&note, "hi").unwrap();
-    let link = format!("file://{}", text(&note));
-    let unknown = "justonmac-no-such-scheme://test";
-
-    let error = mac::open_url(unknown, None, true).unwrap_err();
-    assert!(!error.is_empty());
-    assert!(mac::open_url(&link, Some(&missing), true).is_err());
-
+fn fails_to_open_what_isnt_a_link() {
     assert!(mac::open_url("not a link", None, true).is_err());
 }
 
