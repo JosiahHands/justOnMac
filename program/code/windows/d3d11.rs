@@ -40,9 +40,9 @@
 //! explains, a draw with them runs the vertex shader into a buffer (in a
 //! render pass that draws nothing), then the hull or geometry shader as a
 //! compute kernel, then draws with Metal's tessellator and the domain shader,
-//! or draws what the geometry shader wrote. Stream output, indirect draws
-//! through those stages, and a geometry shader after tessellation aren't
-//! supported; those are logged once each.
+//! or draws what the geometry shader wrote, reading an indirect draw's
+//! arguments on the CPU first. Stream output and a geometry shader after
+//! tessellation aren't supported; those are logged once each.
 
 #![allow(
     unsafe_op_in_unsafe_fn,
@@ -6785,6 +6785,15 @@ impl Exec {
             return;
         };
         if gs.is_some() || hs.is_some() || ds.is_some() {
+            let draw = match draw {
+                Draw::Indirect { offset, indexed } => {
+                    match indirect.and_then(|args| self.read_indirect(args, offset, indexed)) {
+                        Some(draw) => draw,
+                        None => return,
+                    }
+                }
+                draw => draw,
+            };
             self.draw_staged(state, draw, &vs, gs, hs, ds, ps);
             return;
         }
@@ -6911,6 +6920,38 @@ impl Exec {
     /// Metal lacks. As the top of shaders.rs explains, the vertex shader
     /// writes its vertices to a buffer, a compute kernel runs the hull or
     /// geometry shader on them, and then Metal draws what that made.
+    /// Reads an indirect draw's arguments, for the stages Metal draws in
+    /// steps, which need them on the CPU. Waits if the GPU may be writing
+    /// them.
+    unsafe fn read_indirect(&mut self, args: &Resource, offset: u32, indexed: bool) -> Option<Draw> {
+        let Kind::Buffer(memory) = &args.kind else {
+            return None;
+        };
+        let size = if indexed { 20 } else { 16 };
+        if offset as usize + size > args.desc.width as usize {
+            return None;
+        }
+        self.wait_for(args, true);
+        let data = lock(memory).data.add(offset as usize).cast::<u32>();
+        let word = |i: usize| ptr::read_unaligned(data.add(i));
+        Some(if indexed {
+            Draw::Indexed {
+                count: word(0),
+                instances: word(1),
+                start: word(2),
+                base: word(3) as i32,
+                first_instance: word(4),
+            }
+        } else {
+            Draw::Plain {
+                count: word(0),
+                instances: word(1),
+                start: word(2),
+                first_instance: word(3),
+            }
+        })
+    }
+
     unsafe fn draw_staged(
         &mut self,
         state: &State,
@@ -6935,12 +6976,7 @@ impl Exec {
                 instances,
                 first_instance,
             } => (count, start, base, instances, first_instance, true),
-            Draw::Indirect { .. } => {
-                log_once(
-                    "indirect draws with hull, domain or geometry shaders aren't supported, so they're skipped",
-                );
-                return;
-            }
+            Draw::Indirect { .. } => return,
         };
         if count == 0 || instances == 0 {
             return;

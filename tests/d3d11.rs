@@ -74,6 +74,7 @@ const CTX_PS_SET_SAMPLERS: usize = 10;
 const CTX_VS_SET_SHADER: usize = 11;
 const CTX_DRAW_INDEXED: usize = 12;
 const CTX_DRAW: usize = 13;
+const CTX_DRAW_INDEXED_INSTANCED_INDIRECT: usize = 39;
 const CTX_MAP: usize = 14;
 const CTX_UNMAP: usize = 15;
 const CTX_PS_SET_CONSTANT_BUFFERS: usize = 16;
@@ -1805,13 +1806,32 @@ fn geometry_shaders_draw_what_they_emit() {
         let pixels = gfx.read(texture, 8, 8, RGBA8, 4);
         assert_eq!(pixel(&pixels, 8, 1, 1), [255, 0, 0, 255]);
         assert_eq!(pixel(&pixels, 8, 6, 6), [0, 0, 0, 0]);
+        // The same draw with its arguments in a buffer.
+        let black = [0.0f32; 4];
+        call!(gfx.context, CTX_CLEAR_RENDER_TARGET_VIEW, rtv => P, &black => *const [f32; 4]; ());
+        let arguments: [u32; 6] = [0, 6, 1, 0, 1, 0];
+        let args = gfx.buffer_desc(
+            BufferDesc {
+                ByteWidth: 24,
+                Usage: USAGE_DEFAULT,
+                BindFlags: 0,
+                CPUAccessFlags: 0,
+                MiscFlags: 0x10, // DRAWINDIRECT_ARGS
+                StructureByteStride: 0,
+            },
+            bytes_of(&arguments),
+        );
+        call!(gfx.context, CTX_DRAW_INDEXED_INSTANCED_INDIRECT, args => P, 4u32 => u32; ());
+        let pixels = gfx.read(texture, 8, 8, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 8, 1, 1), [255, 0, 0, 255]);
+        assert_eq!(pixel(&pixels, 8, 6, 6), [0, 0, 0, 0]);
         // Without the geometry shader, both triangles are drawn as they are.
         call!(gfx.context, CTX_GS_SET_SHADER, null_mut::<c_void>() => P, null::<P>() => *const P, 0u32 => u32; ());
         call!(gfx.context, CTX_DRAW_INDEXED, 6u32 => u32, 0u32 => u32, 1i32 => i32; ());
         let pixels = gfx.read(texture, 8, 8, RGBA8, 4);
         assert_eq!(pixel(&pixels, 8, 1, 1), [0, 0, 255, 255]);
         assert_eq!(pixel(&pixels, 8, 6, 6), [0, 0, 255, 255]);
-        objects.extend([ib, gs, ps, rtv, texture]);
+        objects.extend([args, ib, gs, ps, rtv, texture]);
         for object in objects {
             release(object);
         }
