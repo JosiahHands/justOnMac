@@ -20,8 +20,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::objc::{
-    Id, autoreleasing, class, class_addIvar, class_addMethod, ivar, objc_allocateClassPair,
-    objc_registerClassPair, rust_string, selector, string,
+    Id, autoreleasepool, class, class_addIvar, class_addMethod, ivar, objc_allocateClassPair,
+    objc_registerClassPair, selector, string, to_string,
 };
 use crate::{call_block, send};
 
@@ -107,7 +107,7 @@ pub fn download(
     // SAFETY: each call uses the types in Apple's documentation, and every
     // object made here is released before returning.
     unsafe {
-        autoreleasing(|| {
+        autoreleasepool(|| {
             let Some(task) = start_task(url, &shared) else {
                 return Err(Failure::GiveUp(format!(
                     "{url} was not downloaded, because it isn't a valid address."
@@ -234,7 +234,7 @@ unsafe fn set_headers(request: Id, start: u64) {
 
 unsafe fn is_https(address: Id) -> bool {
     unsafe {
-        rust_string(send!(address, "scheme"))
+        to_string(send!(address, "scheme"))
             .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https"))
     }
 }
@@ -370,7 +370,7 @@ extern "C" fn redirecting(delegate: Id, _: Id, _: Id, task: Id, _: Id, request: 
         };
         let address = send!(request, "URL");
         if address.is_null() || !is_https(address) {
-            let to = rust_string(send!(address, "absoluteString")).unwrap_or_default();
+            let to = to_string(send!(address, "absoluteString")).unwrap_or_default();
             lock(&shared.state).fail(Failure::GiveUp(format!(
                 "The download was not finished, because it was redirected to {to}, \
                  which doesn't use HTTPS."
@@ -416,7 +416,7 @@ unsafe fn check_response(state: &mut State, response: Id) -> Result<(), Failure>
             ));
         }
         let status: isize = send!(response, "statusCode"; isize);
-        let range = rust_string(send!(
+        let range = to_string(send!(
             response,
             "valueForHTTPHeaderField:",
             string("Content-Range") => Id
@@ -456,7 +456,7 @@ unsafe fn check_response(state: &mut State, response: Id) -> Result<(), Failure>
                 )));
             }
             _ => {
-                let address = rust_string(send!(address, "absoluteString")).unwrap_or_default();
+                let address = to_string(send!(address, "absoluteString")).unwrap_or_default();
                 return Err(Failure::GiveUp(format!(
                     "{address} could not be downloaded (HTTP {status})."
                 )));
@@ -547,8 +547,8 @@ extern "C" fn completed(delegate: Id, _: Id, _: Id, _: Id, error: Id) {
 unsafe fn error_failure(error: Id) -> Failure {
     unsafe {
         let code: isize = send!(error, "code"; isize);
-        let domain = rust_string(send!(error, "domain")).unwrap_or_default();
-        let description = rust_string(send!(error, "localizedDescription")).unwrap_or_default();
+        let domain = to_string(send!(error, "domain")).unwrap_or_default();
+        let description = to_string(send!(error, "localizedDescription")).unwrap_or_default();
         let message = format!("The download failed: {description}");
         match code {
             // Bad addresses, too many redirects, blocked by macOS, and
