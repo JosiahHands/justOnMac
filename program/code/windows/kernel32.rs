@@ -1166,6 +1166,13 @@ pub mod handles {
     /// or `WAIT_FAILED` for a handle that isn't valid. Objects that can't be
     /// waited for, such as files, are always ready.
     pub fn wait(handles: &[usize], all: bool, timeout_ms: u32) -> u32 {
+        // One handle, the usual case, needs no list.
+        if let [handle] = handles {
+            return match get(*handle) {
+                Some(object) => wait_objects(std::slice::from_ref(&object), all, timeout_ms),
+                None => WAIT_FAILED,
+            };
+        }
         let objects: Option<Vec<_>> = handles.iter().map(|&handle| get(handle)).collect();
         match objects {
             Some(objects) => wait_objects(&objects, all, timeout_ms),
@@ -1458,14 +1465,16 @@ pub mod handles {
                 .waitable()
                 .is_none_or(|w| w.with(locked, |signal| signal.ready(me, now)))
         };
-        let chosen: Vec<usize> = match all {
-            true if (0..objects.len()).all(|i| ready(&i)) => (0..objects.len()).collect(),
+        // A range rather than a list, as this runs with `SIGNALS` locked.
+        let chosen = match all {
+            true if (0..objects.len()).all(|i| ready(&i)) => 0..objects.len(),
             true => return None,
-            false => vec![(0..objects.len()).find(ready)?],
+            false => (0..objects.len()).find(ready).map(|i| i..i + 1)?,
         };
+        let first = chosen.start;
         let mut owned = Vec::new();
         let mut abandoned = None;
-        for &i in &chosen {
+        for i in chosen {
             let Some(waitable) = objects[i].waitable() else {
                 continue;
             };
@@ -1480,7 +1489,7 @@ pub mod handles {
         let result = match abandoned {
             Some(i) => WAIT_ABANDONED_0 + i as u32,
             None if all => WAIT_OBJECT_0,
-            None => WAIT_OBJECT_0 + chosen[0] as u32,
+            None => WAIT_OBJECT_0 + first as u32,
         };
         Some((result, owned))
     }
@@ -1558,8 +1567,7 @@ pub mod handles {
 
     /// Waits for objects, like [`wait`].
     pub fn wait_objects(objects: &[Arc<dyn Object>], all: bool, timeout_ms: u32) -> u32 {
-        let waitables: Vec<Option<&Waitable>> =
-            objects.iter().map(|object| object.waitable()).collect();
+        let waitables = || objects.iter().filter_map(|object| object.waitable());
         let me = thread_key();
         let start = Instant::now();
         let deadline =
@@ -1588,14 +1596,12 @@ pub mod handles {
                         done: None,
                     })
                 });
-                for waitable in waitables.iter().flatten() {
+                for waitable in waitables() {
                     waitable.waiters(&locked, |waiters| waiters.push(waiter.clone()));
                 }
                 registered = true;
             }
-            let timer = waitables
-                .iter()
-                .flatten()
+            let timer = waitables()
                 .filter_map(|waitable| waitable.with(&locked, |signal| signal.due()))
                 .min();
             let wake = [deadline, timer].into_iter().flatten().min();
@@ -1613,7 +1619,7 @@ pub mod handles {
         };
         if registered {
             waiter.wait(&locked, |wait| *wait = None);
-            for waitable in waitables.iter().flatten() {
+            for waitable in waitables() {
                 waitable.waiters(&locked, |waiters| {
                     // In order, so the waits that started first stay first.
                     if let Some(i) = waiters.iter().position(|w| Arc::ptr_eq(w, &waiter)) {

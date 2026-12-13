@@ -571,6 +571,21 @@ static FRAME_WAIT_NS: AtomicU64 = AtomicU64::new(0);
 /// Present, in nanoseconds. Command buffers that overlap count once.
 static FRAME_GPU_NS: AtomicU64 = AtomicU64::new(0);
 
+/// How many draws to encode before sending them at the next pass.
+/// How many draws go to the GPU together, at most, before the next pass:
+/// `JUSTONMAC_D3D11_FLUSH_DRAWS`, or 100. Sending them as they're encoded
+/// lets the GPU work on a frame while the rest is encoded, rather than
+/// after.
+fn flush_draws() -> u32 {
+    static DRAWS: OnceLock<u32> = OnceLock::new();
+    *DRAWS.get_or_init(|| {
+        std::env::var("JUSTONMAC_D3D11_FLUSH_DRAWS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(100)
+    })
+}
+
 thread_local! {
     /// Whether this is a background compile thread, whose waits don't
     /// hold up a frame.
@@ -6927,6 +6942,8 @@ struct Exec {
     /// Buffers to keep until the command buffer is sent, which then keeps
     /// them itself.
     keep: Vec<Mtl>,
+    /// Draws since the commands were last sent.
+    unsent_draws: u32,
     /// A command buffer sent just before `commands`, and its blit encoder,
     /// for uploads to resources that `commands` doesn't use yet. Doing them
     /// there doesn't end the render pass.
@@ -7141,6 +7158,7 @@ impl Exec {
             uploads: Ring::new(MTL_RESOURCE_SHARED),
             scratch: Ring::new(MTL_RESOURCE_PRIVATE),
             keep: Vec::new(),
+            unsent_draws: 0,
             early: None,
             sides: Default::default(),
             last_targets: None,
@@ -7349,6 +7367,7 @@ impl Exec {
             self.gpu.sent.store(serial, Release);
             self.serial += 1;
         }
+        self.unsent_draws = 0;
         self.keep.clear();
         self.uploads.retired.clear();
         self.scratch.retired.clear();
@@ -7507,6 +7526,11 @@ impl Exec {
             .partition(|c| targets.contains(&c.target));
         self.clears = others;
         self.flush_clears();
+        // Sends what's encoded every so many draws, between passes, so the
+        // GPU starts on a frame while the rest is encoded.
+        if self.unsent_draws >= flush_draws() {
+            self.flush();
+        }
         for view in state.rtvs.iter().flatten().chain(state.dsv.iter()) {
             self.mark(&view.resource);
             self.wrote(&view.resource);
@@ -8106,6 +8130,7 @@ impl Exec {
 
     unsafe fn draw(&mut self, state: &State, draw: Draw, indirect: Option<&Ref<Resource>>) {
         FRAME_DRAWS.fetch_add(1, Relaxed);
+        self.unsent_draws += 1;
         let Some(vs) = state.stages[VS].shader.as_ref().and_then(|s| s.code()) else {
             return;
         };
@@ -10494,6 +10519,23 @@ impl Context {
         self.run(move |imm| change(&mut imm.st));
     }
 
+    /// Like `set`, but does nothing when `same` finds the game's copy
+    /// already as asked, as games often set what's already set.
+    fn set_unless(
+        &self,
+        same: impl FnOnce(&State) -> bool,
+        change: impl Fn(&mut State) + Send + Sync + 'static,
+    ) {
+        if self.worker.is_some() {
+            let mut shadow = lock(&self.shadow);
+            if same(&shadow) {
+                return;
+            }
+            change(&mut shadow);
+        }
+        self.run(move |imm| change(&mut imm.st));
+    }
+
     /// The bindings as the game has set them, for getters, which then
     /// don't wait for the encoding thread.
     fn bindings(&self) -> Bindings<'_> {
@@ -10642,6 +10684,31 @@ unsafe fn set_slots<T>(slots: &mut [Option<Ref<T>>], start: u32, list: &[Option<
     }
 }
 
+/// Whether the slots already hold the game's list, each item as `want`
+/// would bind it. Slots past the end are ignored, as setting them is.
+unsafe fn same_slots<T>(
+    slots: &[Option<Ref<T>>],
+    start: u32,
+    count: u32,
+    list: *const *mut T,
+    want: impl Fn(*mut T) -> *mut T,
+) -> bool {
+    (0..count as usize).all(|i| {
+        let item = if list.is_null() {
+            null_mut()
+        } else {
+            want(*list.add(i))
+        };
+        slots
+            .get(start as usize + i)
+            .is_none_or(|slot| slot.as_ref().map_or(null_mut(), Ref::ptr) == item)
+    })
+}
+
+fn ptr_of<T>(item: &Option<Ref<T>>) -> *mut T {
+    item.as_ref().map_or(null_mut(), Ref::ptr)
+}
+
 unsafe fn get_slots<T>(slots: &[Option<Ref<T>>], start: u32, count: u32, out: *mut *mut T) {
     if out.is_null() {
         return;
@@ -10668,8 +10735,11 @@ unsafe extern "win64" fn set_cbs<const S: usize>(
     if set_now(&*this, start, count, list, set) {
         return;
     }
+    let same = |st: &State| same_slots(&st.stages[S].cbs, start, count, list, |cb| cb);
     let list = refs(list, count);
-    (*this).set(move |st| set_slots(&mut st.stages[S].cbs, start, &list));
+    (*this).set_unless(same, move |st| {
+        set_slots(&mut st.stages[S].cbs, start, &list)
+    });
 }
 
 unsafe extern "win64" fn set_srvs<const S: usize>(
@@ -10687,8 +10757,15 @@ unsafe extern "win64" fn set_srvs<const S: usize>(
     if set_now(&*this, start, count, list, set) {
         return;
     }
+    let same = |st: &State| {
+        let want = |view: *mut View| match view.is_null() || st.writing(&*view) {
+            true => null_mut(),
+            false => view,
+        };
+        same_slots(&st.stages[S].srvs, start, count, list, want)
+    };
     let list = refs(list, count);
-    (*this).set(move |st| {
+    (*this).set_unless(same, move |st| {
         for (i, view) in list.iter().enumerate() {
             let view = view.clone().filter(|view| !st.writing(view));
             if let Some(slot) = st.stages[S].srvs.get_mut(start as usize + i) {
@@ -10712,8 +10789,11 @@ unsafe extern "win64" fn set_samplers<const S: usize>(
     if set_now(&*this, start, count, list, set) {
         return;
     }
+    let same = |st: &State| same_slots(&st.stages[S].samplers, start, count, list, |s| s);
     let list = refs(list, count);
-    (*this).set(move |st| set_slots(&mut st.stages[S].samplers, start, &list));
+    (*this).set_unless(same, move |st| {
+        set_slots(&mut st.stages[S].samplers, start, &list)
+    });
 }
 
 unsafe extern "win64" fn set_shader<const S: usize>(
@@ -10722,8 +10802,9 @@ unsafe extern "win64" fn set_shader<const S: usize>(
     _classes: *const *mut c_void,
     _count: u32,
 ) {
+    let same = |st: &State| ptr_of(&st.stages[S].shader) == shader;
     let shader = Ref::from_raw(shader);
-    (*this).set(move |st| st.stages[S].shader = shader.clone());
+    (*this).set_unless(same, move |st| st.stages[S].shader = shader.clone());
 }
 
 unsafe extern "win64" fn get_cbs<const S: usize>(
@@ -11151,8 +11232,9 @@ unsafe extern "win64" fn ctx_unmap(this: *mut Context, resource: *mut Resource, 
 }
 
 unsafe extern "win64" fn ctx_ia_set_input_layout(this: *mut Context, layout: *mut InputLayout) {
+    let same = |st: &State| ptr_of(&st.layout) == layout;
     let layout = Ref::from_raw(layout);
-    (*this).set(move |st| st.layout = layout.clone());
+    (*this).set_unless(same, move |st| st.layout = layout.clone());
 }
 
 unsafe extern "win64" fn ctx_ia_set_vertex_buffers(
@@ -11177,10 +11259,24 @@ unsafe extern "win64" fn ctx_ia_set_vertex_buffers(
     if set_now(&*this, start, count, list, set) {
         return;
     }
+    let same = |st: &State| {
+        (0..count as usize).all(|i| {
+            let buffer = if list.is_null() {
+                null_mut()
+            } else {
+                *list.add(i)
+            };
+            st.vbs.get(start as usize + i).is_none_or(|vb| {
+                ptr_of(&vb.buffer) == buffer
+                    && vb.stride == number(strides, i)
+                    && vb.offset == number(offsets, i)
+            })
+        })
+    };
     let buffers = refs(list, count);
     let strides = Few::new(count as usize, |i| number(strides, i));
     let offsets = Few::new(count as usize, |i| number(offsets, i));
-    (*this).set(move |st| {
+    (*this).set_unless(same, move |st| {
         for (i, buffer) in buffers.iter().enumerate() {
             if let Some(slot) = st.vbs.get_mut(start as usize + i) {
                 *slot = VertexBuffer {
@@ -11199,8 +11295,10 @@ unsafe extern "win64" fn ctx_ia_set_index_buffer(
     format: u32,
     offset: u32,
 ) {
+    let same =
+        |st: &State| ptr_of(&st.ib) == buffer && st.ib_format == format && st.ib_offset == offset;
     let buffer = Ref::from_raw(buffer);
-    (*this).set(move |st| {
+    (*this).set_unless(same, move |st| {
         st.ib = buffer.clone();
         st.ib_format = format;
         st.ib_offset = offset;
@@ -11208,7 +11306,8 @@ unsafe extern "win64" fn ctx_ia_set_index_buffer(
 }
 
 unsafe extern "win64" fn ctx_ia_set_primitive_topology(this: *mut Context, topology: u32) {
-    (*this).set(move |st| st.topology = topology);
+    let same = |st: &State| st.topology == topology;
+    (*this).set_unless(same, move |st| st.topology = topology);
 }
 
 unsafe extern "win64" fn ctx_begin(this: *mut Context, query: *mut Query) {
@@ -11375,9 +11474,12 @@ unsafe extern "win64" fn ctx_om_set_blend_state(
     factor: *const [f32; 4],
     mask: u32,
 ) {
-    let state = Ref::from_raw(state);
     let factor = if factor.is_null() { [1.0; 4] } else { *factor };
-    (*this).set(move |st| {
+    let same = |st: &State| {
+        ptr_of(&st.blend) == state && st.blend_factor == factor && st.sample_mask == mask
+    };
+    let state = Ref::from_raw(state);
+    (*this).set_unless(same, move |st| {
         st.blend = state.clone();
         st.blend_factor = factor;
         st.sample_mask = mask;
@@ -11389,8 +11491,9 @@ unsafe extern "win64" fn ctx_om_set_depth_stencil_state(
     state: *mut StateObject,
     stencil_ref: u32,
 ) {
+    let same = |st: &State| ptr_of(&st.depth) == state && st.stencil_ref == stencil_ref;
     let state = Ref::from_raw(state);
-    (*this).set(move |st| {
+    (*this).set_unless(same, move |st| {
         st.depth = state.clone();
         st.stencil_ref = stencil_ref;
     });
@@ -11425,8 +11528,9 @@ unsafe extern "win64" fn ctx_so_set_targets(
 }
 
 unsafe extern "win64" fn ctx_rs_set_state(this: *mut Context, state: *mut StateObject) {
+    let same = |st: &State| ptr_of(&st.raster) == state;
     let state = Ref::from_raw(state);
-    (*this).set(move |st| st.raster = state.clone());
+    (*this).set_unless(same, move |st| st.raster = state.clone());
 }
 
 unsafe extern "win64" fn ctx_rs_set_viewports(
@@ -11434,12 +11538,14 @@ unsafe extern "win64" fn ctx_rs_set_viewports(
     count: u32,
     viewports: *const Viewport,
 ) {
-    let viewports: Vec<Viewport> = if viewports.is_null() {
-        Vec::new()
+    let given: &[Viewport] = if viewports.is_null() {
+        &[]
     } else {
-        std::slice::from_raw_parts(viewports, count.min(16) as usize).to_vec()
+        std::slice::from_raw_parts(viewports, count.min(16) as usize)
     };
-    (*this).set(move |st| st.viewports = viewports.clone());
+    let same = |st: &State| st.viewports == given;
+    let viewports = given.to_vec();
+    (*this).set_unless(same, move |st| st.viewports = viewports.clone());
 }
 
 unsafe extern "win64" fn ctx_rs_set_scissor_rects(
@@ -11447,12 +11553,14 @@ unsafe extern "win64" fn ctx_rs_set_scissor_rects(
     count: u32,
     rects: *const Rect,
 ) {
-    let rects: Vec<Rect> = if rects.is_null() {
-        Vec::new()
+    let given: &[Rect] = if rects.is_null() {
+        &[]
     } else {
-        std::slice::from_raw_parts(rects, count.min(16) as usize).to_vec()
+        std::slice::from_raw_parts(rects, count.min(16) as usize)
     };
-    (*this).set(move |st| st.scissors = rects.clone());
+    let same = |st: &State| st.scissors == given;
+    let rects = given.to_vec();
+    (*this).set_unless(same, move |st| st.scissors = rects.clone());
 }
 
 unsafe extern "win64" fn ctx_copy_subresource_region(

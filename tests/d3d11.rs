@@ -1235,6 +1235,77 @@ fn draws_from_a_dynamic_buffer_filled_between_draws() {
 }
 
 #[test]
+fn passes_after_many_draws_keep_their_order() {
+    // Enough draws that the commands go to the GPU part way through, before
+    // the next pass, with a dynamic buffer renamed on both sides.
+    let gfx = Gfx::new();
+    unsafe {
+        let (a, a_view) = gfx.target(8, 8, RGBA8);
+        let (b, b_view) = gfx.target(8, 8, RGBA8);
+        let red = [1.0f32, 0.0, 0.0, 1.0];
+        let green = [0.0f32, 1.0, 0.0, 1.0];
+        let blue = [0.0f32, 0.0, 1.0, 1.0];
+        let objects = gfx.geometry(gfx.context, &quad(-1.0, 1.0, 1.0, -1.0, 0.5, red));
+        let vb = gfx.buffer(
+            &[0u8; 6 * size_of::<Vertex>()],
+            BIND_VERTEX_BUFFER,
+            USAGE_DYNAMIC,
+            CPU_WRITE,
+        );
+        let stride = size_of::<Vertex>() as u32;
+        let offset = 0u32;
+        call!(gfx.context, CTX_IA_SET_VERTEX_BUFFERS, 0u32 => u32, 1u32 => u32, &vb => *const P, &stride => *const u32, &offset => *const u32; ());
+        let ps = gfx.shader(DEV_CREATE_PIXEL_SHADER, &color_shader());
+        call!(gfx.context, CTX_PS_SET_SHADER, ps => P, null::<P>() => *const P, 0u32 => u32; ());
+        gfx.viewport(gfx.context, 8, 8);
+        let write = |vertices: &[Vertex]| {
+            let mut mapped = MappedSubresource {
+                pData: null_mut(),
+                RowPitch: 0,
+                DepthPitch: 0,
+            };
+            assert_eq!(
+                call!(gfx.context, CTX_MAP, vb => P, 0u32 => u32, MAP_WRITE_DISCARD => u32, 0u32 => u32, &mut mapped => *mut MappedSubresource; i32),
+                0
+            );
+            std::ptr::copy_nonoverlapping(vertices.as_ptr(), mapped.pData.cast(), vertices.len());
+            call!(gfx.context, CTX_UNMAP, vb => P, 0u32 => u32; ());
+        };
+        let target = |view: P| {
+            call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &view => *const P, null_mut::<c_void>() => P; ());
+        };
+        // A red, many times over, then green on its left half.
+        target(a_view);
+        for _ in 0..300 {
+            write(&quad(-1.0, 1.0, 1.0, -1.0, 0.5, red));
+            call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        }
+        write(&quad(-1.0, 1.0, 0.0, -1.0, 0.5, green));
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        // B blue, then A again with its right half blue.
+        target(b_view);
+        write(&quad(-1.0, 1.0, 1.0, -1.0, 0.5, blue));
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        target(a_view);
+        write(&quad(0.0, 1.0, 1.0, 0.0, 0.5, blue));
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        let pixels = gfx.read(a, 8, 8, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 8, 2, 6), [0, 255, 0, 255], "A's bottom left");
+        assert_eq!(
+            pixel(&pixels, 8, 6, 6),
+            [255, 0, 0, 255],
+            "A's bottom right"
+        );
+        assert_eq!(pixel(&pixels, 8, 6, 2), [0, 0, 255, 255], "A's top right");
+        let pixels = gfx.read(b, 8, 8, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 8, 2, 6), [0, 0, 255, 255], "B");
+        for object in objects.into_iter().chain([ps, vb, a_view, a, b_view, b]) {
+            release(object);
+        }
+    }
+}
+
+#[test]
 fn polled_readbacks_see_the_newest_copy() {
     const DO_NOT_WAIT: u32 = 0x100000;
     const WAS_STILL_DRAWING: i32 = 0x887A000A_u32 as i32;
