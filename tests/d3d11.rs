@@ -87,7 +87,6 @@ const CTX_IA_SET_VERTEX_BUFFERS: usize = 18;
 const CTX_IA_SET_INDEX_BUFFER: usize = 19;
 const CTX_GS_SET_SHADER: usize = 23;
 const CTX_IA_SET_PRIMITIVE_TOPOLOGY: usize = 24;
-const CTX_IA_GET_PRIMITIVE_TOPOLOGY: usize = 83;
 const CTX_BEGIN: usize = 27;
 const CTX_END: usize = 28;
 const CTX_GET_DATA: usize = 29;
@@ -1959,6 +1958,11 @@ fn deferred_contexts_replay_their_commands() {
         assert_eq!(pixel(&pixels, 8, 6, 2), [0, 0, 0, 255]);
         // Running it again draws again.
         call!(gfx.context, CTX_EXECUTE_COMMAND_LIST, list => P, 0i32 => i32; ());
+        // Without keeping the context's state, it ends with none bound.
+        let mut targets = [null_mut(); 1];
+        let mut dsv = null_mut();
+        call!(gfx.context, CTX_OM_GET_RENDER_TARGETS, 1u32 => u32, targets.as_mut_ptr() => *mut P, &mut dsv => *mut P; ());
+        assert!(targets[0].is_null() && dsv.is_null());
         for object in objects
             .into_iter()
             .chain([list, ps, cb, view, texture, deferred])
@@ -2634,13 +2638,12 @@ fn geometry_draws_wait_only_for_writes_to_their_indices() {
         call!(gfx.context, CTX_CS_SET_UAVS, 0u32 => u32, 1u32 => u32, &uav => *const P, null::<u32>() => *const u32; ());
         call!(gfx.context, CTX_DISPATCH, 1u32 => u32, 1u32 => u32, 1u32 => u32; ());
         // Two draws, so the second finds the indices used by work that
-        // hasn't run: they're only read, so neither draw waits. A getter
-        // waits for the encoding thread to run them.
+        // hasn't run: they're only read, so neither draw waits for it.
         let start = std::time::Instant::now();
         for _ in 0..2 {
             call!(gfx.context, CTX_DRAW_INDEXED, 6u32 => u32, 0u32 => u32, 1i32 => i32; ());
         }
-        caught_up(gfx.context);
+        caught_up(&gfx);
         let drawn = start.elapsed();
         gfx.read_buffer(busy, 4);
         let done = start.elapsed();
@@ -2656,7 +2659,7 @@ fn geometry_draws_wait_only_for_writes_to_their_indices() {
         call!(gfx.context, CTX_COPY_RESOURCE, ib => P, source2 => P; ());
         let start = std::time::Instant::now();
         call!(gfx.context, CTX_DRAW_INDEXED, 6u32 => u32, 0u32 => u32, 1i32 => i32; ());
-        caught_up(gfx.context);
+        caught_up(&gfx);
         let drawn = start.elapsed();
         gfx.read_buffer(busy, 4);
         let done = start.elapsed();
@@ -2713,11 +2716,24 @@ fn staged_draws_read_what_the_gpu_wrote_before_them() {
     }
 }
 
-/// Waits until the context's encoding thread has run every call so far, as
-/// any getter does.
-unsafe fn caught_up(context: P) {
-    let mut topology = 0u32;
-    unsafe { call!(context, CTX_IA_GET_PRIMITIVE_TOPOLOGY, &mut topology => *mut u32; ()) };
+/// Waits until the context's encoding thread has run every call so far,
+/// but not for the GPU. Mapping a texture the CPU can't map fails, after
+/// waiting for the thread like any map it can't answer straight away.
+unsafe fn caught_up(gfx: &Gfx) {
+    unsafe {
+        let texture = gfx.texture(
+            tex_desc(4, 4, RGBA8, BIND_SHADER_RESOURCE, USAGE_DEFAULT, 0),
+            &[],
+        );
+        let mut mapped = MappedSubresource {
+            pData: null_mut(),
+            RowPitch: 0,
+            DepthPitch: 0,
+        };
+        let result = call!(gfx.context, CTX_MAP, texture => P, 0u32 => u32, MAP_READ => u32, 0u32 => u32, &mut mapped => *mut MappedSubresource; i32);
+        assert_ne!(result, 0);
+        release(texture);
+    }
 }
 
 /// How many rounds the slow dispatch above runs: long enough that waiting

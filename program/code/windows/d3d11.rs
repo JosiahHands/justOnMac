@@ -3939,6 +3939,7 @@ unsafe fn unbind_all(device: *mut Device) {
     // The encoding thread lets go after the calls before, which may free
     // the device and its context before this returns.
     if let Some(worker) = context.worker.clone() {
+        drop(std::mem::take(&mut *lock(&context.shadow)));
         context.run_once(|imm| {
             let state = std::mem::take(&mut imm.st);
             let occlusion = imm.ex.as_mut().and_then(|ex| {
@@ -10052,6 +10053,22 @@ unsafe fn depth_floats_to_d3d(info: Fmt, data: *mut u8, layout: Sub) {
 /// A recorded call of the immediate context.
 type Call = Box<dyn FnOnce(&mut Imm) + Send>;
 
+/// A context's bindings, locked: see `Context::bindings`.
+enum Bindings<'a> {
+    Shadow(MutexGuard<'a, State>),
+    Imm(MutexGuard<'a, Imm>),
+}
+
+impl Deref for Bindings<'_> {
+    type Target = State;
+    fn deref(&self) -> &State {
+        match self {
+            Bindings::Shadow(state) => state,
+            Bindings::Imm(imm) => &imm.st,
+        }
+    }
+}
+
 struct Worker {
     queue: Mutex<Queue>,
     /// Wakes the thread when calls come.
@@ -10258,6 +10275,9 @@ pub struct Context {
     worker: Option<Arc<Worker>>,
     /// Whether a flush the game asked for waits for the encoding thread.
     flush_asked: Arc<AtomicBool>,
+    /// With an encoding thread, the bindings as the game has set them,
+    /// which may be ahead of the thread's. Getters read these.
+    shadow: Mutex<State>,
     /// Command lists the encoding thread hasn't run yet.
     lists_queued: Arc<AtomicU32>,
     commands: Mutex<Vec<Command>>,
@@ -10283,6 +10303,7 @@ fn new_context(device: Ref<Device>, deferred: bool, flags: u32) -> Ref<Context> 
         imm,
         worker,
         flush_asked: Arc::default(),
+        shadow: Mutex::default(),
         lists_queued: Arc::default(),
         commands: Mutex::default(),
         maps: Mutex::default(),
@@ -10372,6 +10393,24 @@ impl Context {
         match &self.worker {
             Some(worker) => worker.push(Box::new(call)),
             None => call(&mut lock(&self.imm)),
+        }
+    }
+
+    /// Changes the bindings: straight away in the game's copy, and in turn
+    /// on the encoding thread.
+    fn set(&self, change: impl Fn(&mut State) + Send + Sync + 'static) {
+        if self.worker.is_some() {
+            change(&mut lock(&self.shadow));
+        }
+        self.run(move |imm| change(&mut imm.st));
+    }
+
+    /// The bindings as the game has set them, for getters, which then
+    /// don't wait for the encoding thread.
+    fn bindings(&self) -> Bindings<'_> {
+        match self.worker {
+            Some(_) => Bindings::Shadow(lock(&self.shadow)),
+            None => Bindings::Imm(lock(&self.imm)),
         }
     }
 
@@ -10513,7 +10552,7 @@ unsafe extern "win64" fn set_cbs<const S: usize>(
         return;
     }
     let list = refs(list, count);
-    (*this).run(move |imm| set_slots(&mut imm.st.stages[S].cbs, start, &list));
+    (*this).set(move |st| set_slots(&mut st.stages[S].cbs, start, &list));
 }
 
 unsafe extern "win64" fn set_srvs<const S: usize>(
@@ -10532,12 +10571,12 @@ unsafe extern "win64" fn set_srvs<const S: usize>(
         return;
     }
     let list = refs(list, count);
-    (*this).run(move |imm| {
+    (*this).set(move |st| {
         let list: Vec<_> = list
             .iter()
-            .map(|view| view.clone().filter(|view| !imm.st.writing(view)))
+            .map(|view| view.clone().filter(|view| !st.writing(view)))
             .collect();
-        set_slots(&mut imm.st.stages[S].srvs, start, &list);
+        set_slots(&mut st.stages[S].srvs, start, &list);
     });
 }
 
@@ -10556,7 +10595,7 @@ unsafe extern "win64" fn set_samplers<const S: usize>(
         return;
     }
     let list = refs(list, count);
-    (*this).run(move |imm| set_slots(&mut imm.st.stages[S].samplers, start, &list));
+    (*this).set(move |st| set_slots(&mut st.stages[S].samplers, start, &list));
 }
 
 unsafe extern "win64" fn set_shader<const S: usize>(
@@ -10566,7 +10605,7 @@ unsafe extern "win64" fn set_shader<const S: usize>(
     _count: u32,
 ) {
     let shader = Ref::from_raw(shader);
-    (*this).run(move |imm| imm.st.stages[S].shader = shader.clone());
+    (*this).set(move |st| st.stages[S].shader = shader.clone());
 }
 
 unsafe extern "win64" fn get_cbs<const S: usize>(
@@ -10575,7 +10614,7 @@ unsafe extern "win64" fn get_cbs<const S: usize>(
     count: u32,
     out: *mut *mut Resource,
 ) {
-    get_slots(&(*this).locked().st.stages[S].cbs, start, count, out);
+    get_slots(&(*this).bindings().stages[S].cbs, start, count, out);
 }
 
 unsafe extern "win64" fn get_srvs<const S: usize>(
@@ -10584,7 +10623,7 @@ unsafe extern "win64" fn get_srvs<const S: usize>(
     count: u32,
     out: *mut *mut View,
 ) {
-    get_slots(&(*this).locked().st.stages[S].srvs, start, count, out);
+    get_slots(&(*this).bindings().stages[S].srvs, start, count, out);
 }
 
 unsafe extern "win64" fn get_samplers<const S: usize>(
@@ -10593,7 +10632,7 @@ unsafe extern "win64" fn get_samplers<const S: usize>(
     count: u32,
     out: *mut *mut StateObject,
 ) {
-    get_slots(&(*this).locked().st.stages[S].samplers, start, count, out);
+    get_slots(&(*this).bindings().stages[S].samplers, start, count, out);
 }
 
 unsafe extern "win64" fn get_shader<const S: usize>(
@@ -10602,7 +10641,7 @@ unsafe extern "win64" fn get_shader<const S: usize>(
     _classes: *mut *mut c_void,
     count: *mut u32,
 ) {
-    give(out, (*this).locked().st.stages[S].shader.as_ref());
+    give(out, (*this).bindings().stages[S].shader.as_ref());
     if !count.is_null() {
         *count = 0;
     }
@@ -10995,7 +11034,7 @@ unsafe extern "win64" fn ctx_unmap(this: *mut Context, resource: *mut Resource, 
 
 unsafe extern "win64" fn ctx_ia_set_input_layout(this: *mut Context, layout: *mut InputLayout) {
     let layout = Ref::from_raw(layout);
-    (*this).run(move |imm| imm.st.layout = layout.clone());
+    (*this).set(move |st| st.layout = layout.clone());
 }
 
 unsafe extern "win64" fn ctx_ia_set_vertex_buffers(
@@ -11039,9 +11078,9 @@ unsafe extern "win64" fn ctx_ia_set_vertex_buffers(
             }
         })
         .collect();
-    (*this).run(move |imm| {
+    (*this).set(move |st| {
         for (i, buffer) in buffers.iter().enumerate() {
-            if let Some(slot) = imm.st.vbs.get_mut(start as usize + i) {
+            if let Some(slot) = st.vbs.get_mut(start as usize + i) {
                 *slot = VertexBuffer {
                     buffer: buffer.clone(),
                     stride: strides[i],
@@ -11059,15 +11098,15 @@ unsafe extern "win64" fn ctx_ia_set_index_buffer(
     offset: u32,
 ) {
     let buffer = Ref::from_raw(buffer);
-    (*this).run(move |imm| {
-        imm.st.ib = buffer.clone();
-        imm.st.ib_format = format;
-        imm.st.ib_offset = offset;
+    (*this).set(move |st| {
+        st.ib = buffer.clone();
+        st.ib_format = format;
+        st.ib_offset = offset;
     });
 }
 
 unsafe extern "win64" fn ctx_ia_set_primitive_topology(this: *mut Context, topology: u32) {
-    (*this).run(move |imm| imm.st.topology = topology);
+    (*this).set(move |st| st.topology = topology);
 }
 
 unsafe extern "win64" fn ctx_begin(this: *mut Context, query: *mut Query) {
@@ -11171,9 +11210,9 @@ unsafe extern "win64" fn ctx_set_predication(
     value: i32,
 ) {
     let predicate = Ref::from_raw(predicate);
-    (*this).run(move |imm| {
-        imm.st.predicate = predicate.clone();
-        imm.st.predicate_value = value;
+    (*this).set(move |st| {
+        st.predicate = predicate.clone();
+        st.predicate_value = value;
     });
 }
 
@@ -11187,12 +11226,12 @@ unsafe extern "win64" fn ctx_om_set_render_targets(
 ) {
     let rtvs = refs(rtvs, count.min(RT_SLOTS as u32));
     let dsv = Ref::from_raw(dsv);
-    (*this).run(move |imm| {
-        imm.st.rtvs = nones();
-        set_slots(&mut imm.st.rtvs, 0, &rtvs);
-        imm.st.dsv = dsv.clone();
-        imm.st.unbind_inputs(&rtvs);
-        imm.st.unbind_inputs(std::slice::from_ref(&dsv));
+    (*this).set(move |st| {
+        st.rtvs = nones();
+        set_slots(&mut st.rtvs, 0, &rtvs);
+        st.dsv = dsv.clone();
+        st.unbind_inputs(&rtvs);
+        st.unbind_inputs(std::slice::from_ref(&dsv));
     });
 }
 
@@ -11212,18 +11251,18 @@ unsafe extern "win64" fn ctx_om_set_render_targets_and_uavs(
     if let Some(uavs) = &uavs {
         set_counters(&*this, uavs, initial_counts);
     }
-    (*this).run(move |imm| {
+    (*this).set(move |st| {
         if let Some((rtvs, dsv)) = &targets {
-            imm.st.rtvs = nones();
-            set_slots(&mut imm.st.rtvs, 0, rtvs);
-            imm.st.dsv = dsv.clone();
-            imm.st.unbind_inputs(rtvs);
-            imm.st.unbind_inputs(std::slice::from_ref(dsv));
+            st.rtvs = nones();
+            set_slots(&mut st.rtvs, 0, rtvs);
+            st.dsv = dsv.clone();
+            st.unbind_inputs(rtvs);
+            st.unbind_inputs(std::slice::from_ref(dsv));
         }
         if let Some(uavs) = &uavs {
-            imm.st.ps_uavs = nones();
-            set_slots(&mut imm.st.ps_uavs, uav_start, uavs);
-            imm.st.unbind_inputs(uavs);
+            st.ps_uavs = nones();
+            set_slots(&mut st.ps_uavs, uav_start, uavs);
+            st.unbind_inputs(uavs);
         }
     });
 }
@@ -11236,10 +11275,10 @@ unsafe extern "win64" fn ctx_om_set_blend_state(
 ) {
     let state = Ref::from_raw(state);
     let factor = if factor.is_null() { [1.0; 4] } else { *factor };
-    (*this).run(move |imm| {
-        imm.st.blend = state.clone();
-        imm.st.blend_factor = factor;
-        imm.st.sample_mask = mask;
+    (*this).set(move |st| {
+        st.blend = state.clone();
+        st.blend_factor = factor;
+        st.sample_mask = mask;
     });
 }
 
@@ -11249,9 +11288,9 @@ unsafe extern "win64" fn ctx_om_set_depth_stencil_state(
     stencil_ref: u32,
 ) {
     let state = Ref::from_raw(state);
-    (*this).run(move |imm| {
-        imm.st.depth = state.clone();
-        imm.st.stencil_ref = stencil_ref;
+    (*this).set(move |st| {
+        st.depth = state.clone();
+        st.stencil_ref = stencil_ref;
     });
 }
 
@@ -11274,18 +11313,18 @@ unsafe extern "win64" fn ctx_so_set_targets(
     if buffers.iter().any(Option::is_some) {
         log_once("Metal has no stream output");
     }
-    (*this).run(move |imm| {
-        imm.st.so = nones();
-        set_slots(&mut imm.st.so, 0, &buffers);
+    (*this).set(move |st| {
+        st.so = nones();
+        set_slots(&mut st.so, 0, &buffers);
         for (i, offset) in offsets.iter().enumerate() {
-            imm.st.so_offsets[i] = *offset;
+            st.so_offsets[i] = *offset;
         }
     });
 }
 
 unsafe extern "win64" fn ctx_rs_set_state(this: *mut Context, state: *mut StateObject) {
     let state = Ref::from_raw(state);
-    (*this).run(move |imm| imm.st.raster = state.clone());
+    (*this).set(move |st| st.raster = state.clone());
 }
 
 unsafe extern "win64" fn ctx_rs_set_viewports(
@@ -11298,7 +11337,7 @@ unsafe extern "win64" fn ctx_rs_set_viewports(
     } else {
         std::slice::from_raw_parts(viewports, count.min(16) as usize).to_vec()
     };
-    (*this).run(move |imm| imm.st.viewports = viewports.clone());
+    (*this).set(move |st| st.viewports = viewports.clone());
 }
 
 unsafe extern "win64" fn ctx_rs_set_scissor_rects(
@@ -11311,7 +11350,7 @@ unsafe extern "win64" fn ctx_rs_set_scissor_rects(
     } else {
         std::slice::from_raw_parts(rects, count.min(16) as usize).to_vec()
     };
-    (*this).run(move |imm| imm.st.scissors = rects.clone());
+    (*this).set(move |st| st.scissors = rects.clone());
 }
 
 unsafe extern "win64" fn ctx_copy_subresource_region(
@@ -11542,6 +11581,9 @@ unsafe extern "win64" fn ctx_execute_command_list(
     // What the list copies into isn't counted, so staging maps wait for
     // the encoding thread until it has run the list.
     let context = &*this;
+    if restore == 0 && context.worker.is_some() {
+        *lock(&context.shadow) = State::default();
+    }
     context.lists_queued.fetch_add(1, Relaxed);
     let queued = context.lists_queued.clone();
     context.run(move |imm| {
@@ -11559,9 +11601,9 @@ unsafe extern "win64" fn ctx_cs_set_uavs(
 ) {
     let list = refs(list, count);
     set_counters(&*this, &list, initial_counts);
-    (*this).run(move |imm| {
-        set_slots(&mut imm.st.stages[CS].uavs, start, &list);
-        imm.st.unbind_inputs(&list);
+    (*this).set(move |st| {
+        set_slots(&mut st.stages[CS].uavs, start, &list);
+        st.unbind_inputs(&list);
     });
 }
 
@@ -11571,11 +11613,11 @@ unsafe extern "win64" fn ctx_cs_get_uavs(
     count: u32,
     out: *mut *mut View,
 ) {
-    get_slots(&(*this).locked().st.stages[CS].uavs, start, count, out);
+    get_slots(&(*this).bindings().stages[CS].uavs, start, count, out);
 }
 
 unsafe extern "win64" fn ctx_ia_get_input_layout(this: *mut Context, out: *mut *mut InputLayout) {
-    give(out, (*this).locked().st.layout.as_ref());
+    give(out, (*this).bindings().layout.as_ref());
 }
 
 unsafe extern "win64" fn ctx_ia_get_vertex_buffers(
@@ -11586,14 +11628,9 @@ unsafe extern "win64" fn ctx_ia_get_vertex_buffers(
     strides: *mut u32,
     offsets: *mut u32,
 ) {
-    let imm = (*this).locked();
+    let st = (*this).bindings();
     for i in 0..count as usize {
-        let vb = imm
-            .st
-            .vbs
-            .get(start as usize + i)
-            .cloned()
-            .unwrap_or_default();
+        let vb = st.vbs.get(start as usize + i).cloned().unwrap_or_default();
         if !out.is_null() {
             give(out.add(i), vb.buffer.as_ref());
         }
@@ -11612,19 +11649,19 @@ unsafe extern "win64" fn ctx_ia_get_index_buffer(
     format: *mut u32,
     offset: *mut u32,
 ) {
-    let imm = (*this).locked();
-    give(out, imm.st.ib.as_ref());
+    let st = (*this).bindings();
+    give(out, st.ib.as_ref());
     if !format.is_null() {
-        *format = imm.st.ib_format;
+        *format = st.ib_format;
     }
     if !offset.is_null() {
-        *offset = imm.st.ib_offset;
+        *offset = st.ib_offset;
     }
 }
 
 unsafe extern "win64" fn ctx_ia_get_primitive_topology(this: *mut Context, out: *mut u32) {
     if !out.is_null() {
-        *out = (*this).locked().st.topology;
+        *out = (*this).bindings().topology;
     }
 }
 
@@ -11633,10 +11670,10 @@ unsafe extern "win64" fn ctx_get_predication(
     out: *mut *mut Query,
     value: *mut i32,
 ) {
-    let imm = (*this).locked();
-    give(out, imm.st.predicate.as_ref());
+    let st = (*this).bindings();
+    give(out, st.predicate.as_ref());
     if !value.is_null() {
-        *value = imm.st.predicate_value;
+        *value = st.predicate_value;
     }
 }
 
@@ -11646,9 +11683,9 @@ unsafe extern "win64" fn ctx_om_get_render_targets(
     rtvs: *mut *mut View,
     dsv: *mut *mut View,
 ) {
-    let imm = (*this).locked();
-    get_slots(&imm.st.rtvs, 0, count, rtvs);
-    give(dsv, imm.st.dsv.as_ref());
+    let st = (*this).bindings();
+    get_slots(&st.rtvs, 0, count, rtvs);
+    give(dsv, st.dsv.as_ref());
 }
 
 unsafe extern "win64" fn ctx_om_get_render_targets_and_uavs(
@@ -11660,10 +11697,10 @@ unsafe extern "win64" fn ctx_om_get_render_targets_and_uavs(
     uav_count: u32,
     uavs: *mut *mut View,
 ) {
-    let imm = (*this).locked();
-    get_slots(&imm.st.rtvs, 0, count, rtvs);
-    give(dsv, imm.st.dsv.as_ref());
-    get_slots(&imm.st.ps_uavs, uav_start, uav_count, uavs);
+    let st = (*this).bindings();
+    get_slots(&st.rtvs, 0, count, rtvs);
+    give(dsv, st.dsv.as_ref());
+    get_slots(&st.ps_uavs, uav_start, uav_count, uavs);
 }
 
 unsafe extern "win64" fn ctx_om_get_blend_state(
@@ -11672,13 +11709,13 @@ unsafe extern "win64" fn ctx_om_get_blend_state(
     factor: *mut [f32; 4],
     mask: *mut u32,
 ) {
-    let imm = (*this).locked();
-    give(out, imm.st.blend.as_ref());
+    let st = (*this).bindings();
+    give(out, st.blend.as_ref());
     if !factor.is_null() {
-        *factor = imm.st.blend_factor;
+        *factor = st.blend_factor;
     }
     if !mask.is_null() {
-        *mask = imm.st.sample_mask;
+        *mask = st.sample_mask;
     }
 }
 
@@ -11687,10 +11724,10 @@ unsafe extern "win64" fn ctx_om_get_depth_stencil_state(
     out: *mut *mut StateObject,
     stencil_ref: *mut u32,
 ) {
-    let imm = (*this).locked();
-    give(out, imm.st.depth.as_ref());
+    let st = (*this).bindings();
+    give(out, st.depth.as_ref());
     if !stencil_ref.is_null() {
-        *stencil_ref = imm.st.stencil_ref;
+        *stencil_ref = st.stencil_ref;
     }
 }
 
@@ -11699,11 +11736,11 @@ unsafe extern "win64" fn ctx_so_get_targets(
     count: u32,
     out: *mut *mut Resource,
 ) {
-    get_slots(&(*this).locked().st.so, 0, count, out);
+    get_slots(&(*this).bindings().so, 0, count, out);
 }
 
 unsafe extern "win64" fn ctx_rs_get_state(this: *mut Context, out: *mut *mut StateObject) {
-    give(out, (*this).locked().st.raster.as_ref());
+    give(out, (*this).bindings().raster.as_ref());
 }
 
 unsafe extern "win64" fn ctx_rs_get_viewports(
@@ -11714,8 +11751,8 @@ unsafe extern "win64" fn ctx_rs_get_viewports(
     if count.is_null() {
         return;
     }
-    let imm = (*this).locked();
-    let viewports = &imm.st.viewports;
+    let st = (*this).bindings();
+    let viewports = &st.viewports;
     if out.is_null() {
         *count = viewports.len() as u32;
         return;
@@ -11734,8 +11771,8 @@ unsafe extern "win64" fn ctx_rs_get_scissor_rects(
     if count.is_null() {
         return;
     }
-    let imm = (*this).locked();
-    let rects = &imm.st.scissors;
+    let st = (*this).bindings();
+    let rects = &st.scissors;
     if out.is_null() {
         *count = rects.len() as u32;
         return;
@@ -11747,7 +11784,7 @@ unsafe extern "win64" fn ctx_rs_get_scissor_rects(
 }
 
 unsafe extern "win64" fn ctx_clear_state(this: *mut Context) {
-    (*this).run(|imm| imm.st = State::default());
+    (*this).set(|st| *st = State::default());
 }
 
 unsafe extern "win64" fn ctx_flush(this: *mut Context) {
