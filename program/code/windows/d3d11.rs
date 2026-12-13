@@ -10392,8 +10392,9 @@ pub struct Context {
     /// With an encoding thread, the bindings as the game has set them,
     /// which may be ahead of the thread's. Getters read these.
     shadow: Mutex<State>,
-    /// Command lists the encoding thread hasn't run yet.
-    lists_queued: Arc<AtomicU32>,
+    /// For a deferred context, the staging resources its calls use, which
+    /// go with the command list.
+    staging: Mutex<Vec<Ref<Resource>>>,
     commands: Mutex<Vec<Command>>,
     maps: Mutex<HashMap<(usize, u32), DeferredMap>>,
 }
@@ -10418,7 +10419,7 @@ fn new_context(device: Ref<Device>, deferred: bool, flags: u32) -> Ref<Context> 
         worker,
         flush_asked: Arc::default(),
         shadow: Mutex::default(),
-        lists_queued: Arc::default(),
+        staging: Mutex::default(),
         commands: Mutex::default(),
         maps: Mutex::default(),
     })
@@ -11080,14 +11081,23 @@ unsafe fn staging_memory(r: &Resource, sub: u32) -> Result<MappedSubresource, i3
 }
 
 /// A queued call's use of a staging resource. While there are any, a Map
-/// of it waits for the encoding thread.
+/// of it waits for the encoding thread. A deferred context's go with its
+/// command list, and count once the list is queued.
 struct QueuedUse(Ref<Resource>);
 
 impl QueuedUse {
     fn new(context: &Context, r: &Ref<Resource>) -> Option<QueuedUse> {
-        if context.worker.is_none() || r.desc.usage != USAGE_STAGING {
+        if r.desc.usage != USAGE_STAGING {
             return None;
         }
+        if context.deferred {
+            let mut staging = lock(&context.staging);
+            if !staging.contains(r) {
+                staging.push(r.clone());
+            }
+            return None;
+        }
+        context.worker.as_ref()?;
         r.queued.fetch_add(1, Relaxed);
         Some(QueuedUse(r.clone()))
     }
@@ -11117,7 +11127,7 @@ unsafe fn map_staging_now(
         return None;
     }
     let wait = flags & MAP_FLAG_DO_NOT_WAIT == 0;
-    if r.queued.load(Acquire) > 0 || context.lists_queued.load(Acquire) > 0 {
+    if r.queued.load(Acquire) > 0 {
         if wait {
             return None;
         }
@@ -11788,17 +11798,20 @@ unsafe extern "win64" fn ctx_execute_command_list(
     let Some(list) = Ref::from_raw(list) else {
         return;
     };
-    // What the list copies into isn't counted, so staging maps wait for
-    // the encoding thread until it has run the list.
     let context = &*this;
     if restore == 0 && context.worker.is_some() {
         *lock(&context.shadow) = State::default();
     }
-    context.lists_queued.fetch_add(1, Relaxed);
-    let queued = context.lists_queued.clone();
+    // Staging maps wait for the encoding thread while it hasn't run the
+    // list, but only for what the list uses.
+    let uses: Vec<QueuedUse> = list
+        .staging
+        .iter()
+        .filter_map(|r| QueuedUse::new(context, r))
+        .collect();
     context.run(move |imm| {
+        let _ = &uses;
         imm.execute(&list, restore != 0);
-        queued.fetch_sub(1, Release);
     });
 }
 
@@ -12021,6 +12034,7 @@ unsafe extern "win64" fn ctx_finish_command_list(
         return DXGI_ERROR_INVALID_CALL;
     }
     let commands = std::mem::take(&mut *lock(&context.commands));
+    let staging = std::mem::take(&mut *lock(&context.staging));
     lock(&context.maps).clear();
     if restore == 0 {
         lock(&context.imm).st = State::default();
@@ -12030,6 +12044,7 @@ unsafe extern "win64" fn ctx_finish_command_list(
         device: Ref::clone(&context.device),
         flags: context.flags,
         commands,
+        staging,
     });
     if out.is_null() {
         return S_OK;
@@ -12045,6 +12060,8 @@ pub struct CommandList {
     device: Ref<Device>,
     flags: u32,
     commands: Vec<Command>,
+    /// The staging resources its calls use.
+    staging: Vec<Ref<Resource>>,
 }
 
 static COMMAND_LIST_IIDS: [Guid; 2] = [IID_D3D11_DEVICE_CHILD, IID_D3D11_COMMAND_LIST];

@@ -2091,6 +2091,49 @@ fn deferred_updates_read_from_the_source_given() {
     }
 }
 
+/// A command list's copy into a staging buffer is there for a map after
+/// the list, whether the map waits or polls.
+#[test]
+fn maps_see_what_a_command_list_copied() {
+    const DO_NOT_WAIT: u32 = 0x100000;
+    let gfx = Gfx::new();
+    unsafe {
+        let mut deferred = null_mut();
+        assert_eq!(
+            call!(gfx.device, DEV_CREATE_DEFERRED_CONTEXT, 0u32 => u32, &mut deferred => *mut P; i32),
+            0
+        );
+        let staging = gfx.buffer(&[0u8; 8], 0, USAGE_STAGING, CPU_READ);
+        for (round, flags) in [(1u8, 0u32), (2, DO_NOT_WAIT)] {
+            let source = gfx.buffer(&[round; 8], BIND_VERTEX_BUFFER, USAGE_DEFAULT, 0);
+            call!(deferred, CTX_COPY_RESOURCE, staging => P, source => P; ());
+            let mut list = null_mut();
+            assert_eq!(
+                call!(deferred, CTX_FINISH_COMMAND_LIST, 0i32 => i32, &mut list => *mut P; i32),
+                0
+            );
+            call!(gfx.context, CTX_EXECUTE_COMMAND_LIST, list => P, 0i32 => i32; ());
+            let mut mapped = MappedSubresource {
+                pData: null_mut(),
+                RowPitch: 0,
+                DepthPitch: 0,
+            };
+            while call!(gfx.context, CTX_MAP, staging => P, 0u32 => u32, MAP_READ => u32, flags => u32, &mut mapped => *mut MappedSubresource; i32)
+                != 0
+            {
+                assert_ne!(flags, 0, "a waiting map works");
+            }
+            let read = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), 8);
+            assert_eq!(read, &[round; 8], "round {round}");
+            call!(gfx.context, CTX_UNMAP, staging => P, 0u32 => u32; ());
+            release(list);
+            release(source);
+        }
+        release(staging);
+        release(deferred);
+    }
+}
+
 #[test]
 fn compute_shaders_write_and_clear_uavs() {
     let gfx = Gfx::new();
