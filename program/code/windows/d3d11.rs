@@ -63,7 +63,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull, null_mut};
 use std::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize,
-    Ordering::{AcqRel, Acquire, Relaxed, Release},
+    Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
 };
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
@@ -2433,26 +2433,25 @@ impl Pending {
 
     /// The compiled shader, or `None` if it can't be. Waits for it to
     /// compile, and compiles it here if no thread has started.
-    fn get(&self) -> Option<Arc<Compiled>> {
+    fn get(&self) -> Option<&Arc<Compiled>> {
         if let Some(done) = self.done.get() {
-            return done.clone();
+            return done.as_ref();
         }
         compile_wait(|| {
             let mut job = lock(&self.job);
             if let Some(work) = job.take() {
                 drop(job);
-                return self.run(work);
+                self.run(work);
+                return;
             }
-            loop {
-                if let Some(done) = self.done.get() {
-                    return done.clone();
-                }
+            while self.done.get().is_none() {
                 job = self
                     .finished
                     .wait(job)
                     .unwrap_or_else(PoisonError::into_inner);
             }
-        })
+        });
+        self.done.get()?.as_ref()
     }
 
     /// Compiles it, unless someone else already started.
@@ -2838,7 +2837,7 @@ unsafe fn prebuild(work: Prebuild) {
             return Some(None);
         }
         let pending = lock(&gpu.libraries).get(&k).cloned()?;
-        pending.get().map(Some)
+        pending.get().cloned().map(Some)
     };
     let (Some(Some(vs)), Some(hs), Some(ps)) = (shader(key.vs), shader(key.hs), shader(key.ps))
     else {
@@ -4597,6 +4596,9 @@ pub struct Resource {
     /// which is set in order with them.
     min_lod: AtomicU32,
     draw_min_lod: AtomicU32,
+    /// A buffer's current Metal buffer, which only the encoding side
+    /// changes, so draws read it without locking the buffer's memory.
+    buffer_id: AtomicPtr<c_void>,
     kind: Kind,
 }
 
@@ -4809,7 +4811,7 @@ impl Resource {
     /// The Metal buffer that holds a buffer's contents now.
     fn buffer(&self) -> Option<Id> {
         match &self.kind {
-            Kind::Buffer(memory) => Some(lock(memory).current.id()),
+            Kind::Buffer(_) => Some(self.buffer_id.load(Relaxed)),
             _ => None,
         }
     }
@@ -4942,6 +4944,7 @@ unsafe fn new_buffer_resource(
         eviction: AtomicU32::new(0),
         min_lod: AtomicU32::new(0),
         draw_min_lod: AtomicU32::new(0),
+        buffer_id: AtomicPtr::new(buffer.id()),
         kind: Kind::Buffer(Mutex::new(BufferMemory {
             current: buffer,
             data,
@@ -5097,6 +5100,7 @@ unsafe fn new_texture_resource(
         eviction: AtomicU32::new(0),
         min_lod: AtomicU32::new(0),
         draw_min_lod: AtomicU32::new(0),
+        buffer_id: AtomicPtr::new(null_mut()),
         kind,
     });
     if !init.is_null() && resource.texture().is_some() {
@@ -6440,7 +6444,7 @@ pub struct Shader {
 impl Shader {
     /// The compiled shader, waiting for it if it's still compiling. `None`
     /// if it can't be translated or compiled.
-    fn code(&self) -> Option<Arc<Compiled>> {
+    fn code(&self) -> Option<&Arc<Compiled>> {
         self.code.get()
     }
 }
@@ -7353,6 +7357,15 @@ impl GpuTimes {
     }
 }
 
+/// Raises a resource's serial to `to`. Only the encoding side writes them,
+/// so looking first saves writing memory the game's threads read, for each
+/// draw.
+fn raise(serial: &AtomicU64, to: u64) {
+    if serial.load(Relaxed) < to {
+        serial.store(to, Relaxed);
+    }
+}
+
 fn bits(mask: u32) -> impl Iterator<Item = u32> {
     (0..32).filter(move |i| mask & (1 << i) != 0)
 }
@@ -7579,7 +7592,7 @@ impl Exec {
     }
 
     fn mark(&self, resource: &Resource) {
-        resource.used.fetch_max(self.serial, Relaxed);
+        raise(&resource.used, self.serial);
     }
 
     /// Notes that the current command buffer writes a resource with the GPU.
@@ -7592,13 +7605,13 @@ impl Exec {
     fn mark_uploaded(&self, resource: &Resource) {
         self.mark(resource);
         resource.gpu_written.store(true, Relaxed);
-        resource.written.fetch_max(self.serial, Relaxed);
+        raise(&resource.written, self.serial);
     }
 
     /// Notes that the main part of the current command buffer writes a
     /// resource.
     fn wrote(&self, resource: &Resource) {
-        resource.main_written.fetch_max(self.serial, Relaxed);
+        raise(&resource.main_written, self.serial);
     }
 
     unsafe fn end_encoder(&mut self) {
@@ -8479,7 +8492,7 @@ impl Exec {
             return;
         };
         // A stage the game set but Metal couldn't build draws nothing.
-        let code = |stage: usize| -> Result<Option<Arc<Compiled>>, ()> {
+        let code = |stage: usize| -> Result<Option<&Arc<Compiled>>, ()> {
             match &state.stages[stage].shader {
                 None => Ok(None),
                 Some(shader) => shader.code().map(Some).ok_or(()),
@@ -8498,7 +8511,15 @@ impl Exec {
                 }
                 draw => draw,
             };
-            self.draw_staged(state, draw, &vs, gs, hs, ds, ps);
+            self.draw_staged(
+                state,
+                draw,
+                vs,
+                gs.cloned(),
+                hs.cloned(),
+                ds.cloned(),
+                ps.cloned(),
+            );
             // After, as the stages before the draw end the pass it was in.
             if self.dump.is_some() {
                 self.dump_draw(state, &format!("staged {draw:?}"), &[VS, HS, DS, GS, PS]);
@@ -8515,7 +8536,7 @@ impl Exec {
         if encoder.is_null() {
             return;
         }
-        let Some(pipe) = self.pipeline(state, PIPE_VERTEX, &vs, None, ps.as_ref()) else {
+        let Some(pipe) = self.pipeline(state, PIPE_VERTEX, vs, None, ps) else {
             return;
         };
         if !self.fixed_function(encoder, state) {
@@ -8524,7 +8545,7 @@ impl Exec {
         self.set_pipeline(encoder, &pipe);
         self.bind_vertices(encoder, state, &pipe);
         let no_uavs: [Option<Ref<View>>; UAV_SLOTS] = nones();
-        self.bind(encoder, 0, &vs, &state.stages[VS], &no_uavs);
+        self.bind(encoder, 0, vs, &state.stages[VS], &no_uavs);
         if let Some(ps) = &ps {
             self.bind(encoder, 1, ps, &state.stages[PS], &state.ps_uavs);
         }
@@ -9109,7 +9130,7 @@ impl Exec {
         let Some(cs) = state.stages[CS].shader.as_ref().and_then(|s| s.code()) else {
             return;
         };
-        let Some(pipeline) = compute_pipeline(&self.gpu, &cs) else {
+        let Some(pipeline) = compute_pipeline(&self.gpu, cs) else {
             return;
         };
         // A frame dump notes the group counts an indirect dispatch reads,
@@ -9125,7 +9146,7 @@ impl Exec {
             self.bound.pipeline = pipeline as usize;
             msg!(encoder, "setComputePipelineState:", pipeline => Id; ());
         }
-        self.bind(encoder, 2, &cs, &state.stages[CS], &state.stages[CS].uavs);
+        self.bind(encoder, 2, cs, &state.stages[CS], &state.stages[CS].uavs);
         if self.dump.is_some() {
             self.dump_draw(state, &what, &[CS]);
         }
@@ -9535,6 +9556,7 @@ impl Exec {
         };
         let mut m = lock(memory);
         m.data = buffer_contents(fresh.id());
+        r.buffer_id.store(fresh.id(), Relaxed);
         let old = std::mem::replace(&mut m.current, fresh);
         m.spare.push_back((old, r.used.load(Relaxed)));
         r.used.store(0, Relaxed);
@@ -9564,6 +9586,7 @@ impl Exec {
         };
         m.data = buffer_contents(fresh.id());
         m.game_data = m.data;
+        r.buffer_id.store(fresh.id(), Relaxed);
         let old = std::mem::replace(&mut m.current, fresh);
         m.spare.push_back((old, used));
         r.used.store(0, Relaxed);
@@ -11381,6 +11404,9 @@ struct Worker {
     /// Calls recorded, and calls run.
     queued: AtomicU64,
     ran: AtomicU64,
+    /// How many calls a game thread asleep in `wait_for` wants run, or
+    /// u64::MAX, so the thread can wake it as soon as they have.
+    wanted: AtomicU64,
     /// Calls recorded up to the last Present.
     last_frame: AtomicU64,
 }
@@ -11403,6 +11429,11 @@ const WORKER_SPIN: Duration = Duration::from_micros(200);
 /// Present, for JUSTONMAC_LOG.
 static FRAME_SYNCS: AtomicU32 = AtomicU32::new(0);
 
+/// How long the encoding thread had nothing to do, and how long Present
+/// waited for it, since the last Present, for the frame log.
+static FRAME_IDLE_NS: AtomicU64 = AtomicU64::new(0);
+static FRAME_BEHIND_NS: AtomicU64 = AtomicU64::new(0);
+
 impl Worker {
     fn start(imm: Arc<Mutex<Imm>>) -> Arc<Worker> {
         let worker = Arc::new(Worker {
@@ -11411,6 +11442,7 @@ impl Worker {
             caught_up: Condvar::new(),
             queued: AtomicU64::new(0),
             ran: AtomicU64::new(0),
+            wanted: AtomicU64::new(u64::MAX),
             last_frame: AtomicU64::new(0),
         });
         let serving = worker.clone();
@@ -11472,7 +11504,7 @@ impl Worker {
                 }
                 std::mem::swap(&mut queue.calls, &mut calls);
             }
-            let count = calls.count as u64;
+            FRAME_IDLE_NS.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
             {
                 let mut imm = lock(imm);
                 autoreleasepool(|| {
@@ -11484,15 +11516,26 @@ impl Worker {
                         if ran.is_err() {
                             log_once("d3d11: a call panicked on the encoding thread");
                         }
+                        // Counted as each runs, so a Present waiting for the
+                        // frame before goes on without waiting for the rest.
+                        let ran = self.ran.fetch_add(1, SeqCst) + 1;
+                        if ran >= self.wanted.load(SeqCst) {
+                            self.wake_waiters();
+                        }
                     });
                 });
             }
-            self.ran.fetch_add(count, Release);
-            let mut queue = lock(&self.queue);
-            if queue.waiting {
-                queue.waiting = false;
-                self.caught_up.notify_all();
-            }
+            self.wake_waiters();
+        }
+    }
+
+    /// Wakes the game threads waiting in `wait_for`, to look again.
+    fn wake_waiters(&self) {
+        let mut queue = lock(&self.queue);
+        if queue.waiting {
+            queue.waiting = false;
+            self.wanted.store(u64::MAX, SeqCst);
+            self.caught_up.notify_all();
         }
     }
 
@@ -11505,8 +11548,12 @@ impl Worker {
                 continue;
             }
             let mut queue = lock(&self.queue);
-            while self.ran.load(Acquire) < calls {
+            loop {
                 queue.waiting = true;
+                self.wanted.fetch_min(calls, SeqCst);
+                if self.ran.load(SeqCst) >= calls {
+                    break;
+                }
                 queue = self
                     .caught_up
                     .wait(queue)
@@ -11525,7 +11572,9 @@ impl Worker {
     /// game can't run ahead of what's shown.
     fn end_frame(&self) {
         let previous = self.last_frame.swap(self.queued.load(Acquire), AcqRel);
+        let start = Instant::now();
         self.wait_for(previous);
+        FRAME_BEHIND_NS.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
     }
 }
 
@@ -11739,6 +11788,29 @@ impl Context {
         self.run(move |imm| change(&mut imm.st));
     }
 
+    /// Like `set_unless`, with what's set in `data`. The encoding thread
+    /// moves it in with `take`, rather than copying it with `copy`, so it
+    /// doesn't change the reference counts the game's threads share.
+    fn set_moving<D: Send + Sync + 'static>(
+        &self,
+        same: impl FnOnce(&State) -> bool,
+        data: D,
+        copy: impl Fn(&mut State, &D) + Send + Sync + 'static,
+        take: impl FnOnce(&mut State, D) + Send + 'static,
+    ) {
+        if self.worker.is_none() {
+            return self.run(move |imm| copy(&mut imm.st, &data));
+        }
+        {
+            let mut shadow = lock(&self.shadow);
+            if same(&shadow) {
+                return;
+            }
+            copy(&mut shadow, &data);
+        }
+        self.run_once(move |imm| take(&mut imm.st, data));
+    }
+
     /// The bindings as the game has set them, for getters, which then
     /// don't wait for the encoding thread.
     fn bindings(&self) -> Bindings<'_> {
@@ -11821,6 +11893,66 @@ impl<T: Default> Few<T> {
             Few::Heap((0..count).map(item).collect())
         }
     }
+}
+
+impl<T> Few<T> {
+    /// Hands each item to `f`, with its index.
+    fn each(self, mut f: impl FnMut(usize, T)) {
+        match self {
+            Few::Inline(count, items) => {
+                for (i, item) in items.into_iter().take(count).enumerate() {
+                    f(i, item)
+                }
+            }
+            Few::Heap(items) => {
+                for (i, item) in items.into_iter().enumerate() {
+                    f(i, item)
+                }
+            }
+        }
+    }
+}
+
+/// Sets slots from the game's list of references, keeping only those
+/// `keep` lets bind.
+unsafe fn set_list<T: 'static>(
+    context: &Context,
+    same: impl FnOnce(&State) -> bool,
+    start: u32,
+    list: Few<Option<Ref<T>>>,
+    slots: fn(&mut State) -> &mut [Option<Ref<T>>],
+    keep: fn(&State, &Ref<T>) -> bool,
+) {
+    let put = move |st: &mut State, i: usize, item: Option<Ref<T>>| {
+        let item = item.filter(|item| keep(st, item));
+        if let Some(slot) = slots(st).get_mut(start as usize + i) {
+            *slot = item;
+        }
+    };
+    let copy = move |st: &mut State, list: &Few<Option<Ref<T>>>| {
+        for (i, item) in list.iter().enumerate() {
+            put(st, i, item.clone());
+        }
+    };
+    let take =
+        move |st: &mut State, list: Few<Option<Ref<T>>>| list.each(|i, item| put(st, i, item));
+    context.set_moving(same, list, copy, take);
+}
+
+fn cbs<const S: usize>(st: &mut State) -> &mut [Option<Ref<Resource>>] {
+    &mut st.stages[S].cbs
+}
+
+fn srvs<const S: usize>(st: &mut State) -> &mut [Option<Ref<View>>] {
+    &mut st.stages[S].srvs
+}
+
+fn samplers<const S: usize>(st: &mut State) -> &mut [Option<Ref<StateObject>>] {
+    &mut st.stages[S].samplers
+}
+
+fn any<T>(_: &State, _: &Ref<T>) -> bool {
+    true
 }
 
 impl<T> Deref for Few<T> {
@@ -11939,10 +12071,7 @@ unsafe extern "win64" fn set_cbs<const S: usize>(
         return;
     }
     let same = |st: &State| same_slots(&st.stages[S].cbs, start, count, list, |cb| cb);
-    let list = refs(list, count);
-    (*this).set_unless(same, move |st| {
-        set_slots(&mut st.stages[S].cbs, start, &list)
-    });
+    set_list(&*this, same, start, refs(list, count), cbs::<S>, any);
 }
 
 unsafe extern "win64" fn set_srvs<const S: usize>(
@@ -11967,15 +12096,8 @@ unsafe extern "win64" fn set_srvs<const S: usize>(
         };
         same_slots(&st.stages[S].srvs, start, count, list, want)
     };
-    let list = refs(list, count);
-    (*this).set_unless(same, move |st| {
-        for (i, view) in list.iter().enumerate() {
-            let view = view.clone().filter(|view| !st.writing(view));
-            if let Some(slot) = st.stages[S].srvs.get_mut(start as usize + i) {
-                *slot = view;
-            }
-        }
-    });
+    let readable = |st: &State, view: &Ref<View>| !st.writing(view);
+    set_list(&*this, same, start, refs(list, count), srvs::<S>, readable);
 }
 
 unsafe extern "win64" fn set_samplers<const S: usize>(
@@ -11993,10 +12115,7 @@ unsafe extern "win64" fn set_samplers<const S: usize>(
         return;
     }
     let same = |st: &State| same_slots(&st.stages[S].samplers, start, count, list, |s| s);
-    let list = refs(list, count);
-    (*this).set_unless(same, move |st| {
-        set_slots(&mut st.stages[S].samplers, start, &list)
-    });
+    set_list(&*this, same, start, refs(list, count), samplers::<S>, any);
 }
 
 unsafe extern "win64" fn set_shader<const S: usize>(
@@ -12488,17 +12607,25 @@ unsafe extern "win64" fn ctx_ia_set_vertex_buffers(
     let buffers = refs(list, count);
     let strides = Few::new(count as usize, |i| number(strides, i));
     let offsets = Few::new(count as usize, |i| number(offsets, i));
-    (*this).set_unless(same, move |st| {
-        for (i, buffer) in buffers.iter().enumerate() {
-            if let Some(slot) = st.vbs.get_mut(start as usize + i) {
-                *slot = VertexBuffer {
-                    buffer: buffer.clone(),
-                    stride: strides[i],
-                    offset: offsets[i],
-                };
-            }
+    let put = move |st: &mut State, i: usize, buffer: Option<Ref<Resource>>, at: (u32, u32)| {
+        if let Some(slot) = st.vbs.get_mut(start as usize + i) {
+            *slot = VertexBuffer {
+                buffer,
+                stride: at.0,
+                offset: at.1,
+            };
         }
-    });
+    };
+    type Buffers = (Few<Option<Ref<Resource>>>, Few<u32>, Few<u32>);
+    let copy = move |st: &mut State, (buffers, strides, offsets): &Buffers| {
+        for (i, buffer) in buffers.iter().enumerate() {
+            put(st, i, buffer.clone(), (strides[i], offsets[i]));
+        }
+    };
+    let take = move |st: &mut State, (buffers, strides, offsets): Buffers| {
+        buffers.each(|i, buffer| put(st, i, buffer, (strides[i], offsets[i])));
+    };
+    (*this).set_moving(same, (buffers, strides, offsets), copy, take);
 }
 
 unsafe extern "win64" fn ctx_ia_set_index_buffer(
@@ -13709,6 +13836,8 @@ fn frame_done(chain: &SwapChain, start: Instant) {
             wait_ms: wait_ns as f64 / 1e6,
             encoders: encoders[COUNT_RENDER] + encoders[COUNT_BLIT] + encoders[COUNT_COMPUTE],
             gpu_ms: gpu_ns as f64 / 1e6,
+            idle_ms: FRAME_IDLE_NS.swap(0, Relaxed) as f64 / 1e6,
+            behind_ms: FRAME_BEHIND_NS.swap(0, Relaxed) as f64 / 1e6,
             ..Default::default()
         };
         lock(log).present(now, counts);

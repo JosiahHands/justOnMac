@@ -1128,6 +1128,8 @@ fn logs_frames_and_their_rates() {
                 wait_ms: if i == 50 { 40.0 } else { 0.0 },
                 encoders: 3,
                 gpu_ms: 4.0,
+                idle_ms: if i == 50 { 0.0 } else { 2.0 },
+                behind_ms: 1.0,
                 ..Default::default()
             };
             log.present(now, counts);
@@ -1152,6 +1154,11 @@ fn logs_frames_and_their_rates() {
     assert_eq!(stats.average_encoders, 3.0);
     assert_eq!(stats.wait_ms, 40.0);
     assert_eq!(stats.average_gpu_ms, 4.0);
+    assert!((stats.average_idle_ms - 1.98).abs() < 1e-9);
+    assert_eq!(stats.average_behind_ms, 1.0);
+    // The slowest 1% is the 50 ms frame, when the encoder had no rest.
+    assert_eq!(stats.slow_idle_ms, 0.0);
+    assert_eq!(stats.slow_draws, 10.0);
 
     // Skipping the start leaves out the slow frame.
     let later = frames::stats(&frames, 0.31, None).unwrap();

@@ -7,7 +7,7 @@
 //! The file is text, one frame a line, after a header line:
 //!
 //! ```text
-//! seconds,frame_ms,present_ms,draws,wait_ms,encoders,gpu_ms
+//! seconds,frame_ms,present_ms,draws,wait_ms,encoders,gpu_ms,idle_ms,behind_ms
 //! ```
 //!
 //! - `seconds`: when the game presented it, since the first frame.
@@ -21,13 +21,19 @@
 //! - `gpu_ms`: how long the GPU was busy with command buffers that
 //!   finished since the frame before. Near `frame_ms`, the GPU holds the
 //!   frame rate back.
+//! - `idle_ms`: how long the thread that encodes Metal commands had
+//!   nothing to do since the frame before. Near 0, it holds the frame
+//!   rate back.
+//! - `behind_ms`: how long the game's Present waited for that thread to
+//!   finish the frame before.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-pub const HEADER: &str = "seconds,frame_ms,present_ms,draws,wait_ms,encoders,gpu_ms";
+pub const HEADER: &str =
+    "seconds,frame_ms,present_ms,draws,wait_ms,encoders,gpu_ms,idle_ms,behind_ms";
 
 /// One frame's line in the log.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -39,19 +45,23 @@ pub struct Frame {
     pub wait_ms: f64,
     pub encoders: u32,
     pub gpu_ms: f64,
+    pub idle_ms: f64,
+    pub behind_ms: f64,
 }
 
 impl Frame {
     pub fn line(&self) -> String {
         format!(
-            "{:.4},{:.3},{:.3},{},{:.3},{},{:.3}",
+            "{:.4},{:.3},{:.3},{},{:.3},{},{:.3},{:.3},{:.3}",
             self.seconds,
             self.frame_ms,
             self.present_ms,
             self.draws,
             self.wait_ms,
             self.encoders,
-            self.gpu_ms
+            self.gpu_ms,
+            self.idle_ms,
+            self.behind_ms
         )
     }
 
@@ -66,6 +76,8 @@ impl Frame {
             wait_ms: number().unwrap_or(0.0),
             encoders: number().unwrap_or(0.0) as u32,
             gpu_ms: number().unwrap_or(0.0),
+            idle_ms: number().unwrap_or(0.0),
+            behind_ms: number().unwrap_or(0.0),
         })
     }
 }
@@ -146,6 +158,13 @@ pub struct Stats {
     pub average_encoders: f64,
     pub wait_ms: f64,
     pub average_gpu_ms: f64,
+    pub average_idle_ms: f64,
+    pub average_behind_ms: f64,
+    /// The slowest 1% of frames' average draws, GPU time and encoding
+    /// thread idle time.
+    pub slow_draws: f64,
+    pub slow_gpu_ms: f64,
+    pub slow_idle_ms: f64,
 }
 
 /// The stats of frames from `skip` seconds in, for `length` seconds.
@@ -162,6 +181,12 @@ pub fn stats(frames: &[Frame], skip: f64, length: Option<f64>) -> Option<Stats> 
     let total_ms: f64 = frames.iter().map(|f| f.frame_ms).sum();
     let mut times: Vec<f64> = frames.iter().map(|f| f.frame_ms).collect();
     times.sort_by(|a, b| b.total_cmp(a));
+    let mut by_time = frames.clone();
+    by_time.sort_by(|a, b| b.frame_ms.total_cmp(&a.frame_ms));
+    let slow = &by_time[..((count as f64 * 0.01).ceil() as usize).clamp(1, count)];
+    let mean = |frames: &[&Frame], value: fn(&Frame) -> f64| {
+        frames.iter().map(|f| value(f)).sum::<f64>() / frames.len() as f64
+    };
     let slowest = |fraction: f64| {
         let n = ((count as f64 * fraction).ceil() as usize).clamp(1, count);
         let ms = times[..n].iter().sum::<f64>() / n as f64;
@@ -181,7 +206,12 @@ pub fn stats(frames: &[Frame], skip: f64, length: Option<f64>) -> Option<Stats> 
         average_draws: frames.iter().map(|f| f.draws as f64).sum::<f64>() / count as f64,
         average_encoders: frames.iter().map(|f| f.encoders as f64).sum::<f64>() / count as f64,
         wait_ms: frames.iter().map(|f| f.wait_ms).sum(),
-        average_gpu_ms: frames.iter().map(|f| f.gpu_ms).sum::<f64>() / count as f64,
+        average_gpu_ms: mean(&frames, |f| f.gpu_ms),
+        average_idle_ms: mean(&frames, |f| f.idle_ms),
+        average_behind_ms: mean(&frames, |f| f.behind_ms),
+        slow_draws: mean(slow, |f| f.draws as f64),
+        slow_gpu_ms: mean(slow, |f| f.gpu_ms),
+        slow_idle_ms: mean(slow, |f| f.idle_ms),
     })
 }
 
@@ -202,6 +232,17 @@ impl std::fmt::Display for Stats {
         writeln!(f, "draws a frame:   {:.0}", self.average_draws)?;
         writeln!(f, "passes a frame:  {:.0}", self.average_encoders)?;
         writeln!(f, "GPU busy:        {:.2} ms a frame", self.average_gpu_ms)?;
+        writeln!(f, "encoder idle:    {:.2} ms a frame", self.average_idle_ms)?;
+        writeln!(
+            f,
+            "Present behind:  {:.2} ms a frame",
+            self.average_behind_ms
+        )?;
+        writeln!(
+            f,
+            "slowest 1%:      {:.0} draws, GPU busy {:.2} ms, encoder idle {:.2} ms",
+            self.slow_draws, self.slow_gpu_ms, self.slow_idle_ms
+        )?;
         write!(f, "compile waits:   {:.1} ms", self.wait_ms)
     }
 }
