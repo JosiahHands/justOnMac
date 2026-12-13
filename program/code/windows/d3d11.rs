@@ -10050,8 +10050,84 @@ unsafe fn depth_floats_to_d3d(info: Fmt, data: *mut u8, layout: Sub) {
 // of dynamic buffers don't wait: they get memory nothing uses straight
 // away, and the thread switches the buffer to it when it gets to the Map.
 
-/// A recorded call of the immediate context.
-type Call = Box<dyn FnOnce(&mut Imm) + Send>;
+/// Recorded calls of the immediate context, each stored in place after a
+/// header, so recording one allocates nothing once the buffer has grown.
+/// Boxing each call cost the encoding thread more in freeing them, which
+/// macOS does slowly for memory another thread allocated, than in
+/// encoding.
+#[derive(Default)]
+struct Calls {
+    words: Vec<std::mem::MaybeUninit<u64>>,
+    count: usize,
+}
+
+// SAFETY: only calls that are Send go in.
+unsafe impl Send for Calls {}
+
+/// Runs the call stored at the pointer, or with None only drops it.
+type Thunk = unsafe fn(*mut u8, Option<&mut Imm>);
+
+unsafe fn thunk<F: FnOnce(&mut Imm)>(at: *mut u8, imm: Option<&mut Imm>) {
+    let call = ptr::read(at.cast::<F>());
+    if let Some(imm) = imm {
+        call(imm)
+    }
+}
+
+/// Each call's header: its thunk, and its size in words.
+const CALL_HEADER: usize = 2;
+
+impl Calls {
+    fn push<F: FnOnce(&mut Imm) + Send + 'static>(&mut self, call: F) {
+        if align_of::<F>() > 8 {
+            let call: Box<dyn FnOnce(&mut Imm) + Send> = Box::new(call);
+            return self.push_aligned(move |imm: &mut Imm| call(imm));
+        }
+        self.push_aligned(call)
+    }
+
+    fn push_aligned<F: FnOnce(&mut Imm) + Send + 'static>(&mut self, call: F) {
+        debug_assert!(align_of::<F>() <= 8);
+        let words = size_of::<F>().div_ceil(8);
+        let at = self.words.len();
+        self.words.reserve(CALL_HEADER + words);
+        // SAFETY: there's room, and the call is aligned to 8 bytes.
+        unsafe {
+            let base = self.words.as_mut_ptr().add(at);
+            base.cast::<Thunk>().write(thunk::<F>);
+            base.add(1).cast::<usize>().write(words);
+            base.add(CALL_HEADER).cast::<F>().write(call);
+            self.words.set_len(at + CALL_HEADER + words);
+        }
+        self.count += 1;
+    }
+
+    /// Hands each call to `each` in order, which must run or drop it.
+    fn drain(&mut self, mut each: impl FnMut(Thunk, *mut u8)) {
+        let len = self.words.len();
+        // The calls move out as they go, so the buffer forgets them first.
+        // If `each` panics, the rest leak.
+        unsafe { self.words.set_len(0) };
+        let base = self.words.as_mut_ptr();
+        let mut i = 0;
+        while i < len {
+            // SAFETY: `push` wrote a header here and the call after it.
+            unsafe {
+                let thunk = base.add(i).cast::<Thunk>().read();
+                let words = base.add(i + 1).cast::<usize>().read();
+                each(thunk, base.add(i + CALL_HEADER).cast());
+                i += CALL_HEADER + words;
+            }
+        }
+        self.count = 0;
+    }
+}
+
+impl Drop for Calls {
+    fn drop(&mut self) {
+        self.drain(|thunk, at| unsafe { thunk(at, None) });
+    }
+}
 
 /// A context's bindings, locked: see `Context::bindings`.
 enum Bindings<'a> {
@@ -10084,7 +10160,7 @@ struct Worker {
 
 #[derive(Default)]
 struct Queue {
-    calls: Vec<Call>,
+    calls: Calls,
     /// The thread waits for `work`.
     sleeping: bool,
     /// A game thread waits for `caught_up`.
@@ -10113,12 +10189,21 @@ impl Worker {
         let serving = worker.clone();
         std::thread::Builder::new()
             .name("d3d11 encoder".into())
-            .spawn(move || serving.serve(&imm))
+            .spawn(move || {
+                // The game's frame waits for this thread, so it shouldn't
+                // wait for a fast core.
+                unsafe extern "C" {
+                    fn pthread_set_qos_class_self_np(class: u32, priority: i32) -> i32;
+                }
+                const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+                unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
+                serving.serve(&imm)
+            })
             .expect("the encoding thread starts");
         worker
     }
 
-    fn push(&self, call: Call) {
+    fn push(&self, call: impl FnOnce(&mut Imm) + Send + 'static) {
         let mut queue = lock(&self.queue);
         queue.calls.push(call);
         self.queued.fetch_add(1, Release);
@@ -10135,17 +10220,20 @@ impl Worker {
     }
 
     fn serve(&self, imm: &Mutex<Imm>) {
-        let mut calls = Vec::new();
+        let mut calls = Calls::default();
         loop {
             let start = Instant::now();
+            // Reading the clock costs more than a look at the count.
+            let mut spins = 0u32;
             while self.queued.load(Acquire) == self.ran.load(Relaxed)
-                && start.elapsed() < WORKER_SPIN
+                && (!spins.is_multiple_of(64) || start.elapsed() < WORKER_SPIN)
             {
+                spins = spins.wrapping_add(1);
                 std::hint::spin_loop();
             }
             {
                 let mut queue = lock(&self.queue);
-                while queue.calls.is_empty() {
+                while queue.calls.count == 0 {
                     if queue.stop {
                         return;
                     }
@@ -10157,18 +10245,19 @@ impl Worker {
                 }
                 std::mem::swap(&mut queue.calls, &mut calls);
             }
-            let count = calls.len() as u64;
+            let count = calls.count as u64;
             {
                 let mut imm = lock(imm);
                 autoreleasepool(|| {
-                    for call in calls.drain(..) {
-                        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            call(&mut imm)
-                        }));
+                    calls.drain(|thunk, at| {
+                        let ran =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                                thunk(at, Some(&mut imm))
+                            }));
                         if ran.is_err() {
                             log_once("d3d11: a call panicked on the encoding thread");
                         }
-                    }
+                    });
                 });
             }
             self.ran.fetch_add(count, Release);
@@ -10380,7 +10469,7 @@ impl Context {
     /// The immediate context's encoding thread runs its calls, in order.
     fn run(&self, call: impl Fn(&mut Imm) + Send + Sync + 'static) {
         if let Some(worker) = &self.worker {
-            return worker.push(Box::new(call));
+            return worker.push(call);
         }
         call(&mut lock(&self.imm));
         if self.deferred {
@@ -10391,7 +10480,7 @@ impl Context {
     /// Like `run`, for the immediate context's calls, which run once.
     fn run_once(&self, call: impl FnOnce(&mut Imm) + Send + 'static) {
         match &self.worker {
-            Some(worker) => worker.push(Box::new(call)),
+            Some(worker) => worker.push(call),
             None => call(&mut lock(&self.imm)),
         }
     }
@@ -10459,16 +10548,44 @@ unsafe extern "win64" fn device_create_deferred_context(
     S_OK
 }
 
-unsafe fn refs<T>(list: *const *mut T, count: u32) -> Vec<Option<Ref<T>>> {
-    (0..count as usize)
-        .map(|i| {
-            if list.is_null() {
-                None
-            } else {
-                Ref::from_raw(*list.add(i))
-            }
-        })
-        .collect()
+unsafe fn refs<T>(list: *const *mut T, count: u32) -> Few<Option<Ref<T>>> {
+    Few::new(count as usize, |i| {
+        if list.is_null() {
+            None
+        } else {
+            Ref::from_raw(*list.add(i))
+        }
+    })
+}
+
+/// A short list kept in place, so a recorded call that holds one doesn't
+/// allocate, and the encoding thread doesn't free.
+enum Few<T> {
+    Inline(usize, [T; 16]),
+    Heap(Vec<T>),
+}
+
+impl<T: Default> Few<T> {
+    fn new(count: usize, mut item: impl FnMut(usize) -> T) -> Few<T> {
+        if count <= 16 {
+            Few::Inline(
+                count,
+                std::array::from_fn(|i| if i < count { item(i) } else { T::default() }),
+            )
+        } else {
+            Few::Heap((0..count).map(item).collect())
+        }
+    }
+}
+
+impl<T> Deref for Few<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        match self {
+            Few::Inline(count, items) => &items[..*count],
+            Few::Heap(items) => items,
+        }
+    }
 }
 
 /// Sets the hidden counters of UAVs being bound, except where the count
@@ -10572,11 +10689,12 @@ unsafe extern "win64" fn set_srvs<const S: usize>(
     }
     let list = refs(list, count);
     (*this).set(move |st| {
-        let list: Vec<_> = list
-            .iter()
-            .map(|view| view.clone().filter(|view| !st.writing(view)))
-            .collect();
-        set_slots(&mut st.stages[S].srvs, start, &list);
+        for (i, view) in list.iter().enumerate() {
+            let view = view.clone().filter(|view| !st.writing(view));
+            if let Some(slot) = st.stages[S].srvs.get_mut(start as usize + i) {
+                *slot = view;
+            }
+        }
     });
 }
 
@@ -11060,24 +11178,8 @@ unsafe extern "win64" fn ctx_ia_set_vertex_buffers(
         return;
     }
     let buffers = refs(list, count);
-    let strides: Vec<u32> = (0..count as usize)
-        .map(|i| {
-            if strides.is_null() {
-                0
-            } else {
-                *strides.add(i)
-            }
-        })
-        .collect();
-    let offsets: Vec<u32> = (0..count as usize)
-        .map(|i| {
-            if offsets.is_null() {
-                0
-            } else {
-                *offsets.add(i)
-            }
-        })
-        .collect();
+    let strides = Few::new(count as usize, |i| number(strides, i));
+    let offsets = Few::new(count as usize, |i| number(offsets, i));
     (*this).set(move |st| {
         for (i, buffer) in buffers.iter().enumerate() {
             if let Some(slot) = st.vbs.get_mut(start as usize + i) {
