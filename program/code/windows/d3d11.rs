@@ -546,6 +546,23 @@ fn count(what: usize) {
     FRAME_ENCODERS[what].fetch_add(1, Relaxed);
 }
 
+/// Render passes since the last Present that draw into the same targets as
+/// the pass before them, which something else ended, then how many of them
+/// each [`Broke`] ended, for JUSTONMAC_LOG.
+static FRAME_AGAIN: [AtomicU32; 6] = [const { AtomicU32::new(0) }; 6];
+
+/// What ended a render pass that a later one carries on.
+#[derive(Clone, Copy)]
+enum Broke {
+    Blit = 1,
+    Compute = 2,
+    Clear = 4,
+    /// A pass of its own, such as a resolve.
+    Other = 8,
+    /// Sending the command buffer.
+    Flush = 16,
+}
+
 /// Time the game's threads waited for shaders and pipelines to compile
 /// since the last Present, in nanoseconds.
 static FRAME_WAIT_NS: AtomicU64 = AtomicU64::new(0);
@@ -2125,6 +2142,9 @@ struct Compiled {
     /// `buffer_entry` for vertex shaders, `draw_entry` for geometry shaders.
     extra: Option<Mtl>,
     uses: Uses,
+    /// Whether it writes SV_RenderTargetArrayIndex, which pipelines need
+    /// to know. Looking through the MSL for each draw costs too much.
+    picks_layer: bool,
     shader: Translated,
 }
 
@@ -2363,6 +2383,7 @@ unsafe fn build(device: Id, key: u64, shader: Translated) -> Option<Arc<Compiled
         function,
         extra,
         uses,
+        picks_layer: shader.msl.contains("[[render_target_array_index]]"),
         shader,
     }))
 }
@@ -6738,6 +6759,9 @@ struct Exec {
     /// need them, when nothing in `commands` writes what they read. That
     /// saves ending the render pass for each such draw.
     sides: [Side; 2],
+    /// The targets of the last pass draws began, and the [`Broke`]s since.
+    last_targets: Option<PassKey>,
+    broke: u8,
 }
 
 /// The side command buffer that runs vertex shaders into buffers.
@@ -6857,7 +6881,7 @@ fn bits(mask: u32) -> impl Iterator<Item = u32> {
 /// draws, if it writes SV_RenderTargetArrayIndex; otherwise 0. The vertex
 /// function's MSL says so, which covers geometry shaders too.
 fn topology_class(state: &State, mode: u8, vs: &Compiled) -> u8 {
-    if !vs.shader.msl.contains("[[render_target_array_index]]") {
+    if !vs.picks_layer {
         return 0;
     }
     match mode {
@@ -6937,7 +6961,13 @@ impl Exec {
             keep: Vec::new(),
             early: None,
             sides: Default::default(),
+            last_targets: None,
+            broke: 0,
         }
+    }
+
+    fn broke(&mut self, why: Broke) {
+        self.broke |= why as u8;
     }
 
     /// Swaps the command buffer, encoder and what's bound with side `i`'s,
@@ -7103,6 +7133,7 @@ impl Exec {
     unsafe fn flush(&mut self) {
         self.flush_clears();
         self.end_encoder();
+        self.broke(Broke::Flush);
         if let Some((commands, blit)) = self.early.take() {
             msg!(blit.id(), "endEncoding"; ());
             msg!(commands.id(), "commit"; ());
@@ -7204,6 +7235,7 @@ impl Exec {
             let commands = self.commands();
             self.encoder = Mtl::retain(msg!(commands, "blitCommandEncoder"));
             count(COUNT_BLIT);
+            self.broke(Broke::Blit);
             self.kind = ENC_BLIT;
         }
         self.encoder.as_ref().map_or(null_mut(), Mtl::id)
@@ -7216,6 +7248,7 @@ impl Exec {
             let commands = self.commands();
             self.encoder = Mtl::retain(msg!(commands, "computeCommandEncoder"));
             count(COUNT_COMPUTE);
+            self.broke(Broke::Compute);
             self.kind = ENC_COMPUTE;
             *self.bound = Bound::default();
         }
@@ -7229,6 +7262,7 @@ impl Exec {
         }
         let clears = std::mem::take(&mut self.clears);
         self.end_encoder();
+        self.broke(Broke::Clear);
         for clear in &clears {
             self.wrote(&clear.view.resource);
             let mut key = PassKey {
@@ -7301,7 +7335,17 @@ impl Exec {
             self.mark(&view.resource);
             self.wrote(&view.resource);
         }
-        self.begin_pass(key, &mine);
+        if self.last_targets.as_ref() == Some(&key) {
+            FRAME_AGAIN[0].fetch_add(1, Relaxed);
+            for (i, counter) in FRAME_AGAIN[1..].iter().enumerate() {
+                if self.broke & (1 << i) != 0 {
+                    counter.fetch_add(1, Relaxed);
+                }
+            }
+        }
+        self.begin_pass(key.clone(), &mine);
+        self.last_targets = Some(key);
+        self.broke = 0;
         self.encoder.as_ref().map_or(null_mut(), Mtl::id)
     }
 
@@ -8401,6 +8445,7 @@ impl Exec {
         if self.kind != ENC_RENDER || self.pass.as_ref() != Some(&key) {
             self.flush_clears();
             self.end_encoder();
+            self.broke(Broke::Other);
             self.begin_pass(key, &[]);
         }
         let encoder = self.encoder.as_ref().map_or(null_mut(), Mtl::id);
@@ -9589,6 +9634,7 @@ impl Exec {
         msg!(attachment, "setResolveSlice:", dst_slice as usize => usize; ());
         let encoder = msg!(commands, "renderCommandEncoderWithDescriptor:", desc => Id);
         msg!(encoder, "endEncoding"; ());
+        self.broke(Broke::Other);
         self.mark(src);
         self.mark(dst);
         self.wrote(dst);
@@ -11459,6 +11505,7 @@ unsafe extern "win64" fn swap_chain_present(this: *mut SwapChain, sync: u32, fla
     let draws = FRAME_DRAWS.swap(0, Relaxed);
     let wait_ns = FRAME_WAIT_NS.swap(0, Relaxed);
     let encoders = FRAME_ENCODERS.each_ref().map(|c| c.swap(0, Relaxed));
+    let again = FRAME_AGAIN.each_ref().map(|c| c.swap(0, Relaxed));
     if let Some(log) = frame_log() {
         let now = Instant::now();
         let present_ms = now.saturating_duration_since(start).as_secs_f64() * 1000.0;
@@ -11469,9 +11516,13 @@ unsafe extern "win64" fn swap_chain_present(this: *mut SwapChain, sync: u32, fla
         && let Some(rate) = lock(&chain.frame_rate).present(Instant::now())
     {
         let [render, blit, compute, staged] = encoders;
+        let [again, blits, computes, clears, others, flushes] = again;
         crate::log!(
             "d3d11: {rate:.1} frames a second; the last had {draws} draws, {render} render \
-             passes, {blit} blits, {compute} compute passes and {staged} staged draws"
+             passes, {blit} blits, {compute} compute passes and {staged} staged draws. \
+             {again} passes went on with the last one's targets, after {blits} blits, \
+             {computes} compute passes, {clears} clears, {others} other passes and \
+             {flushes} flushes"
         );
     }
     S_OK

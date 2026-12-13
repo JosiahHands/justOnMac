@@ -1409,25 +1409,26 @@ pub mod handles {
             return false;
         }
         let now = Instant::now();
-        let waiters = waitable.waiters(&locked, |waiters| waiters.clone());
-        for waiter in waiters {
-            // Taking an auto-reset event resets it, so nobody after gets it.
-            let ended = waiter.wait(&locked, |wait| match wait {
+        let mut waiters = waitable.waiters(&locked, |waiters| waiters.clone());
+        // Taking an auto-reset event resets it, so nobody after gets it.
+        waiters.retain(|waiter| {
+            waiter.wait(&locked, |wait| match wait {
                 Some(wait) if wait.done.is_none() => {
                     wait.done = complete(&locked, &wait.objects, wait.all, waiter.key, now);
                     wait.done.is_some()
                 }
                 _ => false,
-            });
-            if ended {
-                waiter.wake.notify_one();
-            }
-        }
+            })
+        });
         waitable.with(&locked, |signal| {
             if let Signal::Event { set, .. } = signal {
                 *set = false;
             }
         });
+        drop(locked);
+        for waiter in waiters {
+            waiter.wake.notify_one();
+        }
         true
     }
 
@@ -1509,7 +1510,8 @@ pub mod handles {
         /// Changes the signal, then ends the waits it lets end, in the order
         /// they started, and wakes only those threads. Waking every waiter
         /// to look again would wake all of a job system's threads for each
-        /// job, and they'd queue for `SIGNALS`.
+        /// job, and they'd queue for `SIGNALS`. They wake once it's
+        /// unlocked, so they don't wake only to wait for it.
         pub fn change<R>(&self, work: impl FnOnce(&mut Signal) -> R) -> R {
             let locked = lock(&SIGNALS);
             let result = self.with(&locked, work);
@@ -1517,6 +1519,7 @@ pub mod handles {
             // A timer that will go off later wakes its waiters, so they
             // sleep until then.
             let timed = self.with(&locked, |signal| signal.due().is_some());
+            let mut wake = Vec::new();
             self.waiters(&locked, |waiters| {
                 for waiter in waiters.iter() {
                     let ended = waiter.wait(&locked, |wait| match wait {
@@ -1527,10 +1530,14 @@ pub mod handles {
                         _ => false,
                     });
                     if ended || timed {
-                        waiter.wake.notify_one();
+                        wake.push(waiter.clone());
                     }
                 }
             });
+            drop(locked);
+            for waiter in wake {
+                waiter.wake.notify_one();
+            }
             result
         }
 
