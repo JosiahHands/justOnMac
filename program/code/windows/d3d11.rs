@@ -1626,7 +1626,7 @@ impl Gpu {
             compute_pipelines: Mutex::default(),
             depth_states: Mutex::default(),
             dummies: Mutex::default(),
-            default_sampler: sampler(false)?,
+            default_sampler: new_sampler(device, &DEFAULT_SAMPLER)?,
             present: Mutex::default(),
             present_sampler: sampler(true)?,
             pack_depth: OnceLock::new(),
@@ -1953,6 +1953,9 @@ struct Uses {
     buffers: u32,
     textures: Vec<(u32, TexKind)>,
     samplers: u32,
+    /// Which sampler slot each texture slot is sampled with, as
+    /// `tN.sample(smpM, ...)` says.
+    pairs: Vec<(u32, u32)>,
     /// The vertex attributes it reads, each with whether it's a float, uint
     /// or int vector (`ELEMENT_FLOAT` and so on). Metal won't make a
     /// pipeline unless each one is in its vertex descriptor.
@@ -1999,8 +2002,37 @@ impl Uses {
             start = open + close + 2;
             rest = &msl[start..];
         }
+        uses.pairs = sampler_pairs(msl);
         uses
     }
+}
+
+/// The texture and sampler slots of each `tN.method(smpM` in `msl`.
+fn sampler_pairs(msl: &str) -> Vec<(u32, u32)> {
+    let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+    let mut pairs = Vec::new();
+    for (at, _) in msl.match_indices("(smp") {
+        let after = &msl[at + 4..];
+        let Ok(sampler) = after[..digits(after)].parse::<u32>() else {
+            continue;
+        };
+        // Back over `.method` to the texture's name.
+        let before = msl[..at].trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        let Some(before) = before.strip_suffix('.') else {
+            continue;
+        };
+        let start = before.len() - before.bytes().rev().take_while(u8::is_ascii_digit).count();
+        let Ok(texture) = before[start..].parse::<u32>() else {
+            continue;
+        };
+        if before[..start].ends_with('t')
+            && !before[..start - 1].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            && !pairs.contains(&(texture, sampler))
+        {
+            pairs.push((texture, sampler));
+        }
+    }
+    pairs
 }
 
 /// Whether the struct member that ends at the end of `before`, such as
@@ -3927,7 +3959,10 @@ pub struct Resource {
     /// sees what the GPU wrote.
     written: AtomicU64,
     eviction: AtomicU32,
+    /// SetResourceMinLOD's clamp, as the app sees it and as draws see it,
+    /// which is set in order with them.
     min_lod: AtomicU32,
+    draw_min_lod: AtomicU32,
     kind: Kind,
 }
 
@@ -4202,6 +4237,7 @@ unsafe fn new_buffer_resource(
         written: AtomicU64::new(0),
         eviction: AtomicU32::new(0),
         min_lod: AtomicU32::new(0),
+        draw_min_lod: AtomicU32::new(0),
         kind: Kind::Buffer(Mutex::new(BufferMemory {
             current: buffer,
             data,
@@ -4353,6 +4389,7 @@ unsafe fn new_texture_resource(
         written: AtomicU64::new(0),
         eviction: AtomicU32::new(0),
         min_lod: AtomicU32::new(0),
+        draw_min_lod: AtomicU32::new(0),
         kind,
     });
     if !init.is_null() && resource.texture().is_some() {
@@ -5469,6 +5506,13 @@ impl StateObject {
             _ => None,
         }
     }
+
+    fn sampler_desc(&self) -> Option<&SamplerDesc> {
+        match &self.state {
+            StateDesc::Sampler(desc, _) => Some(desc),
+            _ => None,
+        }
+    }
 }
 
 unsafe fn finish_state(
@@ -5551,17 +5595,23 @@ unsafe extern "win64" fn device_create_rasterizer_state(
     finish_state(this, StateDesc::Raster(desc), hash_bytes(&desc), out)
 }
 
-unsafe extern "win64" fn device_create_sampler_state(
-    this: *mut Device,
-    desc: *const SamplerDesc,
-    out: *mut *mut StateObject,
-) -> i32 {
-    if desc.is_null() {
-        return E_INVALIDARG;
-    }
-    let desc = *desc;
-    let device = Arc::as_ref(&(*this).gpu).device;
-    let sampler = autoreleasepool(|| {
+/// Direct3D's sampler for slots with none bound.
+const DEFAULT_SAMPLER: SamplerDesc = SamplerDesc {
+    Filter: 0x15,
+    AddressU: 3,
+    AddressV: 3,
+    AddressW: 3,
+    MipLODBias: 0.0,
+    MaxAnisotropy: 1,
+    ComparisonFunc: 1,
+    BorderColor: [1.0; 4],
+    MinLOD: f32::MIN,
+    MaxLOD: f32::MAX,
+};
+
+/// A Metal sampler that samples as `desc` says.
+unsafe fn new_sampler(device: Id, desc: &SamplerDesc) -> Option<Mtl> {
+    autoreleasepool(|| {
         let d = msg!(msg!(class!("MTLSamplerDescriptor"), "alloc"), "init");
         let filter = desc.Filter;
         let anisotropic = filter & 0x40 != 0;
@@ -5611,7 +5661,19 @@ unsafe extern "win64" fn device_create_sampler_state(
         let sampler = msg!(device, "newSamplerStateWithDescriptor:", d => Id);
         msg!(d, "release"; ());
         Mtl::owned(sampler)
-    });
+    })
+}
+
+unsafe extern "win64" fn device_create_sampler_state(
+    this: *mut Device,
+    desc: *const SamplerDesc,
+    out: *mut *mut StateObject,
+) -> i32 {
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    let desc = *desc;
+    let sampler = new_sampler(Arc::as_ref(&(*this).gpu).device, &desc);
     let Some(sampler) = sampler else {
         return E_INVALIDARG;
     };
@@ -6307,6 +6369,8 @@ struct Exec {
     occlusion: Option<Ref<Query>>,
     frames: VecDeque<u64>,
     dump: Option<Box<Dump>>,
+    /// Samplers with a resource's min LOD added, by their description.
+    clamped_samplers: HashMap<[u32; 13], Mtl>,
 }
 
 fn bits(mask: u32) -> impl Iterator<Item = u32> {
@@ -6393,6 +6457,7 @@ impl Exec {
             occlusion: None,
             frames: VecDeque::new(),
             dump: None,
+            clamped_samplers: HashMap::new(),
         }
     }
 
@@ -6746,6 +6811,51 @@ impl Exec {
         }
     }
 
+    /// The sampler for slot `index` with the min LOD of the textures it
+    /// samples added, as SetResourceMinLOD asks; `None` if they have none.
+    /// Metal has no clamp on textures, so it goes in the sampler.
+    unsafe fn clamped_sampler(
+        &mut self,
+        s: &StageState,
+        pairs: &[(u32, u32)],
+        index: u32,
+        desc: &SamplerDesc,
+    ) -> Option<Id> {
+        let mut lods = pairs
+            .iter()
+            .filter(|(_, sampler)| *sampler == index)
+            .filter_map(|(t, _)| {
+                let view = s.srvs.get(*t as usize)?.as_ref()?;
+                let lod = f32::from_bits(view.resource.draw_min_lod.load(Relaxed));
+                // It counts from the resource's first mip, and the view's
+                // textures from the view's.
+                Some((lod - view.first_mip as f32).max(0.0))
+            });
+        let first = lods.next()?;
+        let mut lod = first;
+        for other in lods {
+            if other != first {
+                log_once(
+                    "a sampler samples textures with different min LODs, so it uses the largest",
+                );
+            }
+            lod = lod.max(other);
+        }
+        if lod <= 0.0 {
+            return None;
+        }
+        let mut desc = *desc;
+        desc.MinLOD = desc.MinLOD.max(lod);
+        let key: [u32; 13] = std::mem::transmute(desc);
+        if let Some(sampler) = self.clamped_samplers.get(&key) {
+            return Some(sampler.id());
+        }
+        let sampler = new_sampler(self.gpu.device, &desc)?;
+        let id = sampler.id();
+        self.clamped_samplers.insert(key, sampler);
+        Some(id)
+    }
+
     unsafe fn set_sampler(&mut self, encoder: Id, stage: usize, sampler: Id, index: usize) {
         if index >= 16 || self.bound.samplers[stage][index] == sampler as usize {
             return;
@@ -6964,20 +7074,28 @@ impl Exec {
             (1 << SAMPLER_SLOTS) - 1
         };
         for index in bits(samplers) {
-            let sampler = s
-                .samplers
-                .get(index as usize)
-                .and_then(Option::as_ref)
-                .and_then(|s| s.sampler());
-            if !scanned && sampler.is_none() {
-                continue;
+            let state = s.samplers.get(index as usize).and_then(Option::as_ref);
+            let sampler = state.and_then(|s| s.sampler());
+            if sampler.is_none() {
+                if !scanned {
+                    continue;
+                }
+                static TOLD: AtomicBool = AtomicBool::new(false);
+                if !TOLD.swap(true, Relaxed) {
+                    log_once(
+                        "a shader samples with no sampler bound, so it gets Direct3D's default",
+                    );
+                }
             }
-            self.set_sampler(
-                encoder,
-                stage,
-                sampler.unwrap_or(self.gpu.default_sampler.id()),
-                index as usize,
-            );
+            let mut sampler = sampler.unwrap_or(self.gpu.default_sampler.id());
+            if RESOURCE_MIN_LODS.load(Relaxed) {
+                let desc = state.and_then(|s| s.sampler_desc());
+                let desc = desc.unwrap_or(&DEFAULT_SAMPLER);
+                if let Some(clamped) = self.clamped_sampler(s, &uses.pairs, index, desc) {
+                    sampler = clamped;
+                }
+            }
+            self.set_sampler(encoder, stage, sampler, index as usize);
         }
     }
 
@@ -10619,14 +10737,23 @@ unsafe extern "win64" fn ctx_generate_mips(this: *mut Context, view: *mut View) 
     (*this).exec_predicated(move |ex, _| ex.generate_mips(&view));
 }
 
+/// Set once any resource has a min LOD, so draws only look for them then.
+static RESOURCE_MIN_LODS: AtomicBool = AtomicBool::new(false);
+
 unsafe extern "win64" fn ctx_set_resource_min_lod(
-    _this: *mut Context,
+    this: *mut Context,
     resource: *mut Resource,
     lod: f32,
 ) {
-    if !resource.is_null() {
-        (*resource).min_lod.store(lod.to_bits(), Relaxed);
+    let Some(resource) = Ref::from_raw(resource) else {
+        return;
+    };
+    resource.min_lod.store(lod.to_bits(), Relaxed);
+    let lod = if lod.is_nan() { 0.0 } else { lod.max(0.0) };
+    if lod > 0.0 {
+        RESOURCE_MIN_LODS.store(true, Relaxed);
     }
+    (*this).exec(move |_, _| resource.draw_min_lod.store(lod.to_bits(), Relaxed));
 }
 
 unsafe extern "win64" fn ctx_get_resource_min_lod(
@@ -11051,6 +11178,8 @@ pub struct SwapChain {
     frame_rate: Mutex<FrameRate>,
     /// The layer we set up, and how: (layer, pixel format, width, height).
     layer: Mutex<(usize, u64, u32, u32)>,
+    /// Whether the layer scales frames up with nearest filtering.
+    nearest: AtomicBool,
 }
 
 static SWAP_CHAIN_IIDS: [Guid; 3] = [
@@ -11179,6 +11308,7 @@ unsafe fn new_swap_chain(
         presents: AtomicU32::new(0),
         frame_rate: Mutex::new(FrameRate::default()),
         layer: Mutex::new((0, 0, 0, 0)),
+        nearest: AtomicBool::new(false),
     }))
 }
 
@@ -11217,6 +11347,21 @@ unsafe fn setup_layer(chain: &SwapChain, desc: &SwapChainDesc) -> Option<Id> {
         crate::log!("d3d11: the swap chain shows {width} by {height}");
         msg!(layer, "setDrawableSize:", CGSize { width: width as f64, height: height as f64 } => CGSize; ());
         *setup = (layer as usize, pixel, width, height);
+    }
+    // macOS scales frames to the layer's pixels, twice as many on a Retina
+    // screen, and smooths them. Scaled by a whole number, each pixel can
+    // stay sharp, as on a Windows screen of the frame's size.
+    let nearest = layer_size(layer).is_some_and(|(w, h)| {
+        width > 0
+            && height > 0
+            && w >= width
+            && w % width == 0
+            && h % height == 0
+            && w / width == h / height
+    });
+    if new_layer || chain.nearest.swap(nearest, Relaxed) != nearest {
+        let filter = if nearest { "nearest" } else { "linear" };
+        msg!(layer, "setMagnificationFilter:", crate::objc::string(filter) => Id; ());
     }
     Some(layer)
 }

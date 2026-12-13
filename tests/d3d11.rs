@@ -2196,6 +2196,26 @@ fn swap_chains_present_into_a_metal_layer() {
             assert_eq!(call!(chain, SWAP_PRESENT, 0u32 => u32, 0u32 => u32; i32), 0);
             assert_eq!(shown(), (shows.0, shows.1.into(), false), "format {format}");
         }
+
+        // Frames scaled up by a whole number keep sharp pixels, as Windows
+        // shows them; others are smoothed.
+        let set_bounds: unsafe extern "C" fn(Id, Id, [f64; 4]) =
+            std::mem::transmute(objc::objc_msgSend as *const ());
+        send!(layer, "setContentsScale:", 2.0f64 => f64; ());
+        for (points, filter) in [
+            ((64.0, 48.0), "nearest"),
+            ((128.0, 96.0), "nearest"),
+            ((100.0, 75.0), "linear"),
+        ] {
+            set_bounds(
+                layer,
+                objc::selector("setBounds:"),
+                [0.0, 0.0, points.0, points.1],
+            );
+            assert_eq!(call!(chain, SWAP_PRESENT, 0u32 => u32, 0u32 => u32; i32), 0);
+            let shown = objc::to_string(send!(layer, "magnificationFilter"));
+            assert_eq!(shown.as_deref(), Some(filter), "{points:?} points");
+        }
         for object in [back, chain, factory, adapter, dxgi] {
             release(object);
         }
@@ -3751,5 +3771,183 @@ fn half_bits(value: f32) -> u16 {
         0.0 => 0,
         1.0 => 0x3c00,
         _ => unimplemented!("only the values the tests use"),
+    }
+}
+
+const CTX_SET_RESOURCE_MIN_LOD: usize = 55;
+const CTX_GET_RESOURCE_MIN_LOD: usize = 56;
+
+/// How a sampling case picks its mip, as MSL after `t0.sample(smp0, `.
+const IMPLICIT: &str = "";
+
+/// Draws to the 4x4 `target` with a sampler of `filter`, `aniso` and
+/// `min_lod` (none bound if `filter` is `None`) reading a 64x64 texture
+/// whose mip n is red n * 32, and gives the mip it read.
+fn sampled_mip(
+    gfx: &Gfx,
+    target: P,
+    filter: Option<u32>,
+    aniso: u32,
+    min_lod: f32,
+    how: &str,
+) -> f32 {
+    unsafe {
+        let body = if how == IMPLICIT {
+            "t0.sample(smp0, input.position.xy * float2(1.0 / 64, 8.0 / 64))".to_string()
+        } else {
+            format!("t0.sample(smp0, float2(0.5, 0.5), {how})")
+        };
+        let shader = format!(
+            "pixel ps_mip\n---\n{COMMON}\
+        fragment float4 ps_mip(Out input [[stage_in]], texture2d<float> t0 [[texture(0)]], \
+        sampler smp0 [[sampler(0)]]) {{ return {body}; }}\n"
+        );
+        let ps = gfx.shader(DEV_CREATE_PIXEL_SHADER, shader.as_bytes());
+        call!(gfx.context, CTX_PS_SET_SHADER, ps => P, null::<P>() => *const P, 0u32 => u32; ());
+        let mut sampler = null_mut();
+        if let Some(filter) = filter {
+            let desc = SamplerDesc {
+                Filter: filter,
+                AddressU: 1,
+                AddressV: 1,
+                AddressW: 1,
+                MaxAnisotropy: aniso,
+                ComparisonFunc: 1,
+                MinLOD: min_lod,
+                MaxLOD: f32::MAX,
+                ..SamplerDesc::default()
+            };
+            call!(gfx.device, DEV_CREATE_SAMPLER_STATE, &desc => *const SamplerDesc, &mut sampler => *mut P; i32);
+        }
+        call!(gfx.context, CTX_PS_SET_SAMPLERS, 0u32 => u32, 1u32 => u32, &sampler => *const P; ());
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        let pixels = gfx.read(target, 4, 4, RGBA8, 4);
+        if !sampler.is_null() {
+            release(sampler);
+        }
+        release(ps);
+        pixel(&pixels, 4, 1, 1)[0] as f32 / 32.0
+    }
+}
+
+/// A 64x64 texture whose mip n is red n * 32, and its view.
+fn mip_texture(gfx: &Gfx) -> (P, P) {
+    let mips: Vec<Vec<[u8; 4]>> = (0..7)
+        .map(|i| vec![[(i * 32) as u8, 0, 0, 255]; 4096 >> (2 * i)])
+        .collect();
+    let init: Vec<SubresourceData> = mips
+        .iter()
+        .enumerate()
+        .map(|(i, data)| SubresourceData {
+            pSysMem: data.as_ptr().cast(),
+            SysMemPitch: (256 >> i) as u32,
+            SysMemSlicePitch: 0,
+        })
+        .collect();
+    let mut desc = tex_desc(64, 64, RGBA8, BIND_SHADER_RESOURCE, USAGE_DEFAULT, 0);
+    desc.MipLevels = 7;
+    let image = gfx.texture(desc, &init);
+    (image, srv_of(gfx, image, None))
+}
+
+#[test]
+fn sampling_picks_the_mips_direct3d_does() {
+    let gfx = Gfx::new();
+    unsafe {
+        let (image, srv) = mip_texture(&gfx);
+        let (texture, view) = gfx.target(4, 4, RGBA8);
+        let objects = gfx.geometry(gfx.context, &quad(-1.0, 1.0, 1.0, -1.0, 0.0, [1.0; 4]));
+        call!(gfx.context, CTX_PS_SET_SHADER_RESOURCES, 0u32 => u32, 1u32 => u32, &srv => *const P; ());
+        call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &view => *const P, null_mut::<c_void>() => P; ());
+        gfx.viewport(gfx.context, 4, 4);
+        let one_by_eight = "gradient2d(float2(1.0 / 64, 0), float2(0, 8.0 / 64))";
+        // Anisotropic filtering picks the mip from the short axis, unless
+        // the ratio is more than it allows.
+        let cases: &[(Option<u32>, u32, f32, &str, f32)] = &[
+            (Some(0x55), 8, 0.0, one_by_eight, 0.0),
+            (Some(0x55), 4, 0.0, one_by_eight, 1.0),
+            (Some(0x55), 16, 0.0, one_by_eight, 0.0),
+            (Some(0x15), 1, 0.0, one_by_eight, 3.0),
+            (
+                Some(0x55),
+                8,
+                0.0,
+                "gradient2d(float2(4.0 / 64, 0), float2(0, 4.0 / 64))",
+                2.0,
+            ),
+            (
+                Some(0x55),
+                8,
+                0.0,
+                "gradient2d(float2(2.0 / 64, 0), float2(0, 16.0 / 64))",
+                1.0,
+            ),
+            (
+                Some(0x55),
+                8,
+                0.0,
+                "gradient2d(float2(0.7071 / 64, 0.7071 / 64), float2(-5.657 / 64, 5.657 / 64))",
+                0.0,
+            ),
+            (Some(0x55), 8, 0.0, IMPLICIT, 0.0),
+            (Some(0x15), 1, 0.0, IMPLICIT, 3.0),
+            (Some(0x15), 1, 0.0, "level(2.5)", 2.5),
+            (Some(0x15), 1, 2.0, "level(0.0)", 2.0),
+            // With no sampler bound, Direct3D's default is trilinear.
+            (None, 1, 0.0, "level(2.5)", 2.5),
+        ];
+        for &(filter, aniso, min_lod, how, want) in cases {
+            let got = sampled_mip(&gfx, texture, filter, aniso, min_lod, how);
+            assert!(
+                (got - want).abs() < 0.1,
+                "filter {filter:?} aniso {aniso} min LOD {min_lod} {how:?}: mip {got}, not {want}"
+            );
+        }
+        for object in objects.into_iter().chain([srv, view, texture, image]) {
+            release(object);
+        }
+    }
+}
+
+#[test]
+fn resource_min_lods_clamp_sampling() {
+    let gfx = Gfx::new();
+    unsafe {
+        let (image, srv) = mip_texture(&gfx);
+        let (texture, view) = gfx.target(4, 4, RGBA8);
+        let objects = gfx.geometry(gfx.context, &quad(-1.0, 1.0, 1.0, -1.0, 0.0, [1.0; 4]));
+        call!(gfx.context, CTX_PS_SET_SHADER_RESOURCES, 0u32 => u32, 1u32 => u32, &srv => *const P; ());
+        call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &view => *const P, null_mut::<c_void>() => P; ());
+        gfx.viewport(gfx.context, 4, 4);
+        let mip = |filter, min_lod, how| sampled_mip(&gfx, texture, filter, 1, min_lod, how);
+        assert_eq!(mip(Some(0x15), 0.0, "level(0.0)"), 0.0);
+        call!(gfx.context, CTX_SET_RESOURCE_MIN_LOD, image => P, 3.0f32 => f32; ());
+        let got = call!(gfx.context, CTX_GET_RESOURCE_MIN_LOD, image => P; f32);
+        assert_eq!(got, 3.0);
+        // The clamp is on all sampling, and the larger of it and the
+        // sampler's wins.
+        let cases: &[(Option<u32>, f32, &str, f32)] = &[
+            (Some(0x15), 0.0, "level(0.0)", 3.0),
+            (Some(0x15), 0.0, "level(5.0)", 5.0),
+            (Some(0x15), 0.0, IMPLICIT, 3.0),
+            (Some(0x15), 4.0, "level(0.0)", 4.0),
+            (None, 0.0, "level(1.0)", 3.0),
+        ];
+        for &(filter, min_lod, how, want) in cases {
+            let got = mip(filter, min_lod, how);
+            assert!(
+                (got - want).abs() < 0.1,
+                "filter {filter:?} min LOD {min_lod} {how:?}: mip {got}, not {want}"
+            );
+        }
+        // Fractions blend mips, and 0 takes the clamp away.
+        call!(gfx.context, CTX_SET_RESOURCE_MIN_LOD, image => P, 1.5f32 => f32; ());
+        let got = mip(Some(0x15), 0.0, "level(0.0)");
+        assert!((got - 1.5).abs() < 0.1, "mip {got}, not 1.5");
+        call!(gfx.context, CTX_SET_RESOURCE_MIN_LOD, image => P, 0.0f32 => f32; ());
+        assert_eq!(mip(Some(0x15), 0.0, "level(0.0)"), 0.0);
+        for object in objects.into_iter().chain([srv, view, texture, image]) {
+            release(object);
+        }
     }
 }
