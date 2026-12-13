@@ -1906,7 +1906,8 @@ fn deferred_updates_read_from_the_source_given() {
 
 /// Direct3D's floats keep NaN and infinity, and HLSL relies on it: `isnan(x)`
 /// is `x != x`, `max` and `min` with a NaN give the other value, and
-/// `saturate` of a NaN is 0. Metal's fast math drops all of these.
+/// `saturate` of a NaN is 0. Shaders build with Metal's fast math, so
+/// shaders.rs writes these in ways it keeps.
 #[test]
 fn shaders_keep_direct3d_nan_rules() {
     let gfx = Gfx::new();
@@ -1928,9 +1929,10 @@ fn shaders_keep_direct3d_nan_rules() {
             call!(gfx.device, DEV_CREATE_UAV, out => P, &uav_desc => *const [u32; 5], &mut uav => *mut P; i32),
             0
         );
-        // A NaN, infinity and 1, from memory so Metal can't fold them.
+        // A NaN, infinity, 1 and infinity, from memory so Metal can't fold
+        // them.
         let values = gfx.buffer(
-            bytes_of(&[0x7fc0_0000u32, 0x7f80_0000, 1.0f32.to_bits(), 0]),
+            bytes_of(&[0x7fc0_0000u32, 0x7f80_0000, 1.0f32.to_bits(), 0x7f80_0000]),
             BIND_CONSTANT_BUFFER,
             USAGE_DEFAULT,
             0,
@@ -1940,14 +1942,14 @@ fn shaders_keep_direct3d_nan_rules() {
             #include <metal_stdlib>\nusing namespace metal;\n\
             kernel void cs_main(device uint* u0 [[buffer(29)]], constant uint4* cb0 [[buffer(0)]]) {\n\
                 float nan = as_type<float>(cb0[0].x), inf = as_type<float>(cb0[0].y), one = as_type<float>(cb0[0].z);\n\
-                float made = inf - inf;\n\
-                u0[0] = as_type<uint>(fmax(nan, one));\n\
-                u0[1] = as_type<uint>(fmin(nan, one));\n\
-                u0[2] = as_type<uint>(saturate(nan));\n\
-                u0[3] = select(uint(0u), uint(0xffffffffu), nan != nan);\n\
-                u0[4] = select(uint(0u), uint(0xffffffffu), made != made);\n\
+                float made = inf - as_type<float>(cb0[0].w);\n\
+                u0[0] = as_type<uint>(precise::fmax(nan, one));\n\
+                u0[1] = as_type<uint>(precise::fmin(nan, one));\n\
+                u0[2] = as_type<uint>(precise::clamp(nan, float(0.0f), float(1.0f)));\n\
+                u0[3] = select(uint(0u), uint(0xffffffffu), ((as_type<uint>(nan) & 0x7fffffffu) > 0x7f800000u));\n\
+                u0[4] = select(uint(0u), uint(0xffffffffu), ((as_type<uint>(made) & 0x7fffffffu) > 0x7f800000u));\n\
                 u0[5] = select(uint(0u), uint(0xffffffffu), nan < one);\n\
-                u0[6] = as_type<uint>(one / (inf - inf + inf));\n\
+                u0[6] = as_type<uint>(one / made);\n\
                 u0[7] = as_type<uint>(inf);\n\
             }\n";
         let cs = gfx.shader(DEV_CREATE_COMPUTE_SHADER, code.as_bytes());
@@ -2165,10 +2167,44 @@ fn swap_chains_present_into_a_metal_layer() {
         call!(back, RESOURCE_GET_DESC, &mut back_desc => *mut Texture2DDesc; ());
         assert_eq!((back_desc.Width, back_desc.Height), (128, 96));
         assert_eq!(call!(chain, SWAP_PRESENT, 0u32 => u32, 0u32 => u32; i32), 0);
+
+        // Pixels show as on a desktop that isn't HDR, whatever the format,
+        // and changing it sets the layer again.
+        let shown = || {
+            let space = send!(layer, "colorspace");
+            let name = CGColorSpaceCopyName(space);
+            let text = objc::to_string(name).unwrap_or_default();
+            send!(name, "release"; ());
+            (
+                send!(layer, "pixelFormat"; u64),
+                text,
+                send!(layer, "wantsExtendedDynamicRangeContent"; bool),
+            )
+        };
+        assert_eq!(shown(), (80, "kCGColorSpaceSRGB".into(), false));
+        send!(layer, "setWantsExtendedDynamicRangeContent:", true => bool; ());
+        for (format, shows) in [
+            (10u32, (115, "kCGColorSpaceLinearSRGB")),
+            (87, (80, "kCGColorSpaceSRGB")),
+        ] {
+            release(back);
+            assert_eq!(
+                call!(chain, SWAP_RESIZE_BUFFERS, 0u32 => u32, 128u32 => u32, 96u32 => u32, format => u32, 0u32 => u32; i32),
+                0
+            );
+            call!(chain, SWAP_GET_BUFFER, 0u32 => u32, &IID_D3D11_TEXTURE2D => *const [u8; 16], &mut back => *mut P; i32);
+            assert_eq!(call!(chain, SWAP_PRESENT, 0u32 => u32, 0u32 => u32; i32), 0);
+            assert_eq!(shown(), (shows.0, shows.1.into(), false), "format {format}");
+        }
         for object in [back, chain, factory, adapter, dxgi] {
             release(object);
         }
     }
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGColorSpaceCopyName(space: Id) -> Id;
 }
 
 /// What swap chains asked of their windows, by window.
@@ -3616,4 +3652,104 @@ fn vertex_buffers_move_out_of_the_way_of_shader_buffers() {
     let gfx = Gfx::new();
     let drawn = draw_quad(&gfx, &code, [c"POSITION", c"COLOR"], &color_shader());
     assert_eq!(drawn, GREEN);
+}
+
+#[link(name = "Metal", kind = "framework")]
+unsafe extern "C" {
+    fn MTLCreateSystemDefaultDevice() -> Id;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Size3(usize, usize, usize);
+
+/// A Metal texture of one row holding `bytes`.
+unsafe fn row_texture(device: Id, pixel: u64, width: usize, bytes: &[u8]) -> Id {
+    unsafe {
+        let desc = send!(objc::class("MTLTextureDescriptor"), "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
+            pixel => u64, width => usize, 1usize => usize, false => bool);
+        // Depth textures must be private, so this copies from a buffer.
+        send!(desc, "setStorageMode:", 2u64 => u64; ());
+        let texture = send!(device, "newTextureWithDescriptor:", desc => Id);
+        assert!(!texture.is_null(), "format {pixel}");
+        let buffer = send!(device, "newBufferWithBytes:length:options:",
+            bytes.as_ptr() => *const u8, bytes.len() => usize, 0usize => usize);
+        let queue = send!(device, "newCommandQueue");
+        let commands = send!(queue, "commandBuffer");
+        let blit = send!(commands, "blitCommandEncoder");
+        send!(blit, "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:",
+            buffer => Id, 0usize => usize, bytes.len() => usize, bytes.len() => usize, Size3(width, 1, 1) => Size3,
+            texture => Id, 0usize => usize, 0usize => usize, Size3(0, 0, 0) => Size3; ());
+        send!(blit, "endEncoding"; ());
+        send!(commands, "commit"; ());
+        send!(commands, "waitUntilCompleted"; ());
+        send!(buffer, "release"; ());
+        send!(queue, "release"; ());
+        texture
+    }
+}
+
+/// Frame dumps show what targets hold: sRGB bytes as they are, signed
+/// integers clamped, NaN and infinity as magenta, and depths stretched even
+/// when they're only 0 and 1.
+#[test]
+fn frame_dumps_show_what_targets_hold() {
+    const MAGENTA: [u8; 4] = [255, 0, 255, 255];
+    let half = |value: f32| half_bits(value).to_le_bytes();
+    let floats = |values: &[f32]| {
+        values
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<u8>>()
+    };
+    unsafe {
+        let device = MTLCreateSystemDefaultDevice();
+        let picture = |pixel: u64, width: usize, bytes: &[u8]| {
+            let texture = row_texture(device, pixel, width, bytes);
+            let picture = d3d11::frame_dump_picture(device, texture).expect("a picture");
+            send!(texture, "release"; ());
+            picture
+        };
+        // RGBA8Unorm_sRGB, in BGRA.
+        assert_eq!(
+            picture(71, 2, &[8, 128, 255, 200, 0, 1, 2, 255]),
+            [[255, 128, 8, 200], [2, 1, 0, 255]]
+        );
+        // RGBA8Sint.
+        assert_eq!(
+            picture(74, 1, &[(-5i8) as u8, 7, 100, 127]),
+            [[100, 7, 0, 127]]
+        );
+        // RGBA16Float with a NaN, an infinity and 1.
+        let mut bytes = Vec::new();
+        for pixel in [
+            [f32::NAN, 0.0, 0.0, 1.0],
+            [0.0, f32::INFINITY, 0.0, 1.0],
+            [1.0, 1.0, 1.0, 1.0],
+        ] {
+            bytes.extend(pixel.iter().flat_map(|&v| half(v)));
+        }
+        let shown = picture(115, 3, &bytes);
+        assert_eq!(shown[..2], [MAGENTA, MAGENTA]);
+        assert_eq!(shown[2][3], 255);
+        // R32Float.
+        assert_eq!(picture(55, 2, &floats(&[f32::NAN, 0.0]))[0], MAGENTA);
+        // Depth32Float, cleared to 0 and 1 with nothing between.
+        assert_eq!(
+            picture(252, 3, &floats(&[0.0, 1.0, f32::NAN])),
+            [[0, 0, 0, 255], [255, 255, 255, 255], MAGENTA]
+        );
+        send!(device, "release"; ());
+    }
+}
+
+/// A float's bits as a half.
+fn half_bits(value: f32) -> u16 {
+    match value {
+        v if v.is_nan() => 0x7e00,
+        v if v.is_infinite() => 0x7c00 | ((v < 0.0) as u16) << 15,
+        0.0 => 0,
+        1.0 => 0x3c00,
+        _ => unimplemented!("only the values the tests use"),
+    }
 }

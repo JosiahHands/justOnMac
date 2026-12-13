@@ -460,8 +460,7 @@ struct Operand {
 }
 
 impl Instruction {
-    /// Whether any component is `precise`, which mustn't be fused or
-    /// approximated.
+    /// Whether any component is `precise`, which mustn't be fused.
     fn precise(&self) -> bool {
         (self.controls >> 8) & 0xf != 0
     }
@@ -995,6 +994,51 @@ fn splat(value: &str, ty: Ty, n: usize) -> String {
 fn bool_bits(condition: &str, n: usize) -> String {
     let t = type_name(Ty::U, n);
     format!("select({t}(0u), {t}(0xffffffffu), {condition})")
+}
+
+/// Whether each component of the float `x` is a NaN, from its bits.
+fn nan_test(x: &str, n: usize) -> String {
+    let t = type_name(Ty::U, n);
+    format!("((as_type<{t}>({x}) & 0x7fffffffu) > 0x7f800000u)")
+}
+
+/// A float comparison of `a` and `b` with Direct3D's results. The GPU gets a
+/// comparison of two values right, but Metal's fast math works out a value
+/// compared with itself, which is how HLSL's `isnan` compiles, as if it can't
+/// be a NaN. So that is done with the bits. With `exact`, for comparing with
+/// infinity or NaN, which fast math may also assume nothing is, all of it is.
+fn float_compare(opcode: u32, a: &str, b: &str, n: usize, exact: bool) -> String {
+    let nan = nan_test(a, n);
+    if a == b {
+        return match opcode {
+            op::EQ | op::GE => format!("!{nan}"),
+            op::NE => nan,
+            _ if n == 1 => "false".into(),
+            _ => format!("bool{n}(false)"),
+        };
+    }
+    let operator = match opcode {
+        op::EQ => "==",
+        op::NE => "!=",
+        op::GE => ">=",
+        _ => "<",
+    };
+    if !exact {
+        return format!("{a} {operator} {b}");
+    }
+    let (u, i) = (type_name(Ty::U, n), type_name(Ty::I, n));
+    let ordered = format!("!{nan} && !{}", nan_test(b, n));
+    let same = format!("(({a} == {b}) || as_type<{u}>({a}) == as_type<{u}>({b}))");
+    // Floats as ints in the same order. The two zeros differ here, which
+    // `same` covers.
+    let order = |x: &str| format!("(as_type<{i}>({x}) ^ ((as_type<{i}>({x}) >> 31) & 0x7fffffff))");
+    let (a_order, b_order) = (order(a), order(b));
+    match opcode {
+        op::EQ => format!("{ordered} && {same}"),
+        op::NE => format!("!({ordered} && {same})"),
+        op::GE => format!("{ordered} && ({a_order} >= {b_order} || {same})"),
+        _ => format!("{ordered} && {a_order} < {b_order} && !{same}"),
+    }
 }
 
 /// A Direct3D name that's safe as part of a Metal one.
@@ -1936,8 +1980,22 @@ impl<'a> Generator<'a> {
     fn body(&mut self, range: std::ops::Range<usize>) -> Result<(), String> {
         for at in range {
             let ins = self.code[at].clone();
+            // A `precise` result mustn't be fused into a multiply-add, so its
+            // own block turns that off.
+            let precise = ins.precise()
+                && matches!(
+                    ins.opcode,
+                    op::ADD | op::MUL | op::MAD | op::DP2 | op::DP3 | op::DP4
+                );
+            if precise {
+                self.line("{");
+                self.line("#pragma STDC FP_CONTRACT OFF");
+            }
             self.instruction(&ins)
                 .map_err(|error| format!("{error} (instruction {at}, opcode {})", ins.opcode))?;
+            if precise {
+                self.line("}");
+            }
         }
         if self.indent != 1 {
             return Err("the shader's ifs and loops don't match".into());
@@ -2716,7 +2774,9 @@ impl Generator<'_> {
         let n = components.len();
         let mut value = value.to_string();
         if saturate && ty == Ty::F {
-            value = format!("saturate({value})");
+            // Precise, as Direct3D's saturate of a NaN is 0.
+            let t = type_name(Ty::F, n);
+            value = format!("precise::clamp({value}, {t}(0.0f), {t}(1.0f))");
         }
         let bits = cast_to_bits(ty, n, &value);
         let target = match d.file {
@@ -2845,20 +2905,21 @@ impl Generator<'_> {
         match ins.opcode {
             ADD => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("{} + {}", s[0], s[1])),
             MUL => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("{} * {}", s[0], s[1])),
-            // Shaders compile with Metal's safe math, for Direct3D's NaNs,
-            // so the speed it would give up is asked for here: Direct3D
-            // lets `div` be approximate and `mad` be fused, unless it's
-            // `precise`.
-            DIV => self.each(ins, Ty::F, Ty::F, |s, _, _| {
-                format!("fast::divide({}, {})", s[0], s[1])
-            }),
+            DIV => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("{} / {}", s[0], s[1])),
+            // Direct3D lets `mad` be fused unless it's `precise`, and a fused
+            // one is faster. A precise one is unfused, as `body` turns
+            // contraction off for it.
             MAD if ins.precise() => {
                 self.each(ins, Ty::F, Ty::F, |s, _, _| format!("{} * {} + {}", s[0], s[1], s[2]))
             }
             MAD => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("fma({}, {}, {})", s[0], s[1], s[2])),
-            MIN => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("fmin({}, {})", s[0], s[1])),
-            MAX => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("fmax({}, {})", s[0], s[1])),
-            FRC => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("fract({})", s[0])),
+            // Metal's fast math doesn't promise what these do with a NaN, so
+            // these are the precise ones, which give the other value as
+            // Direct3D does.
+            MIN => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("precise::fmin({}, {})", s[0], s[1])),
+            MAX => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("precise::fmax({}, {})", s[0], s[1])),
+            // Metal's precise `fract` gives 0 for infinity, not NaN.
+            FRC => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("({0} - floor({0}))", s[0])),
             ROUND_NE => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("rint({})", s[0])),
             ROUND_NI => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("floor({})", s[0])),
             ROUND_PI => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("ceil({})", s[0])),
@@ -2867,9 +2928,7 @@ impl Generator<'_> {
             LOG => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("log2({})", s[0])),
             SQRT => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("sqrt({})", s[0])),
             RSQ => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("rsqrt({})", s[0])),
-            RCP => self.each(ins, Ty::F, Ty::F, |s, t, _| {
-                format!("fast::divide({t}(1.0f), {})", s[0])
-            }),
+            RCP => self.each(ins, Ty::F, Ty::F, |s, t, _| format!("{t}(1.0f) / {}", s[0])),
             // Metal's derivatives are fine ones, a value for each row or
             // column of the quad. Coarse ones have one for the whole quad.
             DERIV_RTX_FINE => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("dfdx({})", s[0])),
@@ -2880,12 +2939,22 @@ impl Generator<'_> {
             DERIV_RTY | DERIV_RTY_COARSE => {
                 self.each(ins, Ty::F, Ty::F, |s, _, _| format!("d3d_coarse_y({})", s[0]))
             }
-            EQ | NE | LT | GE | IEQ | INE | ILT | IGE | ULT | UGE => {
+            EQ | NE | LT | GE => {
+                // Against an immediate infinity or NaN, it's all done with
+                // bits.
+                let components = self.written(&o[0]);
+                let exact = o[1..3].iter().any(|o| {
+                    o.file == File::Immediate32
+                        && o.select(&components)
+                            .iter()
+                            .any(|&c| o.values[c] & 0x7f80_0000 == 0x7f80_0000)
+                });
+                self.each(ins, Ty::F, Ty::U, |s, _, n| {
+                    bool_bits(&float_compare(ins.opcode, &s[0], &s[1], n, exact), n)
+                })
+            }
+            IEQ | INE | ILT | IGE | ULT | UGE => {
                 let (ty, operator) = match ins.opcode {
-                    EQ => (Ty::F, "=="),
-                    NE => (Ty::F, "!="),
-                    LT => (Ty::F, "<"),
-                    GE => (Ty::F, ">="),
                     IEQ => (Ty::U, "=="),
                     INE => (Ty::U, "!="),
                     ILT => (Ty::I, "<"),
@@ -2917,7 +2986,7 @@ impl Generator<'_> {
             UTOF => self.each(ins, Ty::U, Ty::F, |s, _, n| format!("{}({})", type_name(Ty::F, n), s[0])),
             FTOI => self.each(ins, Ty::F, Ty::I, |s, _, n| format!("{}({})", type_name(Ty::I, n), s[0])),
             FTOU => self.each(ins, Ty::F, Ty::U, |s, t, n| {
-                format!("{}(fmax({}, {t}(0.0f)))", type_name(Ty::U, n), s[0])
+                format!("{}(precise::fmax({}, {t}(0.0f)))", type_name(Ty::U, n), s[0])
             }),
             COUNTBITS => self.each(ins, Ty::U, Ty::U, |s, _, _| format!("popcount({})", s[0])),
             BFREV => self.each(ins, Ty::U, Ty::U, |s, _, _| format!("reverse_bits({})", s[0])),
