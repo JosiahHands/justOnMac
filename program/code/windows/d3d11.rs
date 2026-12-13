@@ -90,6 +90,25 @@ pub fn set_layer_provider(provider: LayerProvider) {
         .unwrap_or_else(PoisonError::into_inner) = Some(provider);
 }
 
+/// Whether a window, by its HWND, covers the screen. user32.rs sets this.
+pub type FullScreenCheck = fn(hwnd: usize) -> bool;
+
+static FULL_SCREEN_CHECK: RwLock<Option<FullScreenCheck>> = RwLock::new(None);
+
+/// Tells swap chains how to know whether their windows are full screen.
+pub fn set_full_screen_check(check: FullScreenCheck) {
+    *FULL_SCREEN_CHECK
+        .write()
+        .unwrap_or_else(PoisonError::into_inner) = Some(check);
+}
+
+fn is_full_screen(hwnd: usize) -> bool {
+    let check = *FULL_SCREEN_CHECK
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
+    check.is_some_and(|check| check(hwnd))
+}
+
 /// What a swap chain asks of its window, as DXGI does on Windows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowTarget {
@@ -1648,7 +1667,7 @@ struct Gpu {
     dummies: Mutex<HashMap<(u64, u8), Mtl>>,
     buffer_pool: Mutex<BufferPool>,
     default_sampler: Mtl,
-    present: Mutex<HashMap<u64, Mtl>>,
+    present: Mutex<HashMap<(u64, bool), Mtl>>,
     present_sampler: Mtl,
     /// The kernel that packs depth and stencil as Direct3D lays them out.
     pack_depth: OnceLock<Option<Mtl>>,
@@ -1921,9 +1940,11 @@ impl Gpu {
     }
 
     /// The pipeline that copies a back buffer into a window's drawable.
-    unsafe fn present_pipeline(&self, pixel: u64) -> Option<Id> {
+    /// The pipeline that draws a back buffer into a drawable of this pixel
+    /// format, sharpening it if `sharpen`.
+    unsafe fn present_pipeline(&self, pixel: u64, sharpen: bool) -> Option<Id> {
         let mut pipelines = lock(&self.present);
-        if let Some(pipeline) = pipelines.get(&pixel) {
+        if let Some(pipeline) = pipelines.get(&(pixel, sharpen)) {
             return Some(pipeline.id());
         }
         let pipeline = autoreleasepool(|| {
@@ -1935,7 +1956,7 @@ impl Gpu {
                 msg!(library.id(), "newFunctionWithName:", crate::objc::string("present_vertex") => Id),
             )?;
             let fragment = Mtl::owned(
-                msg!(library.id(), "newFunctionWithName:", crate::objc::string("present_fragment") => Id),
+                msg!(library.id(), "newFunctionWithName:", crate::objc::string(if sharpen { "present_sharpen" } else { "present_fragment" }) => Id),
             )?;
             let desc = msg!(msg!(class!("MTLRenderPipelineDescriptor"), "alloc"), "init");
             msg!(desc, "setVertexFunction:", vertex.id() => Id; ());
@@ -1954,12 +1975,13 @@ impl Gpu {
             Mtl::owned(state)
         })?;
         let id = pipeline.id();
-        pipelines.insert(pixel, pipeline);
+        pipelines.insert((pixel, sharpen), pipeline);
         Some(id)
     }
 }
 
-const PRESENT_SHADER: &str = r#"
+/// Draws a back buffer into a drawable, and sharpens it after MetalFX.
+pub const PRESENT_SHADER: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 struct Corner { float4 position [[position]]; float2 uv; };
@@ -1973,6 +1995,27 @@ vertex Corner present_vertex(uint id [[vertex_id]]) {
 fragment float4 present_fragment(Corner corner [[stage_in]], texture2d<float> image [[texture(0)]],
                                  sampler linear [[sampler(0)]]) {
     return float4(image.sample(linear, corner.uv).rgb, 1);
+}
+static float3 texel(texture2d<float> image, int2 at) {
+    int2 last = int2(image.get_width(), image.get_height()) - 1;
+    return image.read(uint2(clamp(at, int2(0), last))).rgb;
+}
+// Contrast-adaptive sharpening, after AMD's FidelityFX CAS: each pixel
+// moves away from its four neighbours, less where they already differ a
+// lot, so edges don't ring. The image has the drawable's size.
+fragment float4 present_sharpen(Corner corner [[stage_in]], texture2d<float> image [[texture(0)]],
+                                constant float& sharpness [[buffer(0)]]) {
+    int2 at = int2(corner.position.xy);
+    float3 c = texel(image, at);
+    float3 n = texel(image, at + int2(0, -1));
+    float3 s = texel(image, at + int2(0, 1));
+    float3 w = texel(image, at + int2(-1, 0));
+    float3 e = texel(image, at + int2(1, 0));
+    float3 lo = min(c, min(min(n, s), min(w, e)));
+    float3 hi = max(c, max(max(n, s), max(w, e)));
+    float3 amount = sqrt(saturate(min(lo, 1.0f - hi) / max(hi, 1e-5f)));
+    float3 weight = amount * -mix(0.125f, 0.2f, sharpness);
+    return float4(saturate((c + (n + s + w + e) * weight) / (1.0f + 4.0f * weight)), 1);
 }
 "#;
 
@@ -6798,7 +6841,6 @@ struct Exec {
     broke: u8,
     /// With JUSTONMAC_LOG=1: the GPU's time for each frame.
     gpu_times: Option<GpuTimes>,
-    upscaler: Option<Upscaler>,
 }
 
 /// The side command buffer that runs vertex shaders into buffers.
@@ -6910,13 +6952,37 @@ impl Ring {
     }
 }
 
-/// MetalFX's spatial upscaler, which scales a back buffer up to a larger
-/// drawable, and the texture it draws into.
-struct Upscaler {
-    /// The sizes and the pixel format it's for.
-    key: (u32, u32, u32, u32, u64),
-    scaler: Mtl,
-    output: Mtl,
+/// A swap chain's MetalFX spatial scaler, which scales its back buffer up
+/// to a larger drawable, and the texture it draws into.
+#[derive(Default)]
+pub struct Upscaling {
+    /// What it's for: the back buffer's size, the drawable's and the pixel
+    /// format.
+    key: Option<(u32, u32, u32, u32, u64)>,
+    /// How many presents in a row wanted `key`. Making a scaler waits for a
+    /// few, so resizing a window doesn't make one for every size on the way.
+    steady: u32,
+    /// The scaler and its output, once made. `None` with `tried` set if
+    /// MetalFX couldn't make one for `key`.
+    made: Option<(Mtl, Mtl)>,
+    tried: bool,
+}
+
+/// How many presents a size must last before MetalFX scales to it.
+const STEADY_PRESENTS: u32 = 3;
+
+/// How much to sharpen an upscaled picture, from 0 to 1: JUSTONMAC_SHARPEN,
+/// or 0.5, which brings edges and text close to the display's own
+/// resolution without halos.
+fn sharpness() -> f32 {
+    static SHARPNESS: OnceLock<f32> = OnceLock::new();
+    *SHARPNESS.get_or_init(|| {
+        std::env::var("JUSTONMAC_SHARPEN")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0.5f32)
+            .clamp(0.0, 1.0)
+    })
 }
 
 /// Whether this Mac has MetalFX's spatial upscaler.
@@ -6926,12 +6992,6 @@ fn can_upscale(device: Id) -> bool {
         let class = class!("MTLFXSpatialScalerDescriptor");
         !class.is_null() && msg!(class, "supportsDevice:", device => Id; bool)
     })
-}
-
-/// Whether reading a texture with this Metal pixel format gives linear
-/// colors: sRGB formats, and RG11B10 and RGB9E5 floats.
-fn reads_linear_colors(pixel: u64) -> bool {
-    matches!(pixel, MTL_PIXEL_BGRA8_SRGB | 71 | 92 | 93)
 }
 
 /// Adds up the GPU's time for each frame, to log how long frames take on
@@ -7073,7 +7133,6 @@ impl Exec {
             last_targets: None,
             broke: 0,
             gpu_times: super::loader::logging().then(GpuTimes::default),
-            upscaler: None,
         }
     }
 
@@ -9870,36 +9929,50 @@ impl Exec {
     }
 
     /// Draws a back buffer into a window's next drawable and shows it.
-    unsafe fn present(&mut self, back: &Resource, layer: Option<Id>, sync: u32, latency: u32) {
+    unsafe fn present(
+        &mut self,
+        back: &Resource,
+        layer: Option<Id>,
+        scaling: &Mutex<Upscaling>,
+        sync: u32,
+        latency: u32,
+    ) {
         self.flush_clears();
         self.end_encoder();
         if let (Some(layer), Some(texture)) = (layer, back.texture()) {
             msg!(layer, "setDisplaySyncEnabled:", sync > 0 => bool; ());
             let drawable = Mtl::retain(msg!(layer, "nextDrawable"));
             let pixel = msg!(layer, "pixelFormat"; u64);
-            if let (Some(drawable), Some(pipeline)) = (drawable, self.gpu.present_pipeline(pixel)) {
+            if let Some(drawable) = drawable {
                 let commands = self.commands();
                 let target = msg!(drawable.id(), "texture");
                 let size = (
                     msg!(target, "width"; usize) as u32,
                     msg!(target, "height"; usize) as u32,
                 );
-                let image = self
-                    .upscale(back, texture, size)
-                    .unwrap_or(texture.mtl.id());
-                let desc = msg!(class!("MTLRenderPassDescriptor"), "renderPassDescriptor");
-                let attachment = msg!(msg!(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0usize => usize);
-                msg!(attachment, "setTexture:", target => Id; ());
-                msg!(attachment, "setLoadAction:", MTL_DONT_CARE => u64; ());
-                msg!(attachment, "setStoreAction:", MTL_STORE => u64; ());
-                let encoder = msg!(commands, "renderCommandEncoderWithDescriptor:", desc => Id);
-                msg!(encoder, "setRenderPipelineState:", pipeline => Id; ());
-                msg!(encoder, "setFragmentTexture:atIndex:", image => Id, 0usize => usize; ());
-                msg!(encoder, "setFragmentSamplerState:atIndex:", self.gpu.present_sampler.id() => Id, 0usize => usize; ());
-                msg!(encoder, "drawPrimitives:vertexStart:vertexCount:", 3u64 => u64, 0usize => usize, 3usize => usize; ());
-                msg!(encoder, "endEncoding"; ());
-                msg!(commands, "presentDrawable:", drawable.id() => Id; ());
-                self.mark(back);
+                let upscaled = self.upscale(&mut lock(scaling), back, texture, size);
+                let image = upscaled.unwrap_or(texture.mtl.id());
+                // MetalFX's spatial scaler leaves the picture soft.
+                let sharpness = upscaled.map(|_| sharpness());
+                let pipeline = self.gpu.present_pipeline(pixel, sharpness.is_some());
+                if let Some(pipeline) = pipeline {
+                    let desc = msg!(class!("MTLRenderPassDescriptor"), "renderPassDescriptor");
+                    let attachment = msg!(msg!(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0usize => usize);
+                    msg!(attachment, "setTexture:", target => Id; ());
+                    msg!(attachment, "setLoadAction:", MTL_DONT_CARE => u64; ());
+                    msg!(attachment, "setStoreAction:", MTL_STORE => u64; ());
+                    let encoder = msg!(commands, "renderCommandEncoderWithDescriptor:", desc => Id);
+                    msg!(encoder, "setRenderPipelineState:", pipeline => Id; ());
+                    msg!(encoder, "setFragmentTexture:atIndex:", image => Id, 0usize => usize; ());
+                    msg!(encoder, "setFragmentSamplerState:atIndex:", self.gpu.present_sampler.id() => Id, 0usize => usize; ());
+                    if let Some(sharpness) = sharpness {
+                        msg!(encoder, "setFragmentBytes:length:atIndex:", (&raw const sharpness).cast::<c_void>() => *const c_void, 4usize => usize, 0usize => usize; ());
+                    }
+                    msg!(encoder, "drawPrimitives:vertexStart:vertexCount:", 3u64 => u64, 0usize => usize, 3usize => usize; ());
+                    msg!(encoder, "endEncoding"; ());
+                    msg!(commands, "presentDrawable:", drawable.id() => Id; ());
+                    self.mark(back);
+                }
             }
         }
         self.commands();
@@ -9920,12 +9993,13 @@ impl Exec {
     /// Gives the texture it's scaled into.
     unsafe fn upscale(
         &mut self,
+        scaling: &mut Upscaling,
         back: &Resource,
         texture: &Texture,
         size: (u32, u32),
     ) -> Option<Id> {
         let (width, height) = (back.desc.width, back.desc.height);
-        if size.0 <= width || size.1 <= height || back.desc.samples > 1 {
+        if !needs_upscale((width, height), size) || back.desc.samples > 1 {
             return None;
         }
         let device = self.gpu.device;
@@ -9933,58 +10007,83 @@ impl Exec {
             return None;
         }
         let key = (width, height, size.0, size.1, texture.pixel);
-        if self.upscaler.as_ref().is_none_or(|u| u.key != key) {
-            self.upscaler = None;
-            let desc = Mtl::owned(msg!(
-                msg!(class!("MTLFXSpatialScalerDescriptor"), "alloc"),
-                "init"
-            ))?;
-            let d = desc.id();
-            msg!(d, "setInputWidth:", width as usize => usize; ());
-            msg!(d, "setInputHeight:", height as usize => usize; ());
-            msg!(d, "setOutputWidth:", size.0 as usize => usize; ());
-            msg!(d, "setOutputHeight:", size.1 as usize => usize; ());
-            msg!(d, "setColorTextureFormat:", texture.pixel => u64; ());
-            msg!(d, "setOutputTextureFormat:", texture.pixel => u64; ());
-            // Linear colors, or the colors as they're shown.
-            let mode: isize = if reads_linear_colors(texture.pixel) {
-                1
-            } else {
-                0
+        if scaling.key != Some(key) {
+            *scaling = Upscaling {
+                key: Some(key),
+                ..Upscaling::default()
             };
-            msg!(d, "setColorProcessingMode:", mode => isize; ());
-            let Some(scaler) = Mtl::owned(msg!(d, "newSpatialScalerWithDevice:", device => Id))
-            else {
-                log_once("MetalFX can't scale the picture up");
-                return None;
-            };
-            let usage = msg!(scaler.id(), "outputTextureUsage"; u64) | MTL_USAGE_SHADER_READ;
-            let tex = msg!(class!("MTLTextureDescriptor"), "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
-                texture.pixel => u64, size.0 as usize => usize, size.1 as usize => usize, false => bool);
-            msg!(tex, "setStorageMode:", MTL_STORAGE_PRIVATE => u64; ());
-            msg!(tex, "setUsage:", usage => u64; ());
-            let output = Mtl::owned(msg!(device, "newTextureWithDescriptor:", tex => Id))?;
-            crate::log!(
-                "d3d11: MetalFX scales the picture from {width} by {height} to {} by {}",
-                size.0,
-                size.1
-            );
-            self.upscaler = Some(Upscaler {
-                key,
-                scaler,
-                output,
-            });
         }
+        scaling.steady = scaling.steady.saturating_add(1);
+        if scaling.made.is_none() && !scaling.tried && scaling.steady >= STEADY_PRESENTS {
+            scaling.tried = true;
+            scaling.made = new_scaler(device, (width, height), size, texture.pixel);
+            match scaling.made {
+                Some(_) => crate::log!(
+                    "d3d11: MetalFX scales the picture from {width} by {height} to {} by {}",
+                    size.0,
+                    size.1
+                ),
+                None => crate::log!(
+                    "d3d11: MetalFX can't scale the picture from {width} by {height} to {} by {}",
+                    size.0,
+                    size.1
+                ),
+            }
+        }
+        let (scaler, output) = scaling.made.as_ref()?;
         let commands = self.commands();
-        let upscaler = self.upscaler.as_ref()?;
-        let scaler = upscaler.scaler.id();
+        let scaler = scaler.id();
         msg!(scaler, "setColorTexture:", texture.mtl.id() => Id; ());
-        msg!(scaler, "setOutputTexture:", upscaler.output.id() => Id; ());
+        msg!(scaler, "setOutputTexture:", output.id() => Id; ());
         msg!(scaler, "setInputContentWidth:", width as usize => usize; ());
         msg!(scaler, "setInputContentHeight:", height as usize => usize; ());
         msg!(scaler, "encodeToCommandBuffer:", commands => Id; ());
-        Some(upscaler.output.id())
+        Some(output.id())
     }
+}
+
+/// Whether a back buffer of size `back` is scaled up to a drawable of size
+/// `size`: if it's larger one way or both, and smaller neither way.
+pub fn needs_upscale(back: (u32, u32), size: (u32, u32)) -> bool {
+    size.0 >= back.0 && size.1 >= back.1 && size != back
+}
+
+/// Makes MetalFX's spatial scaler for these sizes and Metal pixel format,
+/// and the texture it draws into.
+unsafe fn new_scaler(
+    device: Id,
+    (width, height): (u32, u32),
+    size: (u32, u32),
+    pixel: u64,
+) -> Option<(Mtl, Mtl)> {
+    let desc = Mtl::owned(msg!(
+        msg!(class!("MTLFXSpatialScalerDescriptor"), "alloc"),
+        "init"
+    ))?;
+    let d = desc.id();
+    msg!(d, "setInputWidth:", width as usize => usize; ());
+    msg!(d, "setInputHeight:", height as usize => usize; ());
+    msg!(d, "setOutputWidth:", size.0 as usize => usize; ());
+    msg!(d, "setOutputHeight:", size.1 as usize => usize; ());
+    msg!(d, "setColorTextureFormat:", pixel => u64; ());
+    msg!(d, "setOutputTextureFormat:", pixel => u64; ());
+    msg!(d, "setColorProcessingMode:", color_processing(pixel) => isize; ());
+    let scaler = Mtl::owned(msg!(d, "newSpatialScalerWithDevice:", device => Id))?;
+    let usage = msg!(scaler.id(), "outputTextureUsage"; u64) | MTL_USAGE_SHADER_READ;
+    let tex = msg!(class!("MTLTextureDescriptor"), "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
+        pixel => u64, size.0 as usize => usize, size.1 as usize => usize, false => bool);
+    msg!(tex, "setStorageMode:", MTL_STORAGE_PRIVATE => u64; ());
+    msg!(tex, "setUsage:", usage => u64; ());
+    let output = Mtl::owned(msg!(device, "newTextureWithDescriptor:", tex => Id))?;
+    Some((scaler, output))
+}
+
+/// MetalFX's color processing mode for a back buffer of this Metal pixel
+/// format: linear (1) for floats, whose values are linear and as the
+/// drawable clips them at 1, and perceptual (0) for colors as they're
+/// shown. MetalFX takes nothing else for sRGB textures.
+pub fn color_processing(pixel: u64) -> isize {
+    if pixel == MTL_PIXEL_RGBA16F { 1 } else { 0 }
 }
 
 /// Where a copy reads from a texture: origin, size, mip and slice.
@@ -11525,6 +11624,7 @@ pub struct SwapChain {
     frame_rate: Mutex<FrameRate>,
     /// The layer we set up, and how: (layer, pixel format, width, height).
     layer: Mutex<(usize, u64, u32, u32)>,
+    upscaling: Mutex<Upscaling>,
 }
 
 static SWAP_CHAIN_IIDS: [Guid; 3] = [
@@ -11653,6 +11753,7 @@ unsafe fn new_swap_chain(
         presents: AtomicU32::new(0),
         frame_rate: Mutex::new(FrameRate::default()),
         layer: Mutex::new((0, 0, 0, 0)),
+        upscaling: Mutex::default(),
     }))
 }
 
@@ -11677,9 +11778,12 @@ unsafe fn setup_layer(chain: &SwapChain, desc: &SwapChainDesc) -> Option<Id> {
     let layer = window_layer(desc.OutputWindow)?;
     let pixel = layer_pixel(desc.BufferDesc.Format);
     let back = (desc.BufferDesc.Width, desc.BufferDesc.Height);
-    // A back buffer smaller than the layer is shown at the layer's size,
-    // which MetalFX scales it up to.
-    let upscale = desc.SampleCount <= 1 && can_upscale(chain.device.gpu.device);
+    // In full screen, a back buffer smaller than the layer is shown at the
+    // layer's size, which MetalFX scales it up to. A window's is scaled by
+    // Core Animation, which costs nothing.
+    let upscale = desc.SampleCount <= 1
+        && is_full_screen(desc.OutputWindow)
+        && can_upscale(chain.device.gpu.device);
     let (width, height) = drawable_size(back, layer_size(layer).filter(|_| upscale));
     let mut setup = lock(&chain.layer);
     if setup.0 != layer as usize {
@@ -11700,10 +11804,10 @@ unsafe fn setup_layer(chain: &SwapChain, desc: &SwapChainDesc) -> Option<Id> {
 }
 
 /// The size of a swap chain's drawables: its back buffer's, or the
-/// layer's size in pixels if that's larger in both directions.
+/// layer's size in pixels if [`needs_upscale`] scales it up to that.
 pub fn drawable_size(back: (u32, u32), layer: Option<(u32, u32)>) -> (u32, u32) {
     match layer {
-        Some(layer) if layer.0 > back.0 && layer.1 > back.1 => layer,
+        Some(layer) if needs_upscale(back, layer) => layer,
         _ => back,
     }
 }
@@ -11722,7 +11826,8 @@ unsafe extern "win64" fn swap_chain_present(this: *mut SwapChain, sync: u32, fla
     let start = Instant::now();
     autoreleasepool(|| {
         let layer = setup_layer(chain, &desc);
-        lock(&chain.device.context().imm).exec(|ex, _| ex.present(&buffer, layer, sync, latency));
+        lock(&chain.device.context().imm)
+            .exec(|ex, _| ex.present(&buffer, layer, &chain.upscaling, sync, latency));
     });
     chain.presents.fetch_add(1, Relaxed);
     let draws = FRAME_DRAWS.swap(0, Relaxed);

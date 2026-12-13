@@ -20,13 +20,14 @@
 //!
 //! Each top-level window the game shows is an AppKit window. Its content
 //! is a CAMetalLayer, which d3d11.rs draws into. Windows' screen is the main
-//! display, in "Windows pixels": the desktop has the size macOS starts the
-//! display at, such as 1512 by 982 points on a 14-inch MacBook Pro, and it
-//! and any smaller display mode (`ChangeDisplaySettings`, or
-//! [`set_display_mode`]) are scaled to fit the display's points. A window
-//! with no title bar that covers the whole screen is full screen: it hides
-//! the Dock and the menu bar, and while it's active the display shows its
-//! own resolution, 3024 by 1964 there, which d3d11.rs scales the game up to.
+//! display, in "Windows pixels": the desktop has the display's size in
+//! points, and it and any other display mode (`ChangeDisplaySettings`, or
+//! [`set_display_mode`]) are scaled to fit the display's points. Modes go up
+//! to the display's own resolution, such as 3024 by 1964 on a 14-inch MacBook
+//! Pro. A window with no title bar that covers the whole screen is full
+//! screen: it hides the Dock and the menu bar, and d3d11.rs scales the game
+//! up to every pixel of the display. While it's active, a display in a
+//! scaled mode shows its own resolution instead.
 //!
 //! The game's own state for each window (its rectangle, style, and so on) is
 //! kept here, so any thread can read it. AppKit only runs on the main thread,
@@ -108,7 +109,7 @@ unsafe extern "C" {
         options: Id,
     ) -> i32;
     fn CGCompleteDisplayConfiguration(config: *mut c_void, option: u32) -> i32;
-    fn CGRestorePermanentDisplayConfiguration();
+    fn CGCancelDisplayConfiguration(config: *mut c_void) -> i32;
     static kCGDisplayShowDuplicateLowResolutionModes: *const c_void;
     fn CGWarpMouseCursorPosition(point: CGPoint) -> i32;
     fn CGAssociateMouseAndMouseCursorPosition(connected: i32) -> i32;
@@ -583,8 +584,6 @@ struct Screen {
     pixels: (u32, u32),
     /// The display's own resolution, which its sharpest modes have.
     native: (u32, u32),
-    /// The desktop's size in Windows pixels.
-    desktop: (u32, u32),
     refresh: u32,
 }
 
@@ -613,16 +612,13 @@ fn screen() -> Screen {
             refresh = CGDisplayModeGetRefreshRate(mode);
             CGDisplayModeRelease(mode);
         }
-        let points = (bounds.size.width as u32, bounds.size.height as u32);
         if pixels.0 == 0 {
-            pixels = points;
+            pixels = (bounds.size.width as u32, bounds.size.height as u32);
         }
-        let real = real_modes(display);
         Screen {
             bounds,
             pixels,
-            native: native_size(&real).unwrap_or(pixels),
-            desktop: desktop_size(&real).unwrap_or(points),
+            native: native_size(&real_modes(display)).unwrap_or(pixels),
             // Built-in displays report 0. Most run at 60 Hz, or up to 120.
             refresh: if refresh >= 1.0 {
                 refresh.round() as u32
@@ -641,12 +637,13 @@ fn forget_screen() {
 }
 
 /// One of the display's real modes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RealMode {
     /// Its size in points, which is half its pixels on a Retina display.
     pub points: (u32, u32),
     pub pixels: (u32, u32),
-    pub refresh: u32,
+    /// In hertz, such as 59.94 or 60, or 0 for a built-in display's.
+    pub refresh: f64,
     /// Whether it has the display's own resolution.
     pub native: bool,
 }
@@ -687,7 +684,7 @@ unsafe fn copy_real_modes(display: u32) -> (Id, Vec<(RealMode, Id)>) {
                         CGDisplayModeGetPixelWidth(mode) as u32,
                         CGDisplayModeGetPixelHeight(mode) as u32,
                     ),
-                    refresh: CGDisplayModeGetRefreshRate(mode).round() as u32,
+                    refresh: CGDisplayModeGetRefreshRate(mode),
                     native: CGDisplayModeGetIOFlags(mode) & NATIVE != 0,
                 },
                 mode,
@@ -728,11 +725,17 @@ pub fn native_size(modes: &[RealMode]) -> Option<(u32, u32)> {
         .max_by_key(|&(width, height)| width as u64 * height as u64)
 }
 
-/// The desktop's size: the points of the display's own resolution, which
-/// is the size macOS starts a display at. On a Retina display that's half
-/// its resolution, which a game draws four times as fast as the whole, and
-/// d3d11.rs scales it up to every pixel with MetalFX.
-pub fn desktop_size(modes: &[RealMode]) -> Option<(u32, u32)> {
+/// The size for a game to start in full screen if it hasn't chosen one: the
+/// points of the main display's own resolution, which is the size macOS
+/// starts the display at. On a Retina display that's half its resolution,
+/// which the GPU draws four times as fast as the whole, and which d3d11.rs
+/// scales up to every pixel with MetalFX.
+pub fn first_full_screen_size() -> Option<(u32, u32)> {
+    first_size(&real_modes(unsafe { CGMainDisplayID() }))
+}
+
+/// [`first_full_screen_size`] for a display with these modes.
+pub fn first_size(modes: &[RealMode]) -> Option<(u32, u32)> {
     let native = native_size(modes)?;
     modes
         .iter()
@@ -743,32 +746,41 @@ pub fn desktop_size(modes: &[RealMode]) -> Option<(u32, u32)> {
 
 /// The real mode to show a full-screen game in: one with the display's own
 /// resolution, so each of the game's pixels is one of the display's. A
-/// Retina one keeps the cursor its usual size. Then the refresh rate the
-/// display has now, or the fastest.
-pub fn full_screen_mode(modes: &[RealMode], refresh: u32) -> Option<usize> {
+/// Retina one keeps the cursor its usual size. Then one at least as fast as
+/// `refresh`, the display's rate now, preferring a whole number of hertz,
+/// such as 60 over 59.94, and then the fastest.
+pub fn full_screen_mode(modes: &[RealMode], refresh: f64) -> Option<usize> {
     let native = native_size(modes)?;
     (0..modes.len())
         .filter(|&index| modes[index].pixels == native)
-        .max_by_key(|&index| {
-            let mode = modes[index];
-            (
-                mode.points.0 * 2 == mode.pixels.0,
-                mode.refresh == refresh,
-                mode.refresh,
-            )
+        .max_by(|&a, &b| {
+            let rank = |mode: RealMode| {
+                (
+                    mode.points.0 * 2 == mode.pixels.0,
+                    mode.refresh >= refresh - 0.01,
+                    mode.refresh.fract() == 0.0,
+                )
+            };
+            let (a, b) = (modes[a], modes[b]);
+            rank(a).cmp(&rank(b)).then(a.refresh.total_cmp(&b.refresh))
         })
 }
 
 /// The display mode the game set, if it changed it.
 static CHANGED_MODE: Mutex<Option<(u32, u32)>> = Mutex::new(None);
 
-/// The desktop's own mode: see [`desktop_size`]. Windows pixels are scaled
-/// to fit the display's points.
+/// The desktop's own mode: the main display's size in points, as the
+/// player set it, even while full screen has switched the display.
 pub fn desktop_mode() -> Mode {
     let screen = screen();
+    let saved = lock_saved_mode().as_ref().map(|saved| saved.points);
+    let (width, height) = saved.unwrap_or((
+        screen.bounds.size.width.round() as u32,
+        screen.bounds.size.height.round() as u32,
+    ));
     Mode {
-        width: screen.desktop.0,
-        height: screen.desktop.1,
+        width,
+        height,
         refresh: screen.refresh,
     }
 }
@@ -787,12 +799,10 @@ pub fn current_mode() -> Mode {
 }
 
 /// The modes the game can choose, smallest first: common sizes, and the
-/// sizes of the display's own modes, in pixels and in points, that fit the
-/// desktop. Full screen is scaled up to the display's resolution. Games such
-/// as Just Cause 3 start in the largest mode, so none is larger than the
-/// desktop, which the GPU draws fast enough. The sizes in points keep a game that saved
-/// one, as Just Cause 3 did when the desktop had that size, in a mode that
-/// fills the screen.
+/// sizes of the display's own modes, in pixels and in points, up to the
+/// display's own resolution. Full screen in a smaller mode is scaled up to
+/// that. The sizes in points keep a game that saved one, as Just Cause 3 did
+/// when the desktop had that size, in a mode that fills the screen.
 pub fn display_modes() -> Vec<Mode> {
     let screen = screen();
     let desktop = desktop_mode();
@@ -808,9 +818,10 @@ pub fn display_modes() -> Vec<Mode> {
 }
 
 /// The sizes [`display_modes`] offers on a display with these real modes,
-/// whose desktop has this size.
+/// whose desktop has this size. They go up to the display's own resolution.
 pub fn mode_sizes(real: &[RealMode], desktop: (u32, u32)) -> Vec<(u32, u32)> {
-    let (max_width, max_height) = desktop;
+    let native = native_size(real).unwrap_or(desktop);
+    let (max_width, max_height) = (native.0.max(desktop.0), native.1.max(desktop.1));
     let mut sizes: Vec<(u32, u32)> = [
         (640, 480),
         (800, 600),
@@ -849,39 +860,69 @@ pub fn allow_real_mode_switch(allow: bool) {
     SWITCH_REAL_MODES.store(allow, Ordering::Relaxed);
 }
 
-/// Whether this app switched the display's real mode.
-static SWITCHED_REAL_MODE: AtomicBool = AtomicBool::new(false);
+/// The player's mode, kept while full screen has switched the display.
+struct SavedMode {
+    /// A CGDisplayMode.
+    mode: Id,
+    points: (u32, u32),
+}
 
-/// While a full-screen window is active, shows the display in its own
-/// resolution, and puts the player's mode back after. macOS puts it back
-/// too if the game stops. Runs on the main thread.
+unsafe impl Send for SavedMode {}
+
+static SAVED_MODE: Mutex<Option<SavedMode>> = Mutex::new(None);
+
+fn lock_saved_mode() -> MutexGuard<'static, Option<SavedMode>> {
+    SAVED_MODE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether macOS refused a switch, so full screen doesn't ask again.
+static SWITCH_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Sets the main display's mode while this app runs, as
+/// kCGConfigureForAppOnly does. Returns whether macOS did.
+unsafe fn configure_display(display: u32, mode: Id) -> bool {
+    unsafe {
+        let mut config = ptr::null_mut();
+        if CGBeginDisplayConfiguration(&mut config) != 0 {
+            return false;
+        }
+        if CGConfigureDisplayWithDisplayMode(config, display, mode, ptr::null_mut()) != 0 {
+            CGCancelDisplayConfiguration(config);
+            return false;
+        }
+        CGCompleteDisplayConfiguration(config, 0) == 0
+    }
+}
+
+/// While a full-screen window is active on a display whose mode is scaled,
+/// shows the display in its own resolution, and puts the player's mode back
+/// after. A Retina mode at that resolution, such as a 14-inch MacBook Pro's
+/// usual one, already has a pixel for each of the display's, so it stays.
+/// macOS puts the mode back too if the game stops. Runs on the main thread.
 fn switch_real_mode(full_screen: bool) {
     let on = full_screen && SWITCH_REAL_MODES.load(Ordering::Relaxed);
-    if on == SWITCHED_REAL_MODE.load(Ordering::Relaxed) {
+    if on == lock_saved_mode().is_some() || (on && SWITCH_FAILED.load(Ordering::Relaxed)) {
         return;
     }
-    let screen = screen();
+    let display = unsafe { CGMainDisplayID() };
     let changed = unsafe {
         if on {
+            let screen = screen();
             if screen.pixels == screen.native {
                 return;
             }
-            let display = CGMainDisplayID();
+            let player = CGDisplayCopyDisplayMode(display) as Id;
             let (list, modes) = copy_real_modes(display);
             let real: Vec<RealMode> = modes.iter().map(|(mode, _)| *mode).collect();
-            let mut changed = false;
-            if let Some(index) = full_screen_mode(&real, screen.refresh) {
-                let mut config = ptr::null_mut();
-                if CGBeginDisplayConfiguration(&mut config) == 0 {
-                    CGConfigureDisplayWithDisplayMode(
-                        config,
-                        display,
-                        modes[index].1,
-                        ptr::null_mut(),
-                    );
-                    // kCGConfigureForAppOnly: only while this app runs.
-                    changed = CGCompleteDisplayConfiguration(config, 0) == 0;
-                }
+            let refresh = if player.is_null() {
+                0.0
+            } else {
+                CGDisplayModeGetRefreshRate(player)
+            };
+            let chosen = full_screen_mode(&real, refresh);
+            let changed = !player.is_null()
+                && chosen.is_some_and(|index| configure_display(display, modes[index].1));
+            if let Some(index) = chosen {
                 log!(
                     "user32: full screen shows the display at {} by {} pixels{}",
                     real[index].pixels.0,
@@ -892,18 +933,41 @@ fn switch_real_mode(full_screen: bool) {
             if !list.is_null() {
                 CFRelease(list);
             }
+            if changed {
+                let points = (
+                    screen.bounds.size.width.round() as u32,
+                    screen.bounds.size.height.round() as u32,
+                );
+                *lock_saved_mode() = Some(SavedMode {
+                    mode: player,
+                    points,
+                });
+            } else {
+                SWITCH_FAILED.store(true, Ordering::Relaxed);
+                if !player.is_null() {
+                    CGDisplayModeRelease(player.cast());
+                }
+            }
             changed
         } else {
-            CGRestorePermanentDisplayConfiguration();
-            log!("user32: the display has its own mode again");
+            let Some(saved) = lock_saved_mode().take() else {
+                return;
+            };
+            let back = configure_display(display, saved.mode);
+            CGDisplayModeRelease(saved.mode.cast());
+            log!(
+                "user32: the display has the player's mode again{}",
+                if back { "" } else { ", but macOS said no" }
+            );
             true
         }
     };
     if !changed {
         return;
     }
-    SWITCHED_REAL_MODE.store(on, Ordering::Relaxed);
     forget_screen();
+    // A new mode loses the game's gamma ramp.
+    gamma_activated(state().app_active);
     // The game's windows keep their size in Windows pixels, so they cover the
     // same part of the screen.
     let windows: Vec<usize> = state().z.clone();
@@ -1408,6 +1472,14 @@ unsafe fn class_name(name: *const c_void, wide: bool) -> Option<ClassName> {
     }
     let name = unsafe { read_text(name, wide) }?;
     Some(ClassName::Name(name.to_lowercase()))
+}
+
+/// Whether a window covers the screen, with no title bar.
+pub fn is_full_screen(hwnd: usize) -> bool {
+    state()
+        .windows
+        .get(&hwnd)
+        .is_some_and(|window| window.visible() && window.full_screen())
 }
 
 pub fn is_window(hwnd: usize) -> bool {

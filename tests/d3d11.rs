@@ -86,6 +86,7 @@ const CTX_IA_SET_INPUT_LAYOUT: usize = 17;
 const CTX_IA_SET_VERTEX_BUFFERS: usize = 18;
 const CTX_IA_SET_INDEX_BUFFER: usize = 19;
 const CTX_GS_SET_SHADER: usize = 23;
+const CTX_GS_SET_SHADER_RESOURCES: usize = 31;
 const CTX_IA_SET_PRIMITIVE_TOPOLOGY: usize = 24;
 const CTX_BEGIN: usize = 27;
 const CTX_END: usize = 28;
@@ -2317,6 +2318,99 @@ fn small_back_buffers_are_scaled_up_to_the_layer() {
         drawable_size((3000, 1000), Some((2704, 1756))),
         (3000, 1000)
     );
+    // One that's only larger one way is scaled up that way.
+    assert_eq!(
+        drawable_size((3024, 1000), Some((3024, 1964))),
+        (3024, 1964)
+    );
+    // MetalFX takes sRGB and other colors as they're shown, and floats as
+    // linear colors.
+    assert_eq!(color_processing(81), 0);
+    assert_eq!(color_processing(80), 0);
+    assert_eq!(color_processing(115), 1);
+}
+
+#[link(name = "Metal", kind = "framework")]
+unsafe extern "C" {
+    fn MTLCreateSystemDefaultDevice() -> Id;
+}
+
+/// Draws a row of gray values through the present shader's sharpening, and
+/// gives what it drew.
+fn sharpen_row(row: &[u8], sharpness: f32) -> Vec<u8> {
+    objc::autoreleasepool(|| unsafe {
+        let device = MTLCreateSystemDefaultDevice();
+        assert!(!device.is_null());
+        let mut error: Id = null_mut();
+        let library = send!(device, "newLibraryWithSource:options:error:",
+            objc::string(PRESENT_SHADER) => Id, null_mut::<c_void>() => Id, &mut error => *mut Id);
+        assert!(!library.is_null(), "the present shader doesn't compile");
+        let function =
+            |name: &str| send!(library, "newFunctionWithName:", objc::string(name) => Id);
+        let desc = send!(objc::class("MTLRenderPipelineDescriptor"), "new");
+        send!(desc, "setVertexFunction:", function("present_vertex") => Id; ());
+        send!(desc, "setFragmentFunction:", function("present_sharpen") => Id; ());
+        let color =
+            send!(send!(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0usize => usize);
+        send!(color, "setPixelFormat:", 70u64 => u64; ());
+        let pipeline = send!(device, "newRenderPipelineStateWithDescriptor:error:", desc => Id, &mut error => *mut Id);
+        assert!(!pipeline.is_null());
+        let texture = |usage: u64| {
+            let desc = send!(objc::class("MTLTextureDescriptor"), "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
+                70u64 => u64, row.len() => usize, 1usize => usize, false => bool);
+            send!(desc, "setUsage:", usage => u64; ());
+            send!(device, "newTextureWithDescriptor:", desc => Id)
+        };
+        // Shader read, and render target.
+        let (image, target) = (texture(1), texture(4));
+        let pixels: Vec<u8> = row.iter().flat_map(|&v| [v, v, v, 255]).collect();
+        #[repr(C)]
+        struct Region([usize; 6]);
+        let region = Region([0, 0, 0, row.len(), 1, 1]);
+        send!(image, "replaceRegion:mipmapLevel:withBytes:bytesPerRow:", region => Region, 0usize => usize,
+            pixels.as_ptr() => *const u8, pixels.len() => usize; ());
+        let queue = send!(device, "newCommandQueue");
+        let commands = send!(queue, "commandBuffer");
+        let pass = send!(
+            objc::class("MTLRenderPassDescriptor"),
+            "renderPassDescriptor"
+        );
+        let attachment =
+            send!(send!(pass, "colorAttachments"), "objectAtIndexedSubscript:", 0usize => usize);
+        send!(attachment, "setTexture:", target => Id; ());
+        send!(attachment, "setStoreAction:", 1u64 => u64; ());
+        let encoder = send!(commands, "renderCommandEncoderWithDescriptor:", pass => Id);
+        send!(encoder, "setRenderPipelineState:", pipeline => Id; ());
+        send!(encoder, "setFragmentTexture:atIndex:", image => Id, 0usize => usize; ());
+        send!(encoder, "setFragmentBytes:length:atIndex:", (&raw const sharpness).cast::<c_void>() => *const c_void, 4usize => usize, 0usize => usize; ());
+        send!(encoder, "drawPrimitives:vertexStart:vertexCount:", 3u64 => u64, 0usize => usize, 3usize => usize; ());
+        send!(encoder, "endEncoding"; ());
+        send!(commands, "commit"; ());
+        send!(commands, "waitUntilCompleted"; ());
+        let mut out = vec![0u8; pixels.len()];
+        let region = Region([0, 0, 0, row.len(), 1, 1]);
+        send!(target, "getBytes:bytesPerRow:fromRegion:mipmapLevel:", out.as_mut_ptr() => *mut u8,
+            out.len() => usize, region => Region, 0usize => usize; ());
+        for object in [library, desc, pipeline, image, target, queue] {
+            send!(object, "release"; ());
+        }
+        out.chunks(4).map(|pixel| pixel[0]).collect()
+    })
+}
+
+#[test]
+fn upscaled_pictures_are_sharpened_at_edges() {
+    let row = [64, 64, 64, 64, 192, 192, 192, 192];
+    let sharp = sharpen_row(&row, 1.0);
+    // Flat parts stay as they were.
+    assert_eq!((sharp[0], sharp[7]), (64, 192), "{sharp:?}");
+    // Each side of the edge moves away from the other.
+    assert!(sharp[3] < 64 && sharp[4] > 192, "{sharp:?}");
+    // Less sharpness moves them less.
+    let soft = sharpen_row(&row, 0.0);
+    assert!(soft[3] > sharp[3] && soft[3] < 64, "{soft:?}");
+    // And a picture that's already as dark or bright as can be is left alone.
+    assert_eq!(sharpen_row(&[0, 0, 255, 255], 1.0), [0, 0, 255, 255]);
 }
 
 #[test]
@@ -2565,6 +2659,65 @@ fn geometry_draws_in_a_pass_read_vertices_as_they_were_then() {
         assert_eq!(pixel(&pixels, 8, 1, 1), [255, 0, 0, 255]);
         assert_eq!(pixel(&pixels, 8, 1, 6), [0, 0, 0, 0]);
         objects.extend([texture, rtv, gs, ps, right, vb, source]);
+        for object in objects {
+            release(object);
+        }
+    }
+}
+
+/// A geometry shader that draws the first triangle in the color of its
+/// texture 0's first pixel.
+fn first_triangle_in_texture_color() -> String {
+    first_triangle_in_red()
+        .replace(
+            "device uint* counts [[buffer(26)]]) {\n",
+            "device uint* counts [[buffer(26)]], texture2d<float> t0 [[texture(0)]]) {\n",
+        )
+        .replace("float4(1, 0, 0, 1)", "t0.read(uint2(0, 0))")
+}
+
+#[test]
+fn geometry_draws_see_texture_writes_before_them() {
+    let gfx = Gfx::new();
+    unsafe {
+        let (texture, rtv) = gfx.target(8, 8, RGBA8);
+        call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &rtv => *const P, null_mut::<c_void>() => P; ());
+        gfx.viewport(gfx.context, 8, 8);
+        let whole = quad(-1.0, 1.0, 1.0, -1.0, 0.5, [0.0, 0.0, 1.0, 1.0]);
+        let mut objects = gfx.geometry_with(gfx.context, &whole, &staged_vertex_shader());
+        let gs = gfx.shader(
+            DEV_CREATE_GEOMETRY_SHADER,
+            first_triangle_in_texture_color().as_bytes(),
+        );
+        let ps = gfx.shader(DEV_CREATE_PIXEL_SHADER, &color_shader());
+        call!(gfx.context, CTX_PS_SET_SHADER, ps => P, null::<P>() => *const P, 0u32 => u32; ());
+        call!(gfx.context, CTX_GS_SET_SHADER, gs => P, null::<P>() => *const P, 0u32 => u32; ());
+        // The color the geometry shader reads, green to start with.
+        let (color, color_rtv) = gfx.target(1, 1, RGBA8);
+        let green = [0.0f32, 1.0, 0.0, 1.0];
+        call!(gfx.context, CTX_CLEAR_RENDER_TARGET_VIEW, color_rtv => P, &green => *const [f32; 4]; ());
+        let mut srv = null_mut();
+        assert_eq!(
+            call!(gfx.device, DEV_CREATE_SRV, color => P, null::<c_void>() => *const c_void, &mut srv => *mut P; i32),
+            0
+        );
+        call!(gfx.context, CTX_GS_SET_SHADER_RESOURCES, 0u32 => u32, 1u32 => u32, &srv => *const P; ());
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        // An upload after that draw, then a draw that must see it.
+        let red = [255u8, 0, 0, 255];
+        call!(gfx.context, CTX_UPDATE_SUBRESOURCE, color => P, 0u32 => u32, null::<Box3>() => *const Box3, red.as_ptr() => *const u8, 4u32 => u32, 4u32 => u32; ());
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        let pixels = gfx.read(texture, 8, 8, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 8, 1, 1), red, "the upload");
+        // A clear, which waits for a pass, then a draw that must see it.
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        let blue = [0.0f32, 0.0, 1.0, 1.0];
+        call!(gfx.context, CTX_CLEAR_RENDER_TARGET_VIEW, color_rtv => P, &blue => *const [f32; 4]; ());
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        let pixels = gfx.read(texture, 8, 8, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 8, 1, 1), [0, 0, 255, 255], "the clear");
+        assert_eq!(pixel(&pixels, 8, 6, 6), [0, 0, 0, 0]);
+        objects.extend([texture, rtv, gs, ps, color, color_rtv, srv]);
         for object in objects {
             release(object);
         }

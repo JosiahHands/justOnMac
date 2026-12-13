@@ -263,6 +263,29 @@ const GAME_SAVES: &str = "users/steamuser/Documents/Square Enix/Just Cause 3/Sav
 /// The file in a profile's folder that has the player's progress.
 const PROGRESS: &str = "player_save_data";
 
+/// The game's settings, in the profile that has no progress.
+const SETTINGS: &str = "0/settings.json";
+
+/// Gives the game its first settings, if it has none: full screen at
+/// `size`. Otherwise it starts at the largest display mode, the display's
+/// whole resolution, which its GPU work at the highest settings can't draw
+/// at 100 frames a second. The game fills in the rest of its settings.
+/// Returns whether it wrote them.
+pub fn first_settings(drive_c: &Path, (width, height): (u32, u32)) -> io::Result<bool> {
+    let path = drive_c.join(GAME_SAVES).join(SETTINGS);
+    if fs::symlink_metadata(&path).is_ok() {
+        return Ok(false);
+    }
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    let text = format!(
+        "{{\n    \"DisplayFullscreen\": 1,\n    \"DisplayFullscreenWidth\": {width},\n    \"DisplayFullscreenHeight\": {height}\n}}\n"
+    );
+    fs::write(&path, text)?;
+    Ok(true)
+}
+
 /// Copies the game's saves from Bridgeplay's C: drive, which versions before
 /// v0.6.0 used, so players keep their progress. A profile is copied if it
 /// has progress there but not on our drive. A profile without progress, such
@@ -417,6 +440,18 @@ pub fn run_windows_program(args: &[OsString]) -> Result<i32> {
         // sets it to the game's Steam library.
         let drive_c = crate::windows::loader::default_drive_c();
         let _ = fs::create_dir_all(&drive_c);
+        // Before the game reads its settings.
+        if let Some(size) = crate::windows::user32::first_full_screen_size() {
+            match first_settings(&drive_c, size) {
+                Ok(true) => crate::log!(
+                    "justOnMac: the game starts in full screen at {} by {}",
+                    size.0,
+                    size.1
+                ),
+                Ok(false) => {}
+                Err(error) => crate::log!("justOnMac: couldn't write the game's settings: {error}"),
+            }
+        }
         let drives = crate::windows::Drives {
             c: drive_c,
             s: steam_library(&fs::canonicalize(program).unwrap_or(program.to_path_buf())),

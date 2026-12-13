@@ -2688,41 +2688,57 @@ mod tests {
 
     fn full_screen_uses_the_displays_own_resolution() {
         // Some of a 14-inch MacBook Pro's modes, set to look like 1352 by 878.
-        let mode = |points: (u32, u32), pixels: (u32, u32), refresh: u32, native: bool| RealMode {
+        let mode = |points: (u32, u32), pixels: (u32, u32), refresh: f64, native: bool| RealMode {
             points,
             pixels,
             refresh,
             native,
         };
         let modes = [
-            mode((1352, 878), (2704, 1756), 120, false),
-            mode((1512, 982), (3024, 1964), 60, true),
-            mode((1512, 982), (3024, 1964), 120, true),
-            mode((3024, 1964), (3024, 1964), 120, true),
-            mode((1800, 1169), (3600, 2338), 120, false),
-            mode((2704, 1756), (2704, 1756), 120, false),
+            mode((1352, 878), (2704, 1756), 120.0, false),
+            mode((1512, 982), (3024, 1964), 60.0, true),
+            mode((1512, 982), (3024, 1964), 120.0, true),
+            mode((3024, 1964), (3024, 1964), 120.0, true),
+            mode((1800, 1169), (3600, 2338), 120.0, false),
+            mode((2704, 1756), (2704, 1756), 120.0, false),
+            mode((1512, 982), (3024, 1964), 59.94, true),
         ];
         assert_eq!(native_size(&modes), Some((3024, 1964)));
-        // The Retina mode at the display's refresh rate.
-        assert_eq!(full_screen_mode(&modes, 120), Some(2));
-        assert_eq!(full_screen_mode(&modes, 60), Some(1));
-        assert_eq!(full_screen_mode(&modes[..1], 120), None, "no native mode");
-        // The game can choose the display's sizes that fit the desktop,
-        // which is the largest.
-        let sizes = mode_sizes(&modes, (1512, 982));
-        assert_eq!(sizes.last(), Some(&(1512, 982)));
-        for size in [(1352, 878), (1280, 720), (640, 480)] {
+        // The Retina mode at the display's own resolution, no slower than
+        // the display is now, and then the fastest.
+        assert_eq!(full_screen_mode(&modes, 120.0), Some(2));
+        assert_eq!(full_screen_mode(&modes, 60.0), Some(2));
+        assert_eq!(full_screen_mode(&modes[..2], 60.0), Some(1));
+        // A whole 60 over 59.94.
+        let sixty = [modes[6], modes[1]];
+        assert_eq!(full_screen_mode(&sixty, 59.94), Some(1));
+        assert_eq!(full_screen_mode(&[modes[6]], 60.0), Some(0), "the only one");
+        assert_eq!(full_screen_mode(&modes[..1], 120.0), None, "no native mode");
+        // The game can choose the display's sizes up to its own resolution,
+        // in pixels and in points, and the desktop's.
+        let sizes = mode_sizes(&modes, (1352, 878));
+        assert_eq!(sizes.last(), Some(&(3024, 1964)));
+        for size in [
+            (1352, 878),
+            (1512, 982),
+            (1800, 1169),
+            (2704, 1756),
+            (1920, 1080),
+        ] {
             assert!(sizes.contains(&size), "{size:?} in {sizes:?}");
         }
-        for size in [(2704, 1756), (3024, 1964), (1920, 1080)] {
-            assert!(!sizes.contains(&size), "{size:?} in {sizes:?}");
-        }
+        assert!(!sizes.contains(&(3600, 2338)));
+        assert!(!sizes.contains(&(3840, 2160)));
         assert!(sizes.windows(2).all(|pair| pair[0] < pair[1]));
-        // The desktop is the points of the display's own resolution: half
-        // of it on a Retina display, all of it on another.
-        assert_eq!(desktop_size(&modes), Some((1512, 982)));
-        assert_eq!(desktop_size(&modes[3..4]), Some((3024, 1964)));
-        assert_eq!(desktop_size(&modes[..1]), None, "no native mode");
+        // A desktop larger than the display's resolution is there too.
+        assert!(mode_sizes(&modes, (3360, 2100)).contains(&(3360, 2100)));
+        // A game that hasn't chosen a size starts at the points of the
+        // display's own resolution: half of it on a Retina display, all of
+        // it on another.
+        assert_eq!(first_size(&modes), Some((1512, 982)));
+        assert_eq!(first_size(&modes[3..4]), Some((3024, 1964)));
+        assert_eq!(first_size(&modes[..1]), None, "no native mode");
+        // The desktop is the display's size in points.
         let desktop = desktop_mode();
         assert!(display_modes().contains(&desktop));
     }
