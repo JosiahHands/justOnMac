@@ -2397,9 +2397,15 @@ fn srw_wait(
 ) {
     while !try_take() {
         state.fetch_or(SRW_WAITING, Ordering::SeqCst);
+        // Only sleep while the waiting bit is still set. A release that
+        // cleared it may have woken everyone before this thread slept, and
+        // the next release wouldn't wake it.
         park(
             lock as usize,
-            || blocked(state.load(Ordering::SeqCst)),
+            || {
+                let current = state.load(Ordering::SeqCst);
+                current & SRW_WAITING != 0 && blocked(current)
+            },
             None,
         );
     }
