@@ -1624,6 +1624,8 @@ struct Gpu {
     pipelines: Mutex<HashMap<PipeKey, Option<Arc<Pipe>>>>,
     compute_pipelines: Mutex<HashMap<u64, Option<Mtl>>>,
     depth_states: Mutex<HashMap<(u64, u32), Mtl>>,
+    /// A depth state that tests and writes nothing.
+    no_depth: Mtl,
     dummies: Mutex<HashMap<(u64, u8), Mtl>>,
     buffer_pool: Mutex<BufferPool>,
     default_sampler: Mtl,
@@ -1669,6 +1671,12 @@ impl Gpu {
             msg!(desc, "release"; ());
             Mtl::owned(state)
         };
+        let no_depth = {
+            let desc = msg!(msg!(class!("MTLDepthStencilDescriptor"), "alloc"), "init");
+            let state = msg!(device, "newDepthStencilStateWithDescriptor:", desc => Id);
+            msg!(desc, "release"; ());
+            Mtl::owned(state)?
+        };
         Some(Arc::new(Gpu {
             device,
             queue,
@@ -1681,6 +1689,7 @@ impl Gpu {
             pipelines: Mutex::default(),
             compute_pipelines: Mutex::default(),
             depth_states: Mutex::default(),
+            no_depth,
             dummies: Mutex::default(),
             buffer_pool: Mutex::default(),
             default_sampler: sampler(false)?,
@@ -3784,6 +3793,20 @@ unsafe fn unbind_all(device: *mut Device) {
     let Some(context) = (*device).context.get() else {
         return;
     };
+    // The encoding thread lets go after the calls before, which may free
+    // the device and its context before this returns.
+    if let Some(worker) = context.worker.clone() {
+        context.run_once(|imm| {
+            let state = std::mem::take(&mut imm.st);
+            let occlusion = imm.ex.as_mut().and_then(|ex| {
+                autoreleasepool(|| ex.flush());
+                ex.occlusion.take()
+            });
+            drop((state, occlusion));
+        });
+        worker.catch_up();
+        return;
+    }
     // Something here may be releasing the device while it holds the lock.
     // It'll check again when the game next lets go.
     let Ok(mut imm) = context.imm.try_lock() else {
@@ -4286,6 +4309,10 @@ struct BufferMemory {
     /// Memory replaced by WRITE_DISCARD, and the command buffer that last
     /// used it, oldest first.
     spare: VecDeque<(Mtl, u64)>,
+    /// What the game writes when it maps a dynamic buffer: the memory its
+    /// last Map with WRITE_DISCARD gave it, which `current` becomes once
+    /// the encoding thread gets to that Map.
+    game_data: *mut u8,
 }
 
 unsafe impl Send for BufferMemory {}
@@ -4615,6 +4642,7 @@ unsafe fn new_buffer_resource(
             current: buffer,
             data,
             spare: VecDeque::new(),
+            game_data: data,
         })),
     }))
 }
@@ -7817,6 +7845,9 @@ impl Exec {
         };
         let read_only = state.dsv.as_ref().map_or(0, |d| d.read_only);
         let depth_state = match &state.depth {
+            // Metal still tests depth with no depth target, but Direct3D
+            // doesn't.
+            _ if pass.depth.is_none() => self.gpu.no_depth.id(),
             Some(depth) => {
                 let cached = &depth.metal_depth[read_only as usize & 3];
                 match cached.load(Relaxed) {
@@ -8947,13 +8978,8 @@ impl Exec {
         }
     }
 
-    unsafe fn unmap(&mut self, r: &Resource, sub: u32) {
-        let Kind::Texture(texture) = &r.kind else {
-            return;
-        };
-        let Some((memory, layout)) = lock(&texture.mapped).remove(&sub) else {
-            return;
-        };
+    /// Uploads what the game wrote into a mapped dynamic texture.
+    unsafe fn upload_mapped(&mut self, r: &Resource, sub: u32, memory: &[u8], layout: Sub) {
         let region = Box3 {
             left: 0,
             top: 0,
@@ -8974,6 +9000,21 @@ impl Exec {
             layout.slice,
         );
         self.mark(r);
+    }
+
+    /// Switches a dynamic buffer to the memory a Map with WRITE_DISCARD gave
+    /// the game. The old memory is used again once the GPU is done with it.
+    unsafe fn adopt(&mut self, r: &Resource, fresh: Mtl) {
+        let Kind::Buffer(memory) = &r.kind else {
+            return;
+        };
+        let mut m = lock(memory);
+        m.data = buffer_contents(fresh.id());
+        let old = std::mem::replace(&mut m.current, fresh);
+        m.spare.push_back((old, r.used.load(Relaxed)));
+        r.used.store(0, Relaxed);
+        r.written.store(0, Relaxed);
+        r.main_written.store(0, Relaxed);
     }
 
     /// Gives a buffer new memory if the GPU may still read its old memory.
@@ -8997,6 +9038,7 @@ impl Exec {
             },
         };
         m.data = buffer_contents(fresh.id());
+        m.game_data = m.data;
         let old = std::mem::replace(&mut m.current, fresh);
         m.spare.push_back((old, used));
         r.used.store(0, Relaxed);
@@ -9881,6 +9923,163 @@ unsafe fn depth_floats_to_d3d(info: Fmt, data: *mut u8, layout: Sub) {
     }
 }
 
+// ---- The encoding thread ----
+//
+// Turning a draw into Metal commands costs more than the game's own work
+// for it, so the immediate context only records its calls, and a thread of
+// its own runs them in order: the game's threads go on while it encodes.
+// Calls that answer something, such as a Map that reads or a query's data,
+// wait for the thread to catch up and then run on the game's thread. Maps
+// of dynamic buffers don't wait: they get memory nothing uses straight
+// away, and the thread switches the buffer to it when it gets to the Map.
+
+/// A recorded call of the immediate context.
+type Call = Box<dyn FnOnce(&mut Imm) + Send>;
+
+struct Worker {
+    queue: Mutex<Queue>,
+    /// Wakes the thread when calls come.
+    work: Condvar,
+    /// Wakes game threads waiting for it to catch up.
+    caught_up: Condvar,
+    /// Calls recorded, and calls run.
+    queued: AtomicU64,
+    ran: AtomicU64,
+    /// Calls recorded up to the last Present.
+    last_frame: AtomicU64,
+}
+
+#[derive(Default)]
+struct Queue {
+    calls: Vec<Call>,
+    /// The thread waits for `work`.
+    sleeping: bool,
+    /// A game thread waits for `caught_up`.
+    waiting: bool,
+    stop: bool,
+}
+
+/// How long the thread looks for more calls before it sleeps. Calls come
+/// microseconds apart while the game draws, and waking it costs more.
+const WORKER_SPIN: Duration = Duration::from_micros(200);
+
+/// Times a game thread had to wait for the encoding thread since the last
+/// Present, for JUSTONMAC_LOG.
+static FRAME_SYNCS: AtomicU32 = AtomicU32::new(0);
+
+impl Worker {
+    fn start(imm: Arc<Mutex<Imm>>) -> Arc<Worker> {
+        let worker = Arc::new(Worker {
+            queue: Mutex::default(),
+            work: Condvar::new(),
+            caught_up: Condvar::new(),
+            queued: AtomicU64::new(0),
+            ran: AtomicU64::new(0),
+            last_frame: AtomicU64::new(0),
+        });
+        let serving = worker.clone();
+        std::thread::Builder::new()
+            .name("d3d11 encoder".into())
+            .spawn(move || serving.serve(&imm))
+            .expect("the encoding thread starts");
+        worker
+    }
+
+    fn push(&self, call: Call) {
+        let mut queue = lock(&self.queue);
+        queue.calls.push(call);
+        self.queued.fetch_add(1, Release);
+        if queue.sleeping {
+            queue.sleeping = false;
+            self.work.notify_one();
+        }
+    }
+
+    fn stop(&self) {
+        let mut queue = lock(&self.queue);
+        queue.stop = true;
+        self.work.notify_one();
+    }
+
+    fn serve(&self, imm: &Mutex<Imm>) {
+        let mut calls = Vec::new();
+        loop {
+            let start = Instant::now();
+            while self.queued.load(Acquire) == self.ran.load(Relaxed)
+                && start.elapsed() < WORKER_SPIN
+            {
+                std::hint::spin_loop();
+            }
+            {
+                let mut queue = lock(&self.queue);
+                while queue.calls.is_empty() {
+                    if queue.stop {
+                        return;
+                    }
+                    queue.sleeping = true;
+                    queue = self
+                        .work
+                        .wait(queue)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                std::mem::swap(&mut queue.calls, &mut calls);
+            }
+            let count = calls.len() as u64;
+            {
+                let mut imm = lock(imm);
+                autoreleasepool(|| {
+                    for call in calls.drain(..) {
+                        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            call(&mut imm)
+                        }));
+                        if ran.is_err() {
+                            log_once("d3d11: a call panicked on the encoding thread");
+                        }
+                    }
+                });
+            }
+            self.ran.fetch_add(count, Release);
+            let mut queue = lock(&self.queue);
+            if queue.waiting {
+                queue.waiting = false;
+                self.caught_up.notify_all();
+            }
+        }
+    }
+
+    /// Waits until the thread has run `calls` calls.
+    fn wait_for(&self, calls: u64) {
+        let start = Instant::now();
+        while self.ran.load(Acquire) < calls {
+            if start.elapsed() < WORKER_SPIN {
+                std::hint::spin_loop();
+                continue;
+            }
+            let mut queue = lock(&self.queue);
+            while self.ran.load(Acquire) < calls {
+                queue.waiting = true;
+                queue = self
+                    .caught_up
+                    .wait(queue)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            return;
+        }
+    }
+
+    /// Waits until the thread has run every call recorded so far.
+    fn catch_up(&self) {
+        self.wait_for(self.queued.load(Acquire));
+    }
+
+    /// At a Present: lets the thread fall at most a frame behind, so the
+    /// game can't run ahead of what's shown.
+    fn end_frame(&self) {
+        let previous = self.last_frame.swap(self.queued.load(Acquire), AcqRel);
+        self.wait_for(previous);
+    }
+}
+
 // ---- Device contexts ----
 
 /// A recorded call, replayed when a command list runs.
@@ -9938,7 +10137,9 @@ pub struct Context {
     device: ManuallyDrop<Ref<Device>>,
     deferred: bool,
     flags: u32,
-    imm: Mutex<Imm>,
+    imm: Arc<Mutex<Imm>>,
+    /// For the immediate context, the thread that runs its calls.
+    worker: Option<Arc<Worker>>,
     commands: Mutex<Vec<Command>>,
     maps: Mutex<HashMap<(usize, u32), DeferredMap>>,
 }
@@ -9948,15 +10149,19 @@ static CONTEXT_IIDS: [Guid; 2] = [IID_D3D11_DEVICE_CHILD, IID_D3D11_DEVICE_CONTE
 /// A context. For the immediate one, `device` isn't counted.
 fn new_context(device: Ref<Device>, deferred: bool, flags: u32) -> Ref<Context> {
     let ex = (!deferred).then(|| Exec::new(device.gpu.clone()));
+    let imm = Arc::new(Mutex::new(Imm {
+        st: State::default(),
+        ex,
+    }));
+    let threaded = std::env::var("JUSTONMAC_D3D11_THREAD").map_or(true, |v| v != "0");
+    let worker = (!deferred && threaded).then(|| Worker::start(imm.clone()));
     Ref::new(Context {
         head: Header::new::<Context>(CONTEXT_VTBL.ptr(), &CONTEXT_IIDS),
         device: ManuallyDrop::new(device),
         deferred,
         flags,
-        imm: Mutex::new(Imm {
-            st: State::default(),
-            ex,
-        }),
+        imm,
+        worker,
         commands: Mutex::default(),
         maps: Mutex::default(),
     })
@@ -9966,6 +10171,10 @@ impl Drop for Context {
     fn drop(&mut self) {
         if self.deferred {
             unsafe { ManuallyDrop::drop(&mut self.device) };
+        }
+        // The thread runs what's left, then ends.
+        if let Some(worker) = &self.worker {
+            worker.stop();
         }
     }
 }
@@ -10025,11 +10234,33 @@ unsafe fn give_context(out: *mut *mut Context, context: &Ref<Context>) {
 impl Context {
     /// Runs a call now, and records it too if this context is deferred.
     /// Deferred contexts have no Metal link, so only their bindings change.
+    /// The immediate context's encoding thread runs its calls, in order.
     fn run(&self, call: impl Fn(&mut Imm) + Send + Sync + 'static) {
+        if let Some(worker) = &self.worker {
+            return worker.push(Box::new(call));
+        }
         call(&mut lock(&self.imm));
         if self.deferred {
             lock(&self.commands).push(Box::new(call));
         }
+    }
+
+    /// Like `run`, for the immediate context's calls, which run once.
+    fn run_once(&self, call: impl FnOnce(&mut Imm) + Send + 'static) {
+        match &self.worker {
+            Some(worker) => worker.push(Box::new(call)),
+            None => call(&mut lock(&self.imm)),
+        }
+    }
+
+    /// The bindings and Metal link, once the encoding thread has run every
+    /// call so far, for calls that answer the game.
+    fn locked(&self) -> MutexGuard<'_, Imm> {
+        if let Some(worker) = &self.worker {
+            FRAME_SYNCS.fetch_add(1, Relaxed);
+            worker.catch_up();
+        }
+        lock(&self.imm)
     }
 
     fn exec(&self, work: impl Fn(&mut Exec, &State) + Send + Sync + 'static) {
@@ -10102,7 +10333,7 @@ unsafe fn set_now<T>(
     list: *const *mut T,
     mut set: impl FnMut(&mut Imm, usize, Option<Ref<T>>),
 ) -> bool {
-    if context.deferred {
+    if context.deferred || context.worker.is_some() {
         return false;
     }
     let mut imm = lock(&context.imm);
@@ -10209,7 +10440,7 @@ unsafe extern "win64" fn get_cbs<const S: usize>(
     count: u32,
     out: *mut *mut Resource,
 ) {
-    get_slots(&lock(&(*this).imm).st.stages[S].cbs, start, count, out);
+    get_slots(&(*this).locked().st.stages[S].cbs, start, count, out);
 }
 
 unsafe extern "win64" fn get_srvs<const S: usize>(
@@ -10218,7 +10449,7 @@ unsafe extern "win64" fn get_srvs<const S: usize>(
     count: u32,
     out: *mut *mut View,
 ) {
-    get_slots(&lock(&(*this).imm).st.stages[S].srvs, start, count, out);
+    get_slots(&(*this).locked().st.stages[S].srvs, start, count, out);
 }
 
 unsafe extern "win64" fn get_samplers<const S: usize>(
@@ -10227,7 +10458,7 @@ unsafe extern "win64" fn get_samplers<const S: usize>(
     count: u32,
     out: *mut *mut StateObject,
 ) {
-    get_slots(&lock(&(*this).imm).st.stages[S].samplers, start, count, out);
+    get_slots(&(*this).locked().st.stages[S].samplers, start, count, out);
 }
 
 unsafe extern "win64" fn get_shader<const S: usize>(
@@ -10236,7 +10467,7 @@ unsafe extern "win64" fn get_shader<const S: usize>(
     _classes: *mut *mut c_void,
     count: *mut u32,
 ) {
-    give(out, lock(&(*this).imm).st.stages[S].shader.as_ref());
+    give(out, (*this).locked().st.stages[S].shader.as_ref());
     if !count.is_null() {
         *count = 0;
     }
@@ -10383,6 +10614,70 @@ fn mapped_layout(r: &Resource, sub: u32) -> (usize, usize, usize) {
     (layout.size(), layout.row, layout.slice)
 }
 
+/// Maps a dynamic resource for the immediate context without waiting for
+/// its encoding thread, or returns None. A dynamic buffer only takes
+/// WRITE_DISCARD, which gets memory nothing uses, and WRITE_NO_OVERWRITE,
+/// which gets what the last discard did. A dynamic texture's memory is the
+/// game's until it unmaps.
+unsafe fn map_now(
+    context: &Context,
+    r: &Ref<Resource>,
+    sub: u32,
+    ty: u32,
+) -> Option<Result<MappedSubresource, i32>> {
+    context.worker.as_ref()?;
+    if r.desc.usage != USAGE_DYNAMIC {
+        return None;
+    }
+    match &r.kind {
+        Kind::Buffer(memory) => {
+            let data = match ty {
+                MAP_WRITE_DISCARD => {
+                    let gpu = &context.device.gpu;
+                    let completed = gpu.completed.load(Relaxed);
+                    let mut m = lock(memory);
+                    let fresh = match m.spare.front() {
+                        Some((_, serial)) if *serial <= completed => m.spare.pop_front()?.0,
+                        _ => {
+                            let size = r.desc.width as usize;
+                            gpu.reuse_buffer(size).or_else(|| gpu.new_buffer(size))?
+                        }
+                    };
+                    m.game_data = buffer_contents(fresh.id());
+                    let data = m.game_data;
+                    drop(m);
+                    let r = r.clone();
+                    context.run_once(move |imm| imm.exec(|ex, _| ex.adopt(&r, fresh)));
+                    data
+                }
+                MAP_WRITE_NO_OVERWRITE => lock(memory).game_data,
+                _ => return Some(Err(E_INVALIDARG)),
+            };
+            Some(Ok(MappedSubresource {
+                pData: data.cast(),
+                RowPitch: r.desc.width,
+                DepthPitch: r.desc.width,
+            }))
+        }
+        Kind::Texture(texture) => {
+            if sub >= r.subresources() {
+                return Some(Err(E_INVALIDARG));
+            }
+            let (_, _, width, height, depth) = r.sub(sub);
+            let layout = sub_layout(r.fmt, width, height, depth);
+            let mut memory = vec![0u8; layout.size()];
+            let data = memory.as_mut_ptr();
+            lock(&texture.mapped).insert(sub, (memory, layout));
+            Some(Ok(MappedSubresource {
+                pData: data.cast(),
+                RowPitch: layout.row as u32,
+                DepthPitch: layout.slice as u32,
+            }))
+        }
+        Kind::Staging(_) => None,
+    }
+}
+
 unsafe extern "win64" fn ctx_map(
     this: *mut Context,
     resource: *mut Resource,
@@ -10395,7 +10690,10 @@ unsafe extern "win64" fn ctx_map(
         return E_INVALIDARG;
     }
     let context = &*this;
-    let r = &*resource;
+    let Some(r) = Ref::from_raw(resource) else {
+        return E_INVALIDARG;
+    };
+    let r = &r;
     let result = if context.deferred {
         if !matches!(ty, MAP_WRITE_DISCARD | MAP_WRITE_NO_OVERWRITE) || sub >= r.subresources() {
             Err(E_INVALIDARG)
@@ -10417,8 +10715,10 @@ unsafe extern "win64" fn ctx_map(
                 DepthPitch: slice as u32,
             })
         }
+    } else if let Some(mapped) = map_now(context, r, sub, ty) {
+        mapped
     } else {
-        let mut imm = lock(&context.imm);
+        let mut imm = context.locked();
         let ex = imm.ex.as_mut().expect("the immediate context has Metal");
         autoreleasepool(|| ex.map(r, sub, ty, flags))
     };
@@ -10455,8 +10755,12 @@ unsafe extern "win64" fn ctx_unmap(this: *mut Context, resource: *mut Resource, 
             return;
         };
         context.exec(move |ex, _| ex.write_mapped(&r, sub, &data, discard, row, slice));
-    } else {
-        lock(&context.imm).exec(|ex, _| ex.unmap(&r, sub));
+    } else if let Kind::Texture(texture) = &r.kind {
+        // The memory goes with the call, as the game may map it again first.
+        let Some((memory, layout)) = lock(&texture.mapped).remove(&sub) else {
+            return;
+        };
+        context.run_once(move |imm| imm.exec(|ex, _| ex.upload_mapped(&r, sub, &memory, layout)));
     }
 }
 
@@ -10562,7 +10866,7 @@ unsafe extern "win64" fn ctx_get_data(
     if query.is_null() || context.deferred {
         return DXGI_ERROR_INVALID_CALL;
     }
-    let mut imm = lock(&context.imm);
+    let mut imm = context.locked();
     let ex = imm.ex.as_mut().expect("the immediate context has Metal");
     autoreleasepool(|| ex.query_data(&*query, data, size, flags))
 }
@@ -10789,7 +11093,7 @@ unsafe extern "win64" fn ctx_update_subresource(
     }
     let region = region.as_ref().copied();
     let (row, slice) = (row as usize, slice as usize);
-    if context.deferred {
+    if context.deferred || context.worker.is_some() {
         let size = update_size(&dst, sub, region, row, slice);
         if size == 0 {
             return;
@@ -10954,11 +11258,11 @@ unsafe extern "win64" fn ctx_cs_get_uavs(
     count: u32,
     out: *mut *mut View,
 ) {
-    get_slots(&lock(&(*this).imm).st.stages[CS].uavs, start, count, out);
+    get_slots(&(*this).locked().st.stages[CS].uavs, start, count, out);
 }
 
 unsafe extern "win64" fn ctx_ia_get_input_layout(this: *mut Context, out: *mut *mut InputLayout) {
-    give(out, lock(&(*this).imm).st.layout.as_ref());
+    give(out, (*this).locked().st.layout.as_ref());
 }
 
 unsafe extern "win64" fn ctx_ia_get_vertex_buffers(
@@ -10969,7 +11273,7 @@ unsafe extern "win64" fn ctx_ia_get_vertex_buffers(
     strides: *mut u32,
     offsets: *mut u32,
 ) {
-    let imm = lock(&(*this).imm);
+    let imm = (*this).locked();
     for i in 0..count as usize {
         let vb = imm
             .st
@@ -10995,7 +11299,7 @@ unsafe extern "win64" fn ctx_ia_get_index_buffer(
     format: *mut u32,
     offset: *mut u32,
 ) {
-    let imm = lock(&(*this).imm);
+    let imm = (*this).locked();
     give(out, imm.st.ib.as_ref());
     if !format.is_null() {
         *format = imm.st.ib_format;
@@ -11007,7 +11311,7 @@ unsafe extern "win64" fn ctx_ia_get_index_buffer(
 
 unsafe extern "win64" fn ctx_ia_get_primitive_topology(this: *mut Context, out: *mut u32) {
     if !out.is_null() {
-        *out = lock(&(*this).imm).st.topology;
+        *out = (*this).locked().st.topology;
     }
 }
 
@@ -11016,7 +11320,7 @@ unsafe extern "win64" fn ctx_get_predication(
     out: *mut *mut Query,
     value: *mut i32,
 ) {
-    let imm = lock(&(*this).imm);
+    let imm = (*this).locked();
     give(out, imm.st.predicate.as_ref());
     if !value.is_null() {
         *value = imm.st.predicate_value;
@@ -11029,7 +11333,7 @@ unsafe extern "win64" fn ctx_om_get_render_targets(
     rtvs: *mut *mut View,
     dsv: *mut *mut View,
 ) {
-    let imm = lock(&(*this).imm);
+    let imm = (*this).locked();
     get_slots(&imm.st.rtvs, 0, count, rtvs);
     give(dsv, imm.st.dsv.as_ref());
 }
@@ -11043,7 +11347,7 @@ unsafe extern "win64" fn ctx_om_get_render_targets_and_uavs(
     uav_count: u32,
     uavs: *mut *mut View,
 ) {
-    let imm = lock(&(*this).imm);
+    let imm = (*this).locked();
     get_slots(&imm.st.rtvs, 0, count, rtvs);
     give(dsv, imm.st.dsv.as_ref());
     get_slots(&imm.st.ps_uavs, uav_start, uav_count, uavs);
@@ -11055,7 +11359,7 @@ unsafe extern "win64" fn ctx_om_get_blend_state(
     factor: *mut [f32; 4],
     mask: *mut u32,
 ) {
-    let imm = lock(&(*this).imm);
+    let imm = (*this).locked();
     give(out, imm.st.blend.as_ref());
     if !factor.is_null() {
         *factor = imm.st.blend_factor;
@@ -11070,7 +11374,7 @@ unsafe extern "win64" fn ctx_om_get_depth_stencil_state(
     out: *mut *mut StateObject,
     stencil_ref: *mut u32,
 ) {
-    let imm = lock(&(*this).imm);
+    let imm = (*this).locked();
     give(out, imm.st.depth.as_ref());
     if !stencil_ref.is_null() {
         *stencil_ref = imm.st.stencil_ref;
@@ -11082,11 +11386,11 @@ unsafe extern "win64" fn ctx_so_get_targets(
     count: u32,
     out: *mut *mut Resource,
 ) {
-    get_slots(&lock(&(*this).imm).st.so, 0, count, out);
+    get_slots(&(*this).locked().st.so, 0, count, out);
 }
 
 unsafe extern "win64" fn ctx_rs_get_state(this: *mut Context, out: *mut *mut StateObject) {
-    give(out, lock(&(*this).imm).st.raster.as_ref());
+    give(out, (*this).locked().st.raster.as_ref());
 }
 
 unsafe extern "win64" fn ctx_rs_get_viewports(
@@ -11097,7 +11401,7 @@ unsafe extern "win64" fn ctx_rs_get_viewports(
     if count.is_null() {
         return;
     }
-    let imm = lock(&(*this).imm);
+    let imm = (*this).locked();
     let viewports = &imm.st.viewports;
     if out.is_null() {
         *count = viewports.len() as u32;
@@ -11117,7 +11421,7 @@ unsafe extern "win64" fn ctx_rs_get_scissor_rects(
     if count.is_null() {
         return;
     }
-    let imm = lock(&(*this).imm);
+    let imm = (*this).locked();
     let rects = &imm.st.scissors;
     if out.is_null() {
         *count = rects.len() as u32;
@@ -11135,7 +11439,7 @@ unsafe extern "win64" fn ctx_clear_state(this: *mut Context) {
 
 unsafe extern "win64" fn ctx_flush(this: *mut Context) {
     if !(*this).deferred {
-        lock(&(*this).imm).exec(|ex, _| ex.flush());
+        (*this).run_once(|imm| imm.exec(|ex, _| ex.flush()));
     }
 }
 
@@ -11496,12 +11800,25 @@ unsafe extern "win64" fn swap_chain_present(this: *mut SwapChain, sync: u32, fla
     };
     let desc = *lock(&chain.desc);
     let latency = chain.device.latency.load(Relaxed);
-    let start = Instant::now();
-    autoreleasepool(|| {
-        let layer = setup_layer(chain, &desc);
-        lock(&chain.device.context().imm).exec(|ex, _| ex.present(&buffer, layer, sync, latency));
-    });
+    let layer = autoreleasepool(|| setup_layer(chain, &desc)).map(|layer| layer as usize);
     chain.presents.fetch_add(1, Relaxed);
+    let Some(chain) = Ref::from_raw(this) else {
+        return S_OK;
+    };
+    let context = chain.device.context().clone();
+    context.run_once(move |imm| {
+        let start = Instant::now();
+        imm.exec(|ex, _| ex.present(&buffer, layer.map(|l| l as Id), sync, latency));
+        frame_done(&chain, start);
+    });
+    if let Some(worker) = &context.worker {
+        worker.end_frame();
+    }
+    S_OK
+}
+
+/// Logs a frame that was just shown, which took from `start`.
+fn frame_done(chain: &SwapChain, start: Instant) {
     let draws = FRAME_DRAWS.swap(0, Relaxed);
     let wait_ns = FRAME_WAIT_NS.swap(0, Relaxed);
     let encoders = FRAME_ENCODERS.each_ref().map(|c| c.swap(0, Relaxed));
@@ -11512,6 +11829,7 @@ unsafe extern "win64" fn swap_chain_present(this: *mut SwapChain, sync: u32, fla
         let all = encoders[COUNT_RENDER] + encoders[COUNT_BLIT] + encoders[COUNT_COMPUTE];
         lock(log).present(now, present_ms, draws, wait_ns as f64 / 1e6, all);
     }
+    let syncs = FRAME_SYNCS.swap(0, Relaxed);
     if super::loader::logging()
         && let Some(rate) = lock(&chain.frame_rate).present(Instant::now())
     {
@@ -11522,10 +11840,9 @@ unsafe extern "win64" fn swap_chain_present(this: *mut SwapChain, sync: u32, fla
              passes, {blit} blits, {compute} compute passes and {staged} staged draws. \
              {again} passes went on with the last one's targets, after {blits} blits, \
              {computes} compute passes, {clears} clears, {others} other passes and \
-             {flushes} flushes"
+             {flushes} flushes. The game waited for the encoding thread {syncs} times"
         );
     }
-    S_OK
 }
 
 /// Counts one swap chain's frames, to log how many it shows a second.
@@ -11678,7 +11995,7 @@ unsafe extern "win64" fn swap_chain_resize_buffers(
         log_once("the game resized its swap chain while still using the old back buffer");
     }
     // Let the old back buffer go once the GPU is done with it.
-    lock(&chain.device.context().imm).exec(|ex, _| ex.flush());
+    chain.device.context().locked().exec(|ex, _| ex.flush());
     match new_back_buffer(&chain.device, &desc) {
         Ok(new) => {
             *buffer = Some(new);

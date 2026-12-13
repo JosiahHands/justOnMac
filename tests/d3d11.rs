@@ -87,6 +87,7 @@ const CTX_IA_SET_VERTEX_BUFFERS: usize = 18;
 const CTX_IA_SET_INDEX_BUFFER: usize = 19;
 const CTX_GS_SET_SHADER: usize = 23;
 const CTX_IA_SET_PRIMITIVE_TOPOLOGY: usize = 24;
+const CTX_IA_GET_PRIMITIVE_TOPOLOGY: usize = 83;
 const CTX_BEGIN: usize = 27;
 const CTX_END: usize = 28;
 const CTX_GET_DATA: usize = 29;
@@ -175,6 +176,7 @@ const CPU_WRITE: u32 = 0x10000;
 const CPU_READ: u32 = 0x20000;
 const MAP_READ: u32 = 1;
 const MAP_WRITE_DISCARD: u32 = 4;
+const MAP_WRITE_NO_OVERWRITE: u32 = 5;
 const TRIANGLE_LIST: u32 = 4;
 const PATCH_LIST_3: u32 = 35;
 const MISC_BUFFER_STRUCTURED: u32 = 0x40;
@@ -1164,6 +1166,70 @@ fn draws_with_constant_buffers_discarded_between_draws() {
         call!(gfx.context, CTX_PS_GET_SHADER, &mut shader => *mut P, null_mut::<P>() => *mut P, null_mut::<u32>() => *mut u32; ());
         assert!(shader.is_null());
         for object in objects.into_iter().chain([ps, cb, view, texture]) {
+            release(object);
+        }
+    }
+}
+
+/// A dynamic vertex buffer filled a draw at a time, as games stream
+/// vertices: WRITE_DISCARD starts it again, WRITE_NO_OVERWRITE adds to it.
+/// Each draw sees what was written before it, though the encoding thread
+/// runs it later.
+#[test]
+fn draws_from_a_dynamic_buffer_filled_between_draws() {
+    let gfx = Gfx::new();
+    unsafe {
+        let (texture, view) = gfx.target(16, 16, RGBA8);
+        let red = [1.0f32, 0.0, 0.0, 1.0];
+        let green = [0.0f32, 1.0, 0.0, 1.0];
+        let blue = [0.0f32, 0.0, 1.0, 1.0];
+        let objects = gfx.geometry(gfx.context, &quad(-1.0, 1.0, 1.0, -1.0, 0.5, red));
+        let vb = gfx.buffer(
+            &[0u8; 12 * size_of::<Vertex>()],
+            BIND_VERTEX_BUFFER,
+            USAGE_DYNAMIC,
+            CPU_WRITE,
+        );
+        let stride = size_of::<Vertex>() as u32;
+        let offset = 0u32;
+        call!(gfx.context, CTX_IA_SET_VERTEX_BUFFERS, 0u32 => u32, 1u32 => u32, &vb => *const P, &stride => *const u32, &offset => *const u32; ());
+        let ps = gfx.shader(DEV_CREATE_PIXEL_SHADER, &color_shader());
+        call!(gfx.context, CTX_PS_SET_SHADER, ps => P, null::<P>() => *const P, 0u32 => u32; ());
+        call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &view => *const P, null_mut::<c_void>() => P; ());
+        gfx.viewport(gfx.context, 16, 16);
+        call!(gfx.context, CTX_CLEAR_RENDER_TARGET_VIEW, view => P, &[0.0f32; 4] => *const [f32; 4]; ());
+        let write = |ty: u32, at: usize, vertices: &[Vertex]| {
+            let mut mapped = MappedSubresource {
+                pData: null_mut(),
+                RowPitch: 0,
+                DepthPitch: 0,
+            };
+            assert_eq!(
+                call!(gfx.context, CTX_MAP, vb => P, 0u32 => u32, ty => u32, 0u32 => u32, &mut mapped => *mut MappedSubresource; i32),
+                0
+            );
+            let to = mapped.pData.cast::<Vertex>().add(at);
+            std::ptr::copy_nonoverlapping(vertices.as_ptr(), to, vertices.len());
+            call!(gfx.context, CTX_UNMAP, vb => P, 0u32 => u32; ());
+        };
+        // The whole target red, then its left half green after it.
+        write(MAP_WRITE_DISCARD, 0, &quad(-1.0, 1.0, 1.0, -1.0, 0.5, red));
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        write(
+            MAP_WRITE_NO_OVERWRITE,
+            6,
+            &quad(-1.0, 1.0, 0.0, -1.0, 0.5, green),
+        );
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 6u32 => u32; ());
+        // New memory for the top right in blue, leaving the draws before
+        // with what they had.
+        write(MAP_WRITE_DISCARD, 0, &quad(0.0, 1.0, 1.0, 0.0, 0.5, blue));
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        let pixels = gfx.read(texture, 16, 16, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 16, 3, 12), [0, 255, 0, 255], "bottom left");
+        assert_eq!(pixel(&pixels, 16, 12, 12), [255, 0, 0, 255], "bottom right");
+        assert_eq!(pixel(&pixels, 16, 12, 3), [0, 0, 255, 255], "top right");
+        for object in objects.into_iter().chain([ps, vb, view, texture]) {
             release(object);
         }
     }
@@ -2522,11 +2588,13 @@ fn geometry_draws_wait_only_for_writes_to_their_indices() {
         call!(gfx.context, CTX_CS_SET_UAVS, 0u32 => u32, 1u32 => u32, &uav => *const P, null::<u32>() => *const u32; ());
         call!(gfx.context, CTX_DISPATCH, 1u32 => u32, 1u32 => u32, 1u32 => u32; ());
         // Two draws, so the second finds the indices used by work that
-        // hasn't run: they're only read, so neither draw waits.
+        // hasn't run: they're only read, so neither draw waits. A getter
+        // waits for the encoding thread to run them.
         let start = std::time::Instant::now();
         for _ in 0..2 {
             call!(gfx.context, CTX_DRAW_INDEXED, 6u32 => u32, 0u32 => u32, 1i32 => i32; ());
         }
+        caught_up(gfx.context);
         let drawn = start.elapsed();
         gfx.read_buffer(busy, 4);
         let done = start.elapsed();
@@ -2542,6 +2610,7 @@ fn geometry_draws_wait_only_for_writes_to_their_indices() {
         call!(gfx.context, CTX_COPY_RESOURCE, ib => P, source2 => P; ());
         let start = std::time::Instant::now();
         call!(gfx.context, CTX_DRAW_INDEXED, 6u32 => u32, 0u32 => u32, 1i32 => i32; ());
+        caught_up(gfx.context);
         let drawn = start.elapsed();
         gfx.read_buffer(busy, 4);
         let done = start.elapsed();
@@ -2596,6 +2665,13 @@ fn staged_draws_read_what_the_gpu_wrote_before_them() {
             release(object);
         }
     }
+}
+
+/// Waits until the context's encoding thread has run every call so far, as
+/// any getter does.
+unsafe fn caught_up(context: P) {
+    let mut topology = 0u32;
+    unsafe { call!(context, CTX_IA_GET_PRIMITIVE_TOPOLOGY, &mut topology => *mut u32; ()) };
 }
 
 /// How many rounds the slow dispatch above runs: long enough that waiting
