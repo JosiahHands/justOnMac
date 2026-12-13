@@ -7,7 +7,7 @@
 //! The file is text, one frame a line, after a header line:
 //!
 //! ```text
-//! seconds,frame_ms,present_ms,draws,wait_ms
+//! seconds,frame_ms,present_ms,draws,wait_ms,encoders
 //! ```
 //!
 //! - `seconds`: when the game presented it, since the first frame.
@@ -16,13 +16,15 @@
 //! - `draws`: draw and dispatch calls in the frame.
 //! - `wait_ms`: how long the frame waited for shaders and pipelines to
 //!   compile.
+//! - `encoders`: Metal render, compute and blit passes in the frame. Each
+//!   costs the CPU and the GPU much more than a draw.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::time::Instant;
 
-pub const HEADER: &str = "seconds,frame_ms,present_ms,draws,wait_ms";
+pub const HEADER: &str = "seconds,frame_ms,present_ms,draws,wait_ms,encoders";
 
 /// One frame's line in the log.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -32,13 +34,14 @@ pub struct Frame {
     pub present_ms: f64,
     pub draws: u32,
     pub wait_ms: f64,
+    pub encoders: u32,
 }
 
 impl Frame {
     pub fn line(&self) -> String {
         format!(
-            "{:.4},{:.3},{:.3},{},{:.3}",
-            self.seconds, self.frame_ms, self.present_ms, self.draws, self.wait_ms
+            "{:.4},{:.3},{:.3},{},{:.3},{}",
+            self.seconds, self.frame_ms, self.present_ms, self.draws, self.wait_ms, self.encoders
         )
     }
 
@@ -51,6 +54,7 @@ impl Frame {
             present_ms: number().unwrap_or(0.0),
             draws: number().unwrap_or(0.0) as u32,
             wait_ms: number().unwrap_or(0.0),
+            encoders: number().unwrap_or(0.0) as u32,
         })
     }
 }
@@ -77,7 +81,14 @@ impl FrameLog {
     }
 
     /// Logs a frame presented at `now`. The first one only starts the clock.
-    pub fn present(&mut self, now: Instant, present_ms: f64, draws: u32, wait_ms: f64) {
+    pub fn present(
+        &mut self,
+        now: Instant,
+        present_ms: f64,
+        draws: u32,
+        wait_ms: f64,
+        encoders: u32,
+    ) {
         let start = *self.start.get_or_insert(now);
         let Some(last) = self.last.replace(now) else {
             return;
@@ -88,6 +99,7 @@ impl FrameLog {
             present_ms,
             draws,
             wait_ms,
+            encoders,
         };
         let _ = writeln!(self.out, "{}", frame.line());
         // Flush about once a second, so the file is useful while it runs
@@ -129,6 +141,7 @@ pub struct Stats {
     pub over_10ms: usize,
     pub average_present_ms: f64,
     pub average_draws: f64,
+    pub average_encoders: f64,
     pub wait_ms: f64,
 }
 
@@ -163,6 +176,7 @@ pub fn stats(frames: &[Frame], skip: f64, length: Option<f64>) -> Option<Stats> 
         over_10ms: times.iter().filter(|&&ms| ms > 10.0).count(),
         average_present_ms: frames.iter().map(|f| f.present_ms).sum::<f64>() / count as f64,
         average_draws: frames.iter().map(|f| f.draws as f64).sum::<f64>() / count as f64,
+        average_encoders: frames.iter().map(|f| f.encoders as f64).sum::<f64>() / count as f64,
         wait_ms: frames.iter().map(|f| f.wait_ms).sum(),
     })
 }
@@ -182,6 +196,7 @@ impl std::fmt::Display for Stats {
         writeln!(f, "frames > 10 ms:  {}", self.over_10ms)?;
         writeln!(f, "average Present: {:.2} ms", self.average_present_ms)?;
         writeln!(f, "draws a frame:   {:.0}", self.average_draws)?;
+        writeln!(f, "passes a frame:  {:.0}", self.average_encoders)?;
         write!(f, "compile waits:   {:.1} ms", self.wait_ms)
     }
 }

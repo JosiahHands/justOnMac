@@ -534,6 +534,18 @@ fn hash_bytes<T: Copy>(value: &T) -> u64 {
 
 /// Draws and dispatches since the last Present, for the frame log.
 static FRAME_DRAWS: AtomicU32 = AtomicU32::new(0);
+/// Metal encoders begun since the last Present: render passes, blits and
+/// compute passes, then staged draws, for the frame log and JUSTONMAC_LOG.
+static FRAME_ENCODERS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+const COUNT_RENDER: usize = 0;
+const COUNT_BLIT: usize = 1;
+const COUNT_COMPUTE: usize = 2;
+const COUNT_STAGED: usize = 3;
+
+fn count(what: usize) {
+    FRAME_ENCODERS[what].fetch_add(1, Relaxed);
+}
+
 /// Time the game's threads waited for shaders and pipelines to compile
 /// since the last Present, in nanoseconds.
 static FRAME_WAIT_NS: AtomicU64 = AtomicU64::new(0);
@@ -1596,6 +1608,7 @@ struct Gpu {
     compute_pipelines: Mutex<HashMap<u64, Option<Mtl>>>,
     depth_states: Mutex<HashMap<(u64, u32), Mtl>>,
     dummies: Mutex<HashMap<(u64, u8), Mtl>>,
+    buffer_pool: Mutex<BufferPool>,
     default_sampler: Mtl,
     present: Mutex<HashMap<u64, Mtl>>,
     present_sampler: Mtl,
@@ -1652,11 +1665,19 @@ impl Gpu {
             compute_pipelines: Mutex::default(),
             depth_states: Mutex::default(),
             dummies: Mutex::default(),
+            buffer_pool: Mutex::default(),
             default_sampler: sampler(false)?,
             present: Mutex::default(),
             present_sampler: sampler(true)?,
             pack_depth: OnceLock::new(),
         }))
+    }
+
+    /// Shared memory of `size` bytes that a released buffer had, if the GPU
+    /// is done with it. It holds what that buffer last had.
+    fn reuse_buffer(&self, size: usize) -> Option<Mtl> {
+        let completed = self.completed.load(Relaxed);
+        lock(&self.buffer_pool).take(size, completed)
     }
 
     unsafe fn new_buffer(&self, size: usize) -> Option<Mtl> {
@@ -1671,12 +1692,6 @@ impl Gpu {
         Mtl::owned(
             msg!(self.device, "newBufferWithLength:options:", size.max(16) => usize, MTL_RESOURCE_PRIVATE => u64),
         )
-    }
-
-    unsafe fn buffer_with(&self, data: &[u8]) -> Option<Mtl> {
-        let buffer = self.new_buffer(data.len())?;
-        ptr::copy_nonoverlapping(data.as_ptr(), buffer_contents(buffer.id()), data.len());
-        Some(buffer)
     }
 
     /// Runs `work` in a command buffer of its own, which the GPU runs before
@@ -3945,8 +3960,8 @@ struct BufferMemory {
     current: Mtl,
     data: *mut u8,
     /// Memory replaced by WRITE_DISCARD, and the command buffer that last
-    /// used it.
-    spare: Vec<(Mtl, u64)>,
+    /// used it, oldest first.
+    spare: VecDeque<(Mtl, u64)>,
 }
 
 unsafe impl Send for BufferMemory {}
@@ -4075,6 +4090,64 @@ unsafe extern "win64" fn texture3d_get_desc(this: *mut Resource, out: *mut Textu
     }
 }
 
+impl Drop for Resource {
+    /// Keeps a buffer's Metal memory for a new buffer of the same size.
+    fn drop(&mut self) {
+        if let Kind::Buffer(memory) = &mut self.kind {
+            let memory = memory.get_mut().unwrap_or_else(PoisonError::into_inner);
+            let used = self.used.load(Relaxed);
+            let mut pool = lock(&self.device.gpu.buffer_pool);
+            let size = self.desc.width as usize;
+            let current = std::mem::replace(&mut memory.current, self.device.gpu.zeros.clone());
+            pool.give(size, current, used);
+            for (buffer, used) in memory.spare.drain(..) {
+                pool.give(size, buffer, used);
+            }
+        }
+    }
+}
+
+/// Metal memory of buffers the game released, by size, to use for new
+/// ones once the GPU is done with it. Games make and release buffers every
+/// frame, and Metal takes much longer to make one.
+#[derive(Default)]
+struct BufferPool {
+    /// Each size's memories, with the last command buffer that used each,
+    /// oldest first.
+    sizes: HashMap<usize, VecDeque<(Mtl, u64)>>,
+    bytes: usize,
+}
+
+/// The most memory the pool keeps, and the biggest buffer it keeps.
+const POOL_BYTES: usize = 128 << 20;
+const POOL_BIGGEST: usize = 4 << 20;
+/// The most memories it keeps of one size.
+const POOL_EACH: usize = 64;
+
+impl BufferPool {
+    fn give(&mut self, size: usize, buffer: Mtl, used: u64) {
+        if size > POOL_BIGGEST || self.bytes + size > POOL_BYTES {
+            return;
+        }
+        let list = self.sizes.entry(size).or_default();
+        if list.len() < POOL_EACH {
+            list.push_back((buffer, used));
+            self.bytes += size;
+        }
+    }
+
+    fn take(&mut self, size: usize, completed: u64) -> Option<Mtl> {
+        let list = self.sizes.get_mut(&size)?;
+        match list.front() {
+            Some((_, used)) if *used <= completed => {
+                self.bytes -= size;
+                list.pop_front().map(|(buffer, _)| buffer)
+            }
+            _ => None,
+        }
+    }
+}
+
 impl Resource {
     fn is_buffer(&self) -> bool {
         matches!(self.kind, Kind::Buffer(_))
@@ -4175,10 +4248,18 @@ unsafe fn new_buffer_resource(
         return Err(E_INVALIDARG);
     }
     let size = desc.ByteWidth as usize;
-    let buffer = device.gpu.new_buffer(size).ok_or(E_OUTOFMEMORY)?;
+    let reused = device.gpu.reuse_buffer(size);
+    let fresh = reused.is_none();
+    let buffer = match reused {
+        Some(buffer) => buffer,
+        None => device.gpu.new_buffer(size).ok_or(E_OUTOFMEMORY)?,
+    };
     let data = buffer_contents(buffer.id());
     if !init.is_null() && !(*init).pSysMem.is_null() {
         ptr::copy_nonoverlapping((*init).pSysMem.cast::<u8>(), data, size);
+    } else if !fresh {
+        // New buffers start as zeros.
+        ptr::write_bytes(data, 0, size);
     }
     let gpu_writes = desc.BindFlags & (BIND_UNORDERED_ACCESS | BIND_STREAM_OUTPUT) != 0;
     Ok(Ref::new(Resource {
@@ -4208,7 +4289,7 @@ unsafe fn new_buffer_resource(
         kind: Kind::Buffer(Mutex::new(BufferMemory {
             current: buffer,
             data,
-            spare: Vec::new(),
+            spare: VecDeque::new(),
         })),
     }))
 }
@@ -4378,7 +4459,7 @@ unsafe fn new_texture_resource(
                 };
                 upload_texture(
                     blit,
-                    gpu,
+                    &mut |size| Upload::own(gpu, size),
                     &resource,
                     sub,
                     region,
@@ -4425,10 +4506,11 @@ unsafe fn copy_rows(
     }
 }
 
-/// Encodes copying CPU pixels into part of a texture, through a buffer.
+/// Encodes copying CPU pixels into part of a texture, through memory from
+/// `alloc`.
 unsafe fn upload_texture(
     blit: Id,
-    gpu: &Gpu,
+    alloc: &mut dyn FnMut(usize) -> Option<Upload>,
     resource: &Resource,
     sub: u32,
     region: Box3,
@@ -4452,18 +4534,6 @@ unsafe fn upload_texture(
     }
     let tight = sub_layout(info, width, height, depth);
     let rows = height.div_ceil(info.block);
-    let mut bytes = vec![0u8; tight.size()];
-    copy_rows(
-        data,
-        row_pitch,
-        slice_pitch,
-        bytes.as_mut_ptr(),
-        tight.row,
-        tight.slice,
-        tight.row,
-        rows,
-        depth,
-    );
     let origin = MTLOrigin {
         x: region.left as usize,
         y: region.top as usize,
@@ -4479,6 +4549,48 @@ unsafe fn upload_texture(
     } else {
         0
     };
+    let copy = |from: &Upload, row: usize, image: usize, options: u64| {
+        msg!(blit, "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:options:",
+            from.buffer => Id, from.offset => usize, row => usize, image => usize, size => MTLSize,
+            texture.mtl.id() => Id, slice as usize => usize, mip as usize => usize, origin => MTLOrigin, options => u64; ());
+    };
+    let copy_bytes =
+        |alloc: &mut dyn FnMut(usize) -> Option<Upload>, bytes: &[u8], row: usize, options: u64| {
+            if let Some(to) = alloc(bytes.len()) {
+                ptr::copy_nonoverlapping(bytes.as_ptr(), to.data, bytes.len());
+                copy(&to, row, 0, options);
+            }
+        };
+    if !matches!(info.dxgi, 19 | 20 | 44 | 45) {
+        let Some(to) = alloc(tight.size()) else {
+            return;
+        };
+        copy_rows(
+            data,
+            row_pitch,
+            slice_pitch,
+            to.data,
+            tight.row,
+            tight.slice,
+            tight.row,
+            rows,
+            depth,
+        );
+        copy(&to, tight.row, image, 0);
+        return;
+    }
+    let mut bytes = vec![0u8; tight.size()];
+    copy_rows(
+        data,
+        row_pitch,
+        slice_pitch,
+        bytes.as_mut_ptr(),
+        tight.row,
+        tight.slice,
+        tight.row,
+        rows,
+        depth,
+    );
     // Direct3D's depth formats differ from Metal's, so convert them.
     let (depth_bytes, stencil_bytes) = match info.dxgi {
         45 | 44 => {
@@ -4507,20 +4619,9 @@ unsafe fn upload_texture(
         }
         _ => (None, None),
     };
-    let copy = |bytes: &[u8], row: usize, image: usize, options: u64| {
-        let Some(buffer) = gpu.buffer_with(bytes) else {
-            return;
-        };
-        msg!(blit, "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:options:",
-            buffer.id() => Id, 0usize => usize, row => usize, image => usize, size => MTLSize,
-            texture.mtl.id() => Id, slice as usize => usize, mip as usize => usize, origin => MTLOrigin, options => u64; ());
-    };
-    match (depth_bytes, stencil_bytes) {
-        (Some(depth_bytes), Some(stencil_bytes)) => {
-            copy(&depth_bytes, width as usize * 4, 0, MTL_BLIT_DEPTH);
-            copy(&stencil_bytes, width as usize, 0, MTL_BLIT_STENCIL);
-        }
-        _ => copy(&bytes, tight.row, image, 0),
+    if let (Some(depth_bytes), Some(stencil_bytes)) = (depth_bytes, stencil_bytes) {
+        copy_bytes(alloc, &depth_bytes, width as usize * 4, MTL_BLIT_DEPTH);
+        copy_bytes(alloc, &stencil_bytes, width as usize, MTL_BLIT_STENCIL);
     }
 }
 
@@ -4694,7 +4795,11 @@ pub struct View {
     /// Metal texture starts, as Metal needs an aligned start. Shaders add
     /// it to each element, from [`Buffer::Sizes`].
     skip: usize,
-    buffer_view: Mutex<Option<(usize, Mtl)>>,
+    /// For typed buffer views: Metal textures of the buffer's memories,
+    /// newest first. A buffer that WRITE_DISCARD maps takes turns with a
+    /// few memories, so this keeps one for each. Each texture keeps its
+    /// memory, so another buffer can't take its address.
+    buffer_view: Mutex<Vec<(usize, Mtl)>>,
     /// For UAVs: the hidden counter of append, consume and counter buffers.
     counter: OnceLock<Option<Mtl>>,
 }
@@ -4828,9 +4933,7 @@ impl View {
         }
         let buffer = self.resource.buffer()?;
         let mut cached = lock(&self.buffer_view);
-        if let Some((from, view)) = &*cached
-            && *from == buffer as usize
-        {
+        if let Some((_, view)) = cached.iter().find(|(from, _)| *from == buffer as usize) {
             return Some(view.id());
         }
         let gpu = self.gpu();
@@ -4850,7 +4953,8 @@ impl View {
         });
         let view = Mtl::owned(view)?;
         let id = view.id();
-        *cached = Some((buffer as usize, view));
+        cached.truncate(7);
+        cached.insert(0, (buffer as usize, view));
         Some(id)
     }
 }
@@ -5043,7 +5147,7 @@ unsafe fn new_view(
         bytes: 0,
         elements: 0,
         skip: 0,
-        buffer_view: Mutex::new(None),
+        buffer_view: Mutex::new(Vec::new()),
         counter: OnceLock::new(),
     };
     if resource.is_buffer() {
@@ -5420,6 +5524,9 @@ pub struct StateObject {
     device: Ref<Device>,
     hash: u64,
     state: StateDesc,
+    /// For depth states, the Metal state for each read-only kind of depth
+    /// view, once made. The device keeps them, so this doesn't count them.
+    metal_depth: [AtomicUsize; 4],
 }
 
 static BLEND_IIDS: [Guid; 2] = [IID_D3D11_DEVICE_CHILD, IID_D3D11_BLEND_STATE];
@@ -5495,6 +5602,7 @@ unsafe fn finish_state(
         device,
         hash,
         state,
+        metal_depth: Default::default(),
     })
     .into_raw();
     S_OK
@@ -6309,6 +6417,108 @@ struct Exec {
     last_pipe: Option<(PipeKey, Arc<Pipe>)>,
     occlusion: Option<Ref<Query>>,
     frames: VecDeque<u64>,
+    /// Shared memory the GPU copies the game's data from.
+    uploads: Ring,
+    /// Memory only the GPU uses, to pass vertices between stages.
+    scratch: Ring,
+    /// Buffers to keep until the command buffer is sent, which then keeps
+    /// them itself.
+    keep: Vec<Mtl>,
+    /// A command buffer sent just before `commands`, and its blit encoder,
+    /// for uploads to resources that `commands` doesn't use yet. Doing them
+    /// there doesn't end the render pass.
+    early: Option<(Mtl, Mtl)>,
+}
+
+/// Memory for the GPU to copy from: part of a shared Metal buffer.
+struct Upload {
+    buffer: Id,
+    offset: usize,
+    data: *mut u8,
+    /// A buffer of its own, for data too big to share one. Command buffers
+    /// keep what they use, so it can go once its copy is encoded.
+    _own: Option<Mtl>,
+}
+
+impl Upload {
+    unsafe fn own(gpu: &Gpu, size: usize) -> Option<Upload> {
+        let buffer = gpu.new_buffer(size)?;
+        Some(Upload {
+            buffer: buffer.id(),
+            offset: 0,
+            data: buffer_contents(buffer.id()),
+            _own: Some(buffer),
+        })
+    }
+}
+
+/// Memory for one command buffer at a time: big Metal buffers, handed out
+/// in pieces and used again once the GPU has run the command buffers that
+/// used them. Making a Metal buffer costs much more than a draw.
+struct Ring {
+    /// Metal's resource options for its buffers.
+    options: u64,
+    /// The buffer being handed out, and how much of it is.
+    current: Option<(Mtl, usize)>,
+    /// Buffers handed out, with the last command buffer that uses each,
+    /// oldest first.
+    full: VecDeque<(Mtl, u64)>,
+}
+
+const RING_CHUNK: usize = 4 << 20;
+/// Full buffers kept to use again. More are released.
+const RING_KEEP: usize = 16;
+
+impl Ring {
+    fn new(options: u64) -> Ring {
+        Ring {
+            options,
+            current: None,
+            full: VecDeque::new(),
+        }
+    }
+
+    /// Whether `size` bytes need another buffer.
+    fn needs_buffer(&self, size: usize) -> bool {
+        // 256 bytes keeps every format's pixels and blocks aligned.
+        !self
+            .current
+            .as_ref()
+            .is_some_and(|(_, used)| used.next_multiple_of(256) + size <= RING_CHUNK)
+    }
+
+    /// `size` bytes for command buffer `serial`: a buffer and an offset in
+    /// it. The GPU has finished command buffers up to `completed`.
+    unsafe fn take(
+        &mut self,
+        device: Id,
+        size: usize,
+        serial: u64,
+        completed: u64,
+    ) -> Option<(Id, usize)> {
+        if self.needs_buffer(size) {
+            if let Some((buffer, _)) = self.current.take()
+                && self.full.len() < RING_KEEP
+            {
+                self.full.push_back((buffer, serial));
+            }
+            let buffer = match self.full.front() {
+                Some((_, last)) if *last <= completed => self.full.pop_front().map(|(b, _)| b),
+                _ => None,
+            };
+            let buffer = match buffer {
+                Some(buffer) => buffer,
+                None => Mtl::owned(
+                    msg!(device, "newBufferWithLength:options:", RING_CHUNK => usize, self.options => u64),
+                )?,
+            };
+            self.current = Some((buffer, 0));
+        }
+        let (buffer, used) = self.current.as_mut()?;
+        let offset = used.next_multiple_of(256);
+        *used = offset + size;
+        Some((buffer.id(), offset))
+    }
 }
 
 fn bits(mask: u32) -> impl Iterator<Item = u32> {
@@ -6394,7 +6604,85 @@ impl Exec {
             last_pipe: None,
             occlusion: None,
             frames: VecDeque::new(),
+            uploads: Ring::new(MTL_RESOURCE_SHARED),
+            scratch: Ring::new(MTL_RESOURCE_PRIVATE),
+            keep: Vec::new(),
+            early: None,
         }
+    }
+
+    /// A blit encoder for uploading into `r`: the early one if nothing
+    /// before it in this command buffer uses `r`, otherwise the usual one.
+    unsafe fn upload_blit(&mut self, r: &Resource) -> Id {
+        let untouched = r.used.load(Relaxed) < self.serial
+            && !self.clears.iter().any(|c| ptr::eq(&*c.view.resource, r));
+        if !untouched {
+            return self.blit();
+        }
+        if self.early.is_none() {
+            let commands = Mtl::retain(msg!(self.gpu.queue.id(), "commandBuffer"));
+            if let Some(commands) = commands {
+                let blit = Mtl::retain(msg!(commands.id(), "blitCommandEncoder"));
+                count(COUNT_BLIT);
+                self.early = blit.map(|blit| (commands, blit));
+            }
+        }
+        match &self.early {
+            Some((_, blit)) => blit.id(),
+            None => self.blit(),
+        }
+    }
+
+    /// The GPU's newest finished command buffer, asking Metal if `ring`
+    /// will want a buffer for `size` bytes.
+    unsafe fn completed_for(&mut self, private: bool, size: usize) -> u64 {
+        let ring = if private {
+            &self.scratch
+        } else {
+            &self.uploads
+        };
+        if ring.needs_buffer(size) {
+            self.poll();
+        }
+        self.gpu.completed.load(Relaxed)
+    }
+
+    /// GPU memory for this command buffer to pass vertices between stages.
+    unsafe fn scratch(&mut self, size: usize) -> Option<(Id, usize)> {
+        let size = size.max(16);
+        if size > RING_CHUNK / 4 {
+            let buffer = self.gpu.scratch(size)?;
+            let id = buffer.id();
+            self.keep.push(buffer);
+            return Some((id, 0));
+        }
+        let completed = self.completed_for(true, size);
+        self.scratch
+            .take(self.gpu.device, size, self.serial, completed)
+    }
+
+    /// Memory the GPU can copy from in this command buffer.
+    unsafe fn upload(&mut self, size: usize) -> Option<Upload> {
+        if size > RING_CHUNK / 4 {
+            return Upload::own(&self.gpu, size);
+        }
+        let completed = self.completed_for(false, size);
+        let (buffer, offset) = self
+            .uploads
+            .take(self.gpu.device, size, self.serial, completed)?;
+        Some(Upload {
+            buffer,
+            offset,
+            data: buffer_contents(buffer).add(offset),
+            _own: None,
+        })
+    }
+
+    /// Upload memory holding `bytes`.
+    unsafe fn upload_bytes(&mut self, bytes: &[u8]) -> Option<Upload> {
+        let upload = self.upload(bytes.len())?;
+        ptr::copy_nonoverlapping(bytes.as_ptr(), upload.data, bytes.len());
+        Some(upload)
     }
 
     unsafe fn commands(&mut self) -> Id {
@@ -6430,11 +6718,19 @@ impl Exec {
     unsafe fn flush(&mut self) {
         self.flush_clears();
         self.end_encoder();
+        if let Some((commands, blit)) = self.early.take() {
+            msg!(blit.id(), "endEncoding"; ());
+            msg!(commands.id(), "commit"; ());
+            // It counts as part of the next, which waits for it.
+            self.inflight.push_back((self.serial, commands));
+            self.commands();
+        }
         if let Some(commands) = self.commands.take() {
             msg!(commands.id(), "commit"; ());
             self.inflight.push_back((self.serial, commands));
             self.serial += 1;
         }
+        self.keep.clear();
         self.poll();
     }
 
@@ -6502,6 +6798,7 @@ impl Exec {
             self.end_encoder();
             let commands = self.commands();
             self.encoder = Mtl::retain(msg!(commands, "blitCommandEncoder"));
+            count(COUNT_BLIT);
             self.kind = ENC_BLIT;
         }
         self.encoder.as_ref().map_or(null_mut(), Mtl::id)
@@ -6513,6 +6810,7 @@ impl Exec {
             self.end_encoder();
             let commands = self.commands();
             self.encoder = Mtl::retain(msg!(commands, "computeCommandEncoder"));
+            count(COUNT_COMPUTE);
             self.kind = ENC_COMPUTE;
             *self.bound = Bound::default();
         }
@@ -6685,6 +6983,7 @@ impl Exec {
         msg!(desc, "setVisibilityResultBuffer:", self.gpu.visibility.id() => Id; ());
         self.encoder =
             Mtl::retain(msg!(commands, "renderCommandEncoderWithDescriptor:", desc => Id));
+        count(COUNT_RENDER);
         self.kind = ENC_RENDER;
         self.pass = Some(key);
         *self.bound = Bound::default();
@@ -6793,7 +7092,8 @@ impl Exec {
             .iter()
             .find(|(b, _)| *b == slot)
             .map_or(0, |(_, size)| *size as usize);
-        let length = msg!(buffer, "length"; usize);
+        // Its Metal buffer is as long as it, or 16 bytes if that's more.
+        let length = (cb.desc.width as usize).max(16);
         if needed <= length {
             return Some((buffer, None));
         }
@@ -6907,7 +7207,7 @@ impl Exec {
             };
             self.set_buffer(encoder, stage, buffer, offset, index as usize);
         }
-        let mut textures: Vec<(u32, TexKind)> = uses.textures.clone();
+        let mut unscanned = Vec::new();
         if !scanned {
             let srvs = s
                 .srvs
@@ -6920,7 +7220,7 @@ impl Exec {
                 .enumerate()
                 .filter(|(_, v)| v.is_some())
                 .map(|(i, _)| UAVS + i as u32);
-            textures = srvs
+            unscanned = srvs
                 .chain(uav_slots)
                 .map(|i| {
                     (
@@ -6933,7 +7233,8 @@ impl Exec {
                 })
                 .collect();
         }
-        for (index, kind) in textures {
+        let textures = if scanned { &uses.textures } else { &unscanned };
+        for &(index, kind) in textures {
             let view = if index >= UAVS {
                 uavs.get((index - UAVS) as usize)
             } else {
@@ -6997,7 +7298,14 @@ impl Exec {
                 strides[slot as usize] = state.vbs[slot as usize].stride;
             }
         }
-        let blend = state.blend.as_ref().map_or(DEFAULT_BLEND, |b| *b.blend());
+        let blend = state.blend.as_ref().map_or(&DEFAULT_BLEND, |b| b.blend());
+        let blend_hash = match &state.blend {
+            Some(b) => b.hash,
+            None => {
+                static DEFAULT: OnceLock<u64> = OnceLock::new();
+                *DEFAULT.get_or_init(|| hash_of(DEFAULT_BLEND))
+            }
+        };
         let key = PipeKey {
             mode,
             vs: vs.key,
@@ -7005,7 +7313,7 @@ impl Exec {
             ps: ps.map_or(0, |ps| ps.key),
             layout: layout.map_or(0, |l| l.hash),
             strides,
-            blend: hash_of(blend),
+            blend: blend_hash,
             colors: pass.colors.map(|c| c.map_or(0, |c| c.pixel)),
             depth: pass.depth.map_or(0, |d| d.pixel),
             samples: pass
@@ -7035,7 +7343,7 @@ impl Exec {
                         tessellation,
                         ps,
                         layout.map(|l| &**l),
-                        &blend,
+                        blend,
                     )
                 })
                 .map(Arc::new);
@@ -7054,8 +7362,20 @@ impl Exec {
             return false;
         };
         let read_only = state.dsv.as_ref().map_or(0, |d| d.read_only);
-        let depth = state.depth.as_ref().map_or(&DEFAULT_DEPTH, |d| d.depth());
-        let depth_state = self.gpu.depth_state(depth, read_only);
+        let depth_state = match &state.depth {
+            Some(depth) => {
+                let cached = &depth.metal_depth[read_only as usize & 3];
+                match cached.load(Relaxed) {
+                    0 => {
+                        let made = self.gpu.depth_state(depth.depth(), read_only);
+                        cached.store(made as usize, Relaxed);
+                        made
+                    }
+                    made => made as Id,
+                }
+            }
+            None => self.gpu.depth_state(&DEFAULT_DEPTH, read_only),
+        };
         if self.bound.depth != depth_state as usize {
             self.bound.depth = depth_state as usize;
             msg!(encoder, "setDepthStencilState:", depth_state => Id; ());
@@ -7263,14 +7583,15 @@ impl Exec {
     }
 
     unsafe fn set_counter(&mut self, view: &View, count: u32) {
-        let (Some(counter), Some(value)) =
-            (view.counter(), self.gpu.buffer_with(&count.to_le_bytes()))
-        else {
+        let Some(counter) = view.counter() else {
+            return;
+        };
+        let Some(value) = self.upload_bytes(&count.to_le_bytes()) else {
             return;
         };
         let blit = self.blit();
         msg!(blit, "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:",
-            value.id() => Id, 0usize => usize, counter => Id, 0usize => usize, 4usize => usize; ());
+            value.buffer => Id, value.offset => usize, counter => Id, 0usize => usize, 4usize => usize; ());
     }
 
     unsafe fn set_pipeline(&mut self, encoder: Id, pipe: &Pipe) {
@@ -7370,6 +7691,7 @@ impl Exec {
         if count == 0 || instances == 0 {
             return;
         }
+        self::count(COUNT_STAGED);
         let tessellate = hs.is_some() || ds.is_some();
         let (Some(hs), Some(ds)) = (hs, ds) else {
             if tessellate {
@@ -7414,15 +7736,14 @@ impl Exec {
             return;
         };
         let output_points = tess.output_points.max(1);
-        let gpu = self.gpu.clone();
         let total = patches as usize * instances as usize;
         let factor_size = if tess.domain == 2 { 8 } else { 12 };
         let (Some(control), Some(constants), Some(factors)) = (
-            gpu.scratch(
+            self.scratch(
                 total * output_points as usize * hs.shader.output_registers.max(1) as usize * 16,
             ),
-            gpu.scratch(total * tess.patch_registers.max(1) as usize * 16),
-            gpu.scratch(total * factor_size),
+            self.scratch(total * tess.patch_registers.max(1) as usize * 16),
+            self.scratch(total * factor_size),
         ) else {
             return;
         };
@@ -7430,10 +7751,10 @@ impl Exec {
         params.count = patches;
         params.patch_stride = tess.patch_registers;
         let buffers = [
-            (Buffer::StageIn, staged.vertices.id()),
-            (Buffer::StageOut, control.id()),
-            (Buffer::Patches, constants.id()),
-            (Buffer::TessFactors, factors.id()),
+            (Buffer::StageIn, staged.vertices),
+            (Buffer::StageOut, control),
+            (Buffer::Patches, constants),
+            (Buffer::TessFactors, factors),
         ];
         if !self.run_kernel(
             state,
@@ -7469,13 +7790,10 @@ impl Exec {
             &ds,
             &params,
             None,
-            &[
-                (Buffer::StageIn, control.id()),
-                (Buffer::Patches, constants.id()),
-            ],
+            &[(Buffer::StageIn, control), (Buffer::Patches, constants)],
         );
         msg!(encoder, "setTessellationFactorBuffer:offset:instanceStride:",
-            factors.id() => Id, 0usize => usize, patches as usize * factor_size => usize; ());
+            factors.0 => Id, factors.1 => usize, patches as usize * factor_size => usize; ());
         msg!(encoder, "drawPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:instanceCount:baseInstance:",
             output_points as usize => usize, 0usize => usize, patches as usize => usize, null_mut::<c_void>() => Id, 0usize => usize,
             instances as usize => usize, 0usize => usize; ());
@@ -7520,11 +7838,10 @@ impl Exec {
         let Some(staged) = self.run_vertices(state, draw, vs) else {
             return;
         };
-        let gpu = self.gpu.clone();
         let vertices = threads * geometry.vertices.max(1) as usize;
         let (Some(out), Some(counts)) = (
-            gpu.scratch(vertices * gs.shader.output_registers.max(1) as usize * 16),
-            gpu.scratch(threads * 4),
+            self.scratch(vertices * gs.shader.output_registers.max(1) as usize * 16),
+            self.scratch(threads * 4),
         ) else {
             return;
         };
@@ -7532,9 +7849,9 @@ impl Exec {
         params.count = primitives;
         params.strip = strip as u32;
         let buffers = [
-            (Buffer::StageIn, staged.vertices.id()),
-            (Buffer::StageOut, out.id()),
-            (Buffer::Counts, counts.id()),
+            (Buffer::StageIn, staged.vertices),
+            (Buffer::StageOut, out),
+            (Buffer::Counts, counts),
         ];
         let grid = [primitives, instances * geometry.instances.max(1)];
         if !self.run_kernel(state, GS, gs, &params, staged.indices, &buffers, grid) {
@@ -7562,9 +7879,9 @@ impl Exec {
         if let Some(ps) = &ps {
             self.bind(encoder, 1, ps, &state.stages[PS], &state.ps_uavs);
         }
-        for (kind, buffer) in [(Buffer::StageOut, out.id()), (Buffer::Counts, counts.id())] {
+        for (kind, (buffer, offset)) in [(Buffer::StageOut, out), (Buffer::Counts, counts)] {
             if let Some(at) = slot_of(gs, kind) {
-                self.set_buffer(encoder, 0, buffer, 0, at);
+                self.set_buffer(encoder, 0, buffer, offset, at);
             }
         }
         msg!(encoder, "drawPrimitives:vertexStart:vertexCount:",
@@ -7628,9 +7945,7 @@ impl Exec {
             }
         };
         let registers = vs.shader.output_registers.max(1) as usize;
-        let out = self
-            .gpu
-            .scratch(vertices * instances as usize * registers * 16)?;
+        let out = self.scratch(vertices * instances as usize * registers * 16)?;
         let params = StageParams {
             input_stride: vs.shader.output_registers,
             index_size: ib.map_or(0, |(_, size)| size as u32),
@@ -7667,14 +7982,7 @@ impl Exec {
         self.bind_vertices(encoder, state, &pipe);
         let no_uavs: [Option<Ref<View>>; UAV_SLOTS] = nones();
         self.bind(encoder, 0, vs, &state.stages[VS], &no_uavs);
-        self.set_stage_buffers(
-            encoder,
-            0,
-            vs,
-            &params,
-            None,
-            &[(Buffer::StageOut, out.id())],
-        );
+        self.set_stage_buffers(encoder, 0, vs, &params, None, &[(Buffer::StageOut, out)]);
         match ib {
             Some((buffer, size)) => {
                 let ty = if size == 4 { 1u64 } else { 0 };
@@ -7705,7 +8013,7 @@ impl Exec {
         code: &Compiled,
         params: &StageParams,
         indices: Option<(Id, usize)>,
-        buffers: &[(Buffer, Id)],
+        buffers: &[(Buffer, (Id, usize))],
     ) {
         if let Some(at) = slot_of(code, Buffer::Params) {
             let bytes = std::slice::from_raw_parts(
@@ -7718,9 +8026,9 @@ impl Exec {
             let (buffer, offset) = indices.unwrap_or((self.gpu.zeros.id(), 0));
             self.set_buffer(encoder, stage, buffer, offset, at);
         }
-        for &(kind, buffer) in buffers {
+        for &(kind, (buffer, offset)) in buffers {
             if let Some(at) = slot_of(code, kind) {
-                self.set_buffer(encoder, stage, buffer, 0, at);
+                self.set_buffer(encoder, stage, buffer, offset, at);
             }
         }
     }
@@ -7734,7 +8042,7 @@ impl Exec {
         code: &Arc<Compiled>,
         params: &StageParams,
         indices: Option<(Id, usize)>,
-        buffers: &[(Buffer, Id)],
+        buffers: &[(Buffer, (Id, usize))],
         grid: [u32; 2],
     ) -> bool {
         let Some(pipeline) = compute_pipeline(&self.gpu, code) else {
@@ -7812,7 +8120,7 @@ impl Exec {
 
 /// What a vertex shader wrote for a hull or geometry shader.
 struct Staged {
-    vertices: Mtl,
+    vertices: (Id, usize),
     params: StageParams,
     /// The draw's index buffer and where its indices start.
     indices: Option<(Id, usize)>,
@@ -8180,10 +8488,10 @@ impl Exec {
             bottom: layout.height,
             back: layout.depth,
         };
-        let blit = self.blit();
+        let blit = self.upload_blit(r);
         upload_texture(
             blit,
-            &self.gpu,
+            &mut |size| self.upload(size),
             r,
             sub,
             region,
@@ -8205,16 +8513,18 @@ impl Exec {
         }
         let completed = self.gpu.completed.load(Relaxed);
         let mut m = lock(memory);
-        let fresh = match m.spare.iter().position(|(_, serial)| *serial <= completed) {
-            Some(i) => m.spare.swap_remove(i).0,
-            None => match self.gpu.new_buffer(r.desc.width as usize) {
+        let fresh = match m.spare.front() {
+            Some((_, serial)) if *serial <= completed => m.spare.pop_front().unwrap().0,
+            _ => match (self.gpu.reuse_buffer(r.desc.width as usize))
+                .or_else(|| self.gpu.new_buffer(r.desc.width as usize))
+            {
                 Some(buffer) => buffer,
                 None => return,
             },
         };
         m.data = buffer_contents(fresh.id());
         let old = std::mem::replace(&mut m.current, fresh);
-        m.spare.push((old, used));
+        m.spare.push_back((old, used));
         r.used.store(0, Relaxed);
         // Nothing has written the new memory but the CPU.
         r.written.store(0, Relaxed);
@@ -8279,13 +8589,13 @@ impl Exec {
                     ptr::copy_nonoverlapping(data, m.data.add(start), end - start);
                 } else {
                     let bytes = std::slice::from_raw_parts(data, end - start);
-                    let Some(temporary) = self.gpu.buffer_with(bytes) else {
+                    let Some(temporary) = self.upload_bytes(bytes) else {
                         return;
                     };
                     let target = lock(memory).current.id();
-                    let blit = self.blit();
+                    let blit = self.upload_blit(r);
                     msg!(blit, "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:",
-                        temporary.id() => Id, 0usize => usize, target => Id, start => usize, end - start => usize; ());
+                        temporary.buffer => Id, temporary.offset => usize, target => Id, start => usize, end - start => usize; ());
                     // The CPU's copy is behind until the GPU runs this.
                     self.mark_written(r);
                 }
@@ -8298,8 +8608,17 @@ impl Exec {
                 let Some(region) = clip_box(region.unwrap_or(whole_box(size)), size) else {
                     return;
                 };
-                let blit = self.blit();
-                upload_texture(blit, &self.gpu, r, sub, region, data, row, slice);
+                let blit = self.upload_blit(r);
+                upload_texture(
+                    blit,
+                    &mut |size| self.upload(size),
+                    r,
+                    sub,
+                    region,
+                    data,
+                    row,
+                    slice,
+                );
                 self.mark(r);
             }
             Kind::Staging(staging) => {
@@ -8515,7 +8834,7 @@ impl Exec {
                 let blit = self.blit();
                 upload_texture(
                     blit,
-                    &self.gpu,
+                    &mut |size| self.upload(size),
                     dst,
                     dst_sub,
                     place,
@@ -8712,13 +9031,13 @@ impl Exec {
             if bytes.is_empty() {
                 return;
             }
-            let Some(temporary) = self.gpu.buffer_with(&bytes) else {
+            let Some(temporary) = self.upload_bytes(&bytes) else {
                 return;
             };
             let target = lock(memory).current.id();
             let blit = self.blit();
             msg!(blit, "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:",
-                temporary.id() => Id, 0usize => usize, target => Id, view.first_byte => usize, bytes.len() => usize; ());
+                temporary.buffer => Id, temporary.offset => usize, target => Id, view.first_byte => usize, bytes.len() => usize; ());
             self.mark_written(r);
             return;
         }
@@ -8739,7 +9058,7 @@ impl Exec {
         };
         let layout = sub_layout(info, width, height, depth);
         let bytes: Vec<u8> = pixel.iter().copied().cycle().take(layout.size()).collect();
-        let Some(temporary) = self.gpu.buffer_with(&bytes) else {
+        let Some(temporary) = self.upload_bytes(&bytes) else {
             return;
         };
         let blit = self.blit();
@@ -8755,7 +9074,7 @@ impl Exec {
         };
         for slice in view.first_slice..view.first_slice + view.slices {
             msg!(blit, "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:",
-                temporary.id() => Id, 0usize => usize, layout.row => usize, image => usize, size => MTLSize,
+                temporary.buffer => Id, temporary.offset => usize, layout.row => usize, image => usize, size => MTLSize,
                 texture.mtl.id() => Id, slice as usize => usize, mip.min(texture.levels - 1) as usize => usize, MTLOrigin::default() => MTLOrigin; ());
         }
         self.mark_written(r);
@@ -9227,7 +9546,7 @@ impl Context {
     /// Runs a call now, and records it too if this context is deferred.
     /// Deferred contexts have no Metal link, so only their bindings change.
     fn run(&self, call: impl Fn(&mut Imm) + Send + Sync + 'static) {
-        autoreleasepool(|| call(&mut lock(&self.imm)));
+        call(&mut lock(&self.imm));
         if self.deferred {
             lock(&self.commands).push(Box::new(call));
         }
@@ -9285,6 +9604,34 @@ unsafe fn set_counters(context: &Context, views: &[Option<Ref<View>>], counts: *
     }
 }
 
+/// The `i`th of a list the game passed, which may be null.
+unsafe fn item<T>(list: *const *mut T, i: usize) -> Option<Ref<T>> {
+    if list.is_null() {
+        None
+    } else {
+        Ref::from_raw(*list.add(i))
+    }
+}
+
+/// Sets slots on the immediate context straight away, which the game calls
+/// thousands of times a frame, so without making a list.
+unsafe fn set_now<T>(
+    context: &Context,
+    start: u32,
+    count: u32,
+    list: *const *mut T,
+    mut set: impl FnMut(&mut Imm, usize, Option<Ref<T>>),
+) -> bool {
+    if context.deferred {
+        return false;
+    }
+    let mut imm = lock(&context.imm);
+    for i in 0..count as usize {
+        set(&mut imm, start as usize + i, item(list, i));
+    }
+    true
+}
+
 unsafe fn set_slots<T>(slots: &mut [Option<Ref<T>>], start: u32, list: &[Option<Ref<T>>]) {
     for (i, item) in list.iter().enumerate() {
         if let Some(slot) = slots.get_mut(start as usize + i) {
@@ -9311,6 +9658,14 @@ unsafe extern "win64" fn set_cbs<const S: usize>(
     count: u32,
     list: *const *mut Resource,
 ) {
+    let set = |imm: &mut Imm, slot: usize, cb| {
+        if let Some(slot) = imm.st.stages[S].cbs.get_mut(slot) {
+            *slot = cb;
+        }
+    };
+    if set_now(&*this, start, count, list, set) {
+        return;
+    }
     let list = refs(list, count);
     (*this).run(move |imm| set_slots(&mut imm.st.stages[S].cbs, start, &list));
 }
@@ -9321,6 +9676,15 @@ unsafe extern "win64" fn set_srvs<const S: usize>(
     count: u32,
     list: *const *mut View,
 ) {
+    let set = |imm: &mut Imm, slot: usize, view: Option<Ref<View>>| {
+        let view = view.filter(|view| !imm.st.writing(view));
+        if let Some(slot) = imm.st.stages[S].srvs.get_mut(slot) {
+            *slot = view;
+        }
+    };
+    if set_now(&*this, start, count, list, set) {
+        return;
+    }
     let list = refs(list, count);
     (*this).run(move |imm| {
         let list: Vec<_> = list
@@ -9337,6 +9701,14 @@ unsafe extern "win64" fn set_samplers<const S: usize>(
     count: u32,
     list: *const *mut StateObject,
 ) {
+    let set = |imm: &mut Imm, slot: usize, sampler| {
+        if let Some(slot) = imm.st.stages[S].samplers.get_mut(slot) {
+            *slot = sampler;
+        }
+    };
+    if set_now(&*this, start, count, list, set) {
+        return;
+    }
     let list = refs(list, count);
     (*this).run(move |imm| set_slots(&mut imm.st.stages[S].samplers, start, &list));
 }
@@ -9621,6 +9993,20 @@ unsafe extern "win64" fn ctx_ia_set_vertex_buffers(
     strides: *const u32,
     offsets: *const u32,
 ) {
+    let number = |list: *const u32, i: usize| if list.is_null() { 0 } else { *list.add(i) };
+    let set = |imm: &mut Imm, slot: usize, buffer| {
+        if let Some(vb) = imm.st.vbs.get_mut(slot) {
+            let i = slot - start as usize;
+            *vb = VertexBuffer {
+                buffer,
+                stride: number(strides, i),
+                offset: number(offsets, i),
+            };
+        }
+    };
+    if set_now(&*this, start, count, list, set) {
+        return;
+    }
     let buffers = refs(list, count);
     let strides: Vec<u32> = (0..count as usize)
         .map(|i| {
@@ -10638,15 +11024,21 @@ unsafe extern "win64" fn swap_chain_present(this: *mut SwapChain, sync: u32, fla
     chain.presents.fetch_add(1, Relaxed);
     let draws = FRAME_DRAWS.swap(0, Relaxed);
     let wait_ns = FRAME_WAIT_NS.swap(0, Relaxed);
+    let encoders = FRAME_ENCODERS.each_ref().map(|c| c.swap(0, Relaxed));
     if let Some(log) = frame_log() {
         let now = Instant::now();
         let present_ms = now.saturating_duration_since(start).as_secs_f64() * 1000.0;
-        lock(log).present(now, present_ms, draws, wait_ns as f64 / 1e6);
+        let all = encoders[COUNT_RENDER] + encoders[COUNT_BLIT] + encoders[COUNT_COMPUTE];
+        lock(log).present(now, present_ms, draws, wait_ns as f64 / 1e6, all);
     }
     if super::loader::logging()
         && let Some(rate) = lock(&chain.frame_rate).present(Instant::now())
     {
-        crate::log!("d3d11: {rate:.1} frames a second");
+        let [render, blit, compute, staged] = encoders;
+        crate::log!(
+            "d3d11: {rate:.1} frames a second; the last had {draws} draws, {render} render \
+             passes, {blit} blits, {compute} compute passes and {staged} staged draws"
+        );
     }
     S_OK
 }

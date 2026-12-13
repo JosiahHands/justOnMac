@@ -26,19 +26,6 @@ fn main() -> ExitCode {
             }
         };
     }
-    // Steam starts the game with a copy of this program.
-    if let Some(tool) = env::current_exe()
-        .ok()
-        .and_then(|exe| launcher::tool_folder(&exe))
-    {
-        return match launcher::main(&tool) {
-            Ok(code) => process::exit(code),
-            Err(error) => {
-                eprintln!("justOnMac: {error}");
-                ExitCode::FAILURE
-            }
-        };
-    }
     if env::args().nth(1).as_deref() == Some("--frames") {
         let args: Vec<String> = env::args().skip(2).collect();
         return match frame_stats(&args) {
@@ -46,6 +33,19 @@ fn main() -> ExitCode {
                 println!("{text}");
                 ExitCode::SUCCESS
             }
+            Err(error) => {
+                eprintln!("justOnMac: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    // Steam starts the game with a copy of this program.
+    if let Some(tool) = env::current_exe()
+        .ok()
+        .and_then(|exe| launcher::tool_folder(&exe))
+    {
+        return match launcher::main(&tool) {
+            Ok(code) => process::exit(code),
             Err(error) => {
                 eprintln!("justOnMac: {error}");
                 ExitCode::FAILURE
