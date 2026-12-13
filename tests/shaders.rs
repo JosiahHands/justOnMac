@@ -18,6 +18,7 @@ use std::{env, fs, thread};
 
 use just_on_mac::objc::{self, Id, autoreleasepool, class, error_text};
 use just_on_mac::send;
+use just_on_mac::windows::d3d11;
 use just_on_mac::windows::shaders::{self, Buffer, Stage, StageParams, Translated};
 
 #[link(name = "Metal", kind = "framework")]
@@ -36,12 +37,21 @@ fn device() -> Device {
     Device(device)
 }
 
+thread_local! {
+    /// Makes [`compile`] on this thread use Metal's safe math, which fuses
+    /// multiplies and adds where fast math happens not to.
+    static SAFE_MATH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Compiles the translation and finds each of its functions, the way
 /// d3d11.rs will. Kernels also get a pipeline, which checks their limits.
 /// Returns the library, which the caller releases.
 fn compile(device: &Device, translated: &Translated) -> Result<Id, String> {
     autoreleasepool(|| unsafe {
-        let options = send!(class("MTLCompileOptions"), "new");
+        let options = d3d11::compile_options();
+        if SAFE_MATH.get() {
+            send!(options, "setMathMode:", 0u64 => u64; ());
+        }
         let mut error: Id = null_mut();
         let library = send!(device.0, "newLibraryWithSource:options:error:",
             objc::string(&translated.msl) => Id, options => Id, &mut error => *mut Id);
@@ -370,7 +380,7 @@ fn render_pipeline(
                     msl += &format!("    {ty} f_{name} [[user({name})]];\n");
                 }
                 msl += "};\nvertex VertexOut d3d_main() { return VertexOut{}; }\n";
-                let options = send!(class("MTLCompileOptions"), "new");
+                let options = d3d11::compile_options();
                 let mut error: Id = null_mut();
                 let library = send!(device.0, "newLibraryWithSource:options:error:",
                     objc::string(&msl) => Id, options => Id, &mut error => *mut Id);
@@ -884,6 +894,245 @@ fn instructions_compute_what_direct3d_does() {
     ];
     for (row, (what, values)) in expected.iter().enumerate() {
         assert_eq!(&result[row * 4..row * 4 + 4], values, "{what}");
+    }
+}
+
+/// Direct3D drops writes past the end of an indexable temp array and reads
+/// 0 there. Just Cause 3's terrain counts patches into `x1[lod]` with
+/// `lod` of -2 to 1, leaving out the negative ones; counting them in made
+/// far terrain draw old vertices, so patches jumped up and down.
+#[test]
+fn indexed_arrays_ignore_indices_past_their_end() {
+    // x0[index] for writing (mask x) and reading (component x).
+    let at = |write: bool, register: Option<(u32, u32)>, index: u32| {
+        let kind = match write {
+            true => 1 << 4,
+            false => 2 << 2,
+        };
+        match register {
+            None => vec![2 | kind | INDEXABLE << 12 | 2 << 20, 0, index],
+            Some((r, c)) => [
+                vec![2 | kind | INDEXABLE << 12 | 2 << 20 | 3 << 25, 0, index],
+                one(TEMP, r, ["x", "y"][c as usize]),
+            ]
+            .concat(),
+        }
+    };
+    let program = vec![
+        ins(157, &[vec![UAV << 12 | 1 << 20, 0]]), // dcl_uav_raw u0
+        vec![104 | 2 << 24, 3],                    // dcl_temps 3
+        vec![105 | 4 << 24, 0, 2, 4],              // dcl_indexable_temp x0[2], 4
+        vec![155 | 4 << 24, 1, 1, 1],              // dcl_thread_group 1, 1, 1
+        ins(54, &[at(true, None, 0), imm(5)]),
+        ins(54, &[at(true, None, 1), imm(6)]),
+        ins(54, &[dst(TEMP, 0, "xy"), imm4([-2i32 as u32, 2, 0, 0])]),
+        // Past the end, before the start, and back in with an offset.
+        ins(54, &[at(true, Some((0, 0)), 0), imm(99)]),
+        ins(54, &[at(true, Some((0, 1)), 0), imm(88)]),
+        ins(54, &[dst(TEMP, 1, "x"), at(false, Some((0, 0)), 0)]),
+        ins(54, &[dst(TEMP, 1, "y"), at(false, Some((0, 1)), 0)]),
+        ins(54, &[dst(TEMP, 1, "z"), at(false, None, 0)]),
+        ins(54, &[dst(TEMP, 1, "w"), at(false, None, 1)]),
+        ins(54, &[dst(TEMP, 2, "x"), at(false, Some((0, 0)), 3)]),
+        ins(166, &[dst(UAV, 0, "xyzw"), imm(0), src(TEMP, 1, "xyzw")]),
+        ins(166, &[dst(UAV, 0, "x"), imm(16), src(TEMP, 2, "xxxx")]),
+        ins(62, &[]),
+    ];
+    let result = run_compute(&container(5, &program), 32);
+    assert_eq!(result[..5], [0, 0, 5, 6, 6]);
+}
+
+/// Direct3D keeps NaN and infinity, which HLSL relies on: `isnan(x)` is
+/// `ne x, x`, `isinf(x)` is `eq |x|, inf`, `max` with a NaN gives the other
+/// value, and saturating a NaN gives 0. Shaders build with Metal's fast math,
+/// which would work some of these out as if there were no NaNs. The values
+/// come from memory so Metal can't work them out early.
+#[test]
+fn nan_and_infinity_follow_direct3d() {
+    let negate = |operand: Vec<u32>| vec![operand[0] | 1 << 31, 1 | 1 << 6, operand[1]];
+    let absolute = |operand: Vec<u32>| vec![operand[0] | 1 << 31, 1 | 2 << 6, operand[1]];
+    let infinity = f32::INFINITY.to_bits();
+    let program = vec![
+        ins(157, &[vec![UAV << 12 | 1 << 20, 0]]), // dcl_uav_raw u0
+        vec![104 | 2 << 24, 6],                    // dcl_temps 6
+        vec![155 | 4 << 24, 1, 1, 1],              // dcl_thread_group 1, 1, 1
+        // r0 = NaN, infinity, 1, 0 and r3 = -infinity, infinity, 0, 0.
+        ins(165, &[dst(TEMP, 0, "xyzw"), imm(0), src(UAV, 0, "xyzw")]),
+        ins(165, &[dst(TEMP, 3, "xyzw"), imm(16), src(UAV, 0, "xyzw")]),
+        ins(
+            57,
+            &[dst(TEMP, 1, "x"), one(TEMP, 0, "x"), one(TEMP, 0, "x")],
+        ), // ne
+        ins(
+            52,
+            &[dst(TEMP, 1, "y"), one(TEMP, 0, "x"), one(TEMP, 0, "z")],
+        ), // max
+        ins(
+            51,
+            &[dst(TEMP, 1, "z"), one(TEMP, 0, "z"), one(TEMP, 0, "x")],
+        ), // min
+        ins(54 | 1 << 13, &[dst(TEMP, 1, "w"), one(TEMP, 0, "x")]), // mov_sat
+        ins(
+            14,
+            &[dst(TEMP, 2, "x"), one(TEMP, 0, "z"), one(TEMP, 0, "w")],
+        ), // div 1 / 0
+        // add r2.y, r0.y, -r3.y
+        ins(
+            0,
+            &[
+                dst(TEMP, 2, "y"),
+                one(TEMP, 0, "y"),
+                negate(one(TEMP, 3, "y")),
+            ],
+        ),
+        ins(
+            49,
+            &[dst(TEMP, 2, "z"), one(TEMP, 0, "x"), one(TEMP, 0, "z")],
+        ), // lt
+        ins(
+            50,
+            &[
+                dst(TEMP, 2, "w"),
+                one(TEMP, 0, "z"),
+                one(TEMP, 0, "z"),
+                one(TEMP, 0, "z"),
+            ],
+        ), // mad
+        ins(
+            24,
+            &[dst(TEMP, 4, "x"), one(TEMP, 0, "x"), one(TEMP, 0, "x")],
+        ), // eq
+        ins(
+            24,
+            &[
+                dst(TEMP, 4, "y"),
+                absolute(one(TEMP, 3, "x")),
+                imm(infinity),
+            ],
+        ), // eq |x|, inf
+        ins(
+            49,
+            &[
+                dst(TEMP, 4, "z"),
+                absolute(one(TEMP, 0, "y")),
+                imm(infinity),
+            ],
+        ), // lt |x|, inf
+        ins(
+            49,
+            &[
+                dst(TEMP, 4, "w"),
+                absolute(one(TEMP, 0, "z")),
+                imm(infinity),
+            ],
+        ),
+        ins(26, &[dst(TEMP, 5, "x"), one(TEMP, 0, "y")]), // frc
+        ins(26, &[dst(TEMP, 5, "y"), one(TEMP, 3, "x")]),
+        ins(
+            29,
+            &[dst(TEMP, 5, "z"), one(TEMP, 0, "x"), one(TEMP, 0, "x")],
+        ), // ge
+        ins(28, &[dst(TEMP, 5, "w"), one(TEMP, 0, "x")]), // ftou
+        ins(166, &[dst(UAV, 0, "xyzw"), imm(32), src(TEMP, 1, "xyzw")]),
+        ins(166, &[dst(UAV, 0, "xyzw"), imm(48), src(TEMP, 2, "xyzw")]),
+        ins(166, &[dst(UAV, 0, "xyzw"), imm(64), src(TEMP, 4, "xyzw")]),
+        ins(166, &[dst(UAV, 0, "xyzw"), imm(80), src(TEMP, 5, "xyzw")]),
+        ins(62, &[]),
+    ];
+    let one = 1.0f32.to_bits();
+    let mut sizes = vec![0; 256];
+    sizes[128] = 96;
+    let mut start = vec![0; 24];
+    start[..8].copy_from_slice(&[
+        0x7fc0_0000,
+        infinity,
+        one,
+        0,
+        f32::NEG_INFINITY.to_bits(),
+        infinity,
+        0,
+        0,
+    ]);
+    let buffers = [(Buffer::Uav(0), start), (Buffer::Sizes, sizes)];
+    let result = run_kernel(&container(5, &program), [1, 1, 1], &buffers)
+        .remove(&Buffer::Uav(0))
+        .unwrap();
+    let nan = |at: usize| f32::from_bits(result[at]).is_nan();
+    assert_eq!(result[8], u32::MAX, "NaN != NaN");
+    assert_eq!(result[9], one, "max(NaN, 1)");
+    assert_eq!(result[10], one, "min(1, NaN)");
+    assert_eq!(result[11], 0, "saturate(NaN)");
+    assert_eq!(result[12], infinity, "1 / 0");
+    assert!(nan(13), "infinity - infinity");
+    assert_eq!(result[14], 0, "NaN < 1");
+    assert_eq!(result[15], 2.0f32.to_bits(), "1 * 1 + 1");
+    assert_eq!(result[16], 0, "NaN == NaN");
+    assert_eq!(result[17], u32::MAX, "|-infinity| == infinity");
+    assert_eq!(result[18], 0, "|infinity| < infinity");
+    assert_eq!(result[19], u32::MAX, "|1| < infinity");
+    assert!(nan(20), "frc(infinity)");
+    assert!(nan(21), "frc(-infinity)");
+    assert_eq!(result[22], 0, "NaN >= NaN");
+    assert_eq!(result[23], 0, "ftou(NaN)");
+}
+
+/// A `precise` mad is a multiply and then an add, each rounded, whatever
+/// Metal would fuse. Here that gives 0, and a fused one doesn't.
+#[test]
+fn precise_mads_are_not_fused() {
+    const PRECISE: u32 = 1 << 19;
+    let program = vec![
+        ins(157, &[vec![UAV << 12 | 1 << 20, 0]]), // dcl_uav_raw u0
+        vec![104 | 2 << 24, 2],                    // dcl_temps 2
+        vec![155 | 4 << 24, 1, 1, 1],              // dcl_thread_group 1, 1, 1
+        ins(165, &[dst(TEMP, 0, "xyzw"), imm(0), src(UAV, 0, "xyzw")]),
+        ins(
+            50 | PRECISE,
+            &[
+                dst(TEMP, 1, "x"),
+                one(TEMP, 0, "x"),
+                one(TEMP, 0, "y"),
+                one(TEMP, 0, "z"),
+            ],
+        ),
+        ins(
+            50,
+            &[
+                dst(TEMP, 1, "y"),
+                one(TEMP, 0, "x"),
+                one(TEMP, 0, "y"),
+                one(TEMP, 0, "z"),
+            ],
+        ),
+        // A precise mul and then an add, which mustn't be fused either.
+        ins(
+            56 | PRECISE,
+            &[dst(TEMP, 1, "z"), one(TEMP, 0, "x"), one(TEMP, 0, "y")],
+        ),
+        // add
+        ins(
+            PRECISE,
+            &[dst(TEMP, 1, "z"), one(TEMP, 1, "z"), one(TEMP, 0, "z")],
+        ),
+        ins(166, &[dst(UAV, 0, "xyz"), imm(16), src(TEMP, 1, "xyzw")]),
+        ins(62, &[]),
+    ];
+    let mut sizes = vec![0; 256];
+    sizes[128] = 32;
+    let mut start = vec![0; 8];
+    start[..3].copy_from_slice(&[0x3f80_0001, 0x3f7f_ffff, 0xbf80_0000]);
+    let buffers = [(Buffer::Uav(0), start), (Buffer::Sizes, sizes)];
+    let dxbc = container(5, &program);
+    // Also with safe math, which would fuse them.
+    for safe in [false, true] {
+        SAFE_MATH.set(safe);
+        let result = run_kernel(&dxbc, [1, 1, 1], &buffers)
+            .remove(&Buffer::Uav(0))
+            .unwrap();
+        SAFE_MATH.set(false);
+        assert_eq!(result[4], 0, "precise mad, safe math {safe}");
+        assert_eq!(result[5], 0x337f_fffe, "mad, which may be fused");
+        assert_eq!(result[6], 0, "precise mul and add, safe math {safe}");
     }
 }
 
@@ -1536,4 +1785,181 @@ fn typed_buffer_elements_outside_the_view_miss_what_their_texture_starts_with() 
         run_kernel_with_textures(&container(5, &program), [1, 1, 1], &buffers, &textures);
     assert_eq!(results.remove(&Buffer::Uav(0)).unwrap()[..3], [0, 9, 0]);
     assert_eq!(typed[1], [5, 6, 7, 8]);
+}
+
+/// A loop of the float instructions games use most, for timing.
+fn math_benchmark() -> Vec<u8> {
+    let neg = |operand: Vec<u32>| vec![operand[0] | 1 << 31, 1 | 1 << 6, operand[1]];
+    let f = |value: f32| imm4([value.to_bits(); 4]);
+    let all = |index| src(TEMP, index, "xyzw");
+    let to = |index| dst(TEMP, index, "xyzw");
+    const SATURATE: u32 = 1 << 13;
+    const NONZERO: u32 = 1 << 18;
+    let program = vec![
+        ins(157, &[vec![UAV << 12 | 1 << 20, 0]]), // dcl_uav_raw u0
+        vec![104 | 2 << 24, 8],                    // dcl_temps 8
+        vec![155 | 4 << 24, 64, 1, 1],             // dcl_thread_group 64, 1, 1
+        ins(165, &[to(0), imm(0), src(UAV, 0, "xyzw")]), // ld_raw
+        ins(54, &[dst(TEMP, 5, "x"), imm(0)]),
+        ins(48, &[]),                                                // loop
+        ins(80, &[dst(TEMP, 5, "y"), one(TEMP, 5, "x"), imm(2000)]), // uge
+        ins(3 | NONZERO, &[one(TEMP, 5, "y")]),                      // breakc_nz
+        ins(
+            50,
+            &[to(1), all(0), src(TEMP, 0, "yzwx"), src(TEMP, 0, "zwxy")],
+        ), // mad
+        ins(26, &[to(1), all(1)]),                                   // frc
+        ins(
+            56,
+            &[
+                to(2),
+                all(1),
+                imm4([1.7f32, 1.3, 1.1, 1.9].map(f32::to_bits)),
+            ],
+        ), // mul
+        ins(52, &[to(2), all(2), all(0)]),                           // max
+        ins(51, &[to(3), all(2), src(TEMP, 1, "wzyx")]),             // min
+        ins(50 | SATURATE, &[to(3), all(3), all(2), neg(all(1))]),   // mad_sat
+        ins(0, &[to(4), all(3), f(1.0)]),                            // add
+        ins(68, &[to(4), all(4)]),                                   // rsq
+        ins(50, &[to(4), all(4), all(2), all(1)]),
+        ins(57, &[to(6), all(4), all(4)]),         // ne, as isnan
+        ins(29, &[to(7), all(4), all(3)]),         // ge
+        ins(55, &[to(4), all(6), all(1), all(4)]), // movc
+        ins(55, &[to(3), all(7), all(3), all(2)]),
+        ins(49, &[to(6), all(3), all(2)]), // lt
+        ins(24, &[to(7), all(1), all(2)]), // eq
+        ins(1, &[to(6), all(6), all(7)]),  // and
+        ins(55, &[to(0), all(6), all(2), all(4)]),
+        ins(50, &[to(0), all(0), f(1.3), f(0.1)]),
+        ins(26, &[to(0), all(0)]),
+        ins(0, &[to(4), all(4), f(1.0)]),
+        ins(14, &[to(1), all(3), all(4)]), // div
+        ins(25, &[to(2), neg(all(1))]),    // exp
+        ins(47, &[to(3), all(4)]),         // log
+        ins(75, &[to(4), all(3)]),         // sqrt
+        ins(
+            16,
+            &[
+                dst(TEMP, 1, "x"),
+                src(TEMP, 2, "xyzx"),
+                src(TEMP, 3, "xyzx"),
+            ],
+        ), // dp3
+        ins(50, &[to(0), src(TEMP, 1, "xxxx"), f(0.01), all(0)]),
+        ins(50, &[to(0), all(2), f(0.001), all(0)]),
+        ins(54 | SATURATE, &[to(0), all(0)]),
+        ins(30, &[dst(TEMP, 5, "x"), one(TEMP, 5, "x"), imm(1)]), // iadd
+        ins(22, &[]),                                             // endloop
+        ins(166, &[dst(UAV, 0, "xyzw"), imm(16), all(0)]),
+        ins(62, &[]),
+    ];
+    container(5, &program)
+}
+
+/// The GPU time of one run of `msl`'s kernel, in milliseconds.
+unsafe fn time_kernel(device: Id, pipeline: Id, translated: &Translated, groups: usize) -> f64 {
+    autoreleasepool(|| unsafe {
+        let queue = send!(device, "newCommandQueue");
+        let commands = send!(queue, "commandBuffer");
+        let encoder = send!(commands, "computeCommandEncoder");
+        send!(encoder, "setComputePipelineState:", pipeline => Id; ());
+        let mut made = Vec::new();
+        for (kind, slot) in &translated.buffers {
+            let mut data = vec![0u32; 64];
+            match kind {
+                Buffer::Sizes => data[128 % 64] = 0,
+                _ => data[..4].copy_from_slice(&[0.25f32, 0.5, 0.75, 0.125].map(f32::to_bits)),
+            }
+            if *kind == Buffer::Sizes {
+                data = vec![0; 256];
+                data[128] = 32;
+            }
+            let buffer = send!(device, "newBufferWithBytes:length:options:",
+                data.as_ptr() => *const u32, data.len() * 4 => usize, 0usize => usize);
+            send!(encoder, "setBuffer:offset:atIndex:", buffer => Id, 0usize => usize, *slot as usize => usize; ());
+            made.push(buffer);
+        }
+        let [x, y, z] = translated.threads.map(|n| n as usize);
+        send!(encoder, "dispatchThreadgroups:threadsPerThreadgroup:", Size(groups, 1, 1) => Size, Size(x, y, z) => Size; ());
+        send!(encoder, "endEncoding"; ());
+        send!(commands, "commit"; ());
+        send!(commands, "waitUntilCompleted"; ());
+        let time = send!(commands, "GPUEndTime"; f64) - send!(commands, "GPUStartTime"; f64);
+        for buffer in made {
+            send!(buffer, "release"; ());
+        }
+        send!(queue, "release"; ());
+        time * 1000.0
+    })
+}
+
+/// Times the translated benchmark with the compile options games get, and
+/// with Metal's safe math and with fast math off, for comparison. Files
+/// named in JUSTONMAC_BENCH_MSL, split by `:`, are timed too, as other
+/// translations of the same program. JUSTONMAC_BENCH_OUT saves this one.
+#[test]
+#[ignore = "a benchmark"]
+fn float_instructions_are_fast() {
+    let translated = shaders::translate(&math_benchmark()).unwrap();
+    if let Some(path) = env::var_os("JUSTONMAC_BENCH_OUT") {
+        fs::write(path, &translated.msl).unwrap();
+    }
+    let device = device();
+    let mut kinds: Vec<(String, String, u32)> = vec![
+        ("ours".into(), translated.msl.clone(), 0),
+        ("ours, safe math".into(), translated.msl.clone(), 1),
+        ("ours, fast math off".into(), translated.msl.clone(), 2),
+    ];
+    for path in env::var("JUSTONMAC_BENCH_MSL")
+        .unwrap_or_default()
+        .split(':')
+    {
+        if !path.is_empty() {
+            kinds.push((path.into(), fs::read_to_string(path).unwrap(), 0));
+        }
+    }
+    let pipelines: Vec<Id> = kinds
+        .iter()
+        .map(|(_, msl, mode)| unsafe {
+            autoreleasepool(|| {
+                let options = d3d11::compile_options();
+                match mode {
+                    1 => send!(options, "setMathMode:", 0u64 => u64; ()),
+                    2 => send!(options, "setFastMathEnabled:", false => bool; ()),
+                    _ => {}
+                }
+                let mut error: Id = null_mut();
+                let library = send!(device.0, "newLibraryWithSource:options:error:",
+                    objc::string(msl) => Id, options => Id, &mut error => *mut Id);
+                assert!(!library.is_null(), "{}", error_text(error));
+                let function =
+                    send!(library, "newFunctionWithName:", objc::string(&translated.entry) => Id);
+                let pipeline = send!(device.0, "newComputePipelineStateWithFunction:error:",
+                    function => Id, &mut error => *mut Id);
+                assert!(!pipeline.is_null(), "{}", error_text(error));
+                pipeline
+            })
+        })
+        .collect();
+    let rounds = 15;
+    let mut times = vec![Vec::new(); kinds.len()];
+    for round in 0..rounds + 3 {
+        // Taking turns, so a busy GPU slows them all alike.
+        for (which, &pipeline) in pipelines.iter().enumerate() {
+            let time = unsafe { time_kernel(device.0, pipeline, &translated, 1024) };
+            if round >= 3 {
+                times[which].push(time);
+            }
+        }
+    }
+    let median = |list: &mut Vec<f64>| {
+        list.sort_by(f64::total_cmp);
+        list[list.len() / 2]
+    };
+    let base = median(&mut times[0].clone());
+    for ((name, _, _), list) in kinds.iter().zip(&mut times) {
+        let time = median(list);
+        eprintln!("{name:40} {time:8.3} ms  {:.3}x", time / base);
+    }
 }
