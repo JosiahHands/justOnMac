@@ -1135,6 +1135,27 @@ static inline uint d3d_msad(uint r, uint s, uint a) {
     }
     return a;
 }
+/// Direct3D's frc, which is under 1, and NaN for infinity. x - floor(x)
+/// rounds to 1 for tiny negative x. Metal's precise fract gives 0 for
+/// infinity.
+template <typename T> static inline T d3d_frc(T x) {
+    T f = x - floor(x);
+    return select(f, T(0.99999994f), f >= T(1.0f));
+}
+/// A `precise` dot product: each multiply and add rounded, in order, as
+/// `dot` fuses them.
+static inline float d3d_precise_dot(float2 a, float2 b) {
+#pragma STDC FP_CONTRACT OFF
+    return a.x * b.x + a.y * b.y;
+}
+static inline float d3d_precise_dot(float3 a, float3 b) {
+#pragma STDC FP_CONTRACT OFF
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+static inline float d3d_precise_dot(float4 a, float4 b) {
+#pragma STDC FP_CONTRACT OFF
+    return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+}
 /// Coarse derivatives: one for the whole quad, from its top left pixel and
 /// the one right of or below it.
 template <typename T> static inline T d3d_coarse_x(T v) {
@@ -2927,7 +2948,18 @@ impl Generator<'_> {
         match ins.opcode {
             ADD => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("{} + {}", s[0], s[1])),
             MUL => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("{} * {}", s[0], s[1])),
-            DIV => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("{} / {}", s[0], s[1])),
+            // Fast math makes x / x 1, which is NaN for 0, infinity and NaN.
+            DIV => self.each(ins, Ty::F, Ty::F, |s, t, n| match s[0] == s[1] {
+                true => {
+                    let u = type_name(Ty::U, n);
+                    let finite = format!(
+                        "(as_type<{u}>({}) & {u}(0x7fffffffu)) - {u}(1u) < {u}(0x7f7fffffu)",
+                        s[0]
+                    );
+                    format!("select({t}(as_type<float>(0x7fc00000u)), {t}(1.0f), {finite})")
+                }
+                false => format!("{} / {}", s[0], s[1]),
+            }),
             // Direct3D lets `mad` be fused unless it's `precise`, and a fused
             // one is faster. A precise one is unfused, as `body` turns
             // contraction off for it.
@@ -2940,8 +2972,7 @@ impl Generator<'_> {
             // Direct3D does.
             MIN => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("precise::fmin({}, {})", s[0], s[1])),
             MAX => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("precise::fmax({}, {})", s[0], s[1])),
-            // Metal's precise `fract` gives 0 for infinity, not NaN.
-            FRC => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("({0} - floor({0}))", s[0])),
+            FRC => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("d3d_frc({})", s[0])),
             ROUND_NE => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("rint({})", s[0])),
             ROUND_NI => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("floor({})", s[0])),
             ROUND_PI => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("ceil({})", s[0])),
@@ -3046,7 +3077,8 @@ impl Generator<'_> {
                 let a = self.src(&o[1], &all, Ty::F)?;
                 let b = self.src(&o[2], &all, Ty::F)?;
                 let n = self.written(&o[0]).len();
-                let value = splat(&format!("dot({a}, {b})"), Ty::F, n);
+                let dot = if ins.precise() { "d3d_precise_dot" } else { "dot" };
+                let value = splat(&format!("{dot}({a}, {b})"), Ty::F, n);
                 self.store(&o[0], &value, Ty::F, ins.saturate)
             }
             SINCOS => self.pair(ins, Ty::F, [Ty::F, Ty::F], |which, s, _| match which {

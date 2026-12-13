@@ -65,6 +65,7 @@ use std::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -1857,11 +1858,10 @@ impl Gpu {
         // MSL in the frame dump folder wins over what's compiled already.
         let msl = dump_override(key);
         let mut libraries = lock(&self.libraries);
-        if let Some(pending) = libraries.get(&key)
-            && msl.is_none()
-        {
-            return pending.clone();
-        }
+        let replaced = match libraries.get(&key) {
+            Some(pending) if msl.is_none() => return pending.clone(),
+            found => found.is_some(),
+        };
         let pending = Arc::new(Pending::new(Job {
             device: self.device as usize,
             key,
@@ -1872,6 +1872,13 @@ impl Gpu {
         }));
         libraries.insert(key, pending.clone());
         drop(libraries);
+        if replaced {
+            // Pipelines made with the old MSL go too.
+            let uses = |pipe: &PipeKey| [pipe.vs, pipe.hs, pipe.ps].contains(&key);
+            lock(&self.pipelines).retain(|pipe, _| !uses(pipe));
+            lock(&self.compute_pipelines).remove(&key);
+            OVERRIDES.fetch_add(1, Relaxed);
+        }
         dump_bytecode(key, bytecode);
         compile_later(pending.clone());
         queue_prebuilds(self, key);
@@ -2080,9 +2087,6 @@ struct Uses {
     buffers: u32,
     textures: Vec<(u32, TexKind)>,
     samplers: u32,
-    /// Which sampler slot each texture slot is sampled with, as
-    /// `tN.sample(smpM, ...)` says.
-    pairs: Vec<(u32, u32)>,
     /// The vertex attributes it reads, each with whether it's a float, uint
     /// or int vector (`ELEMENT_FLOAT` and so on). Metal won't make a
     /// pipeline unless each one is in its vertex descriptor.
@@ -2129,37 +2133,8 @@ impl Uses {
             start = open + close + 2;
             rest = &msl[start..];
         }
-        uses.pairs = sampler_pairs(msl);
         uses
     }
-}
-
-/// The texture and sampler slots of each `tN.method(smpM` in `msl`.
-fn sampler_pairs(msl: &str) -> Vec<(u32, u32)> {
-    let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
-    let mut pairs = Vec::new();
-    for (at, _) in msl.match_indices("(smp") {
-        let after = &msl[at + 4..];
-        let Ok(sampler) = after[..digits(after)].parse::<u32>() else {
-            continue;
-        };
-        // Back over `.method` to the texture's name.
-        let before = msl[..at].trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
-        let Some(before) = before.strip_suffix('.') else {
-            continue;
-        };
-        let start = before.len() - before.bytes().rev().take_while(u8::is_ascii_digit).count();
-        let Ok(texture) = before[start..].parse::<u32>() else {
-            continue;
-        };
-        if before[..start].ends_with('t')
-            && !before[..start - 1].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-            && !pairs.contains(&(texture, sampler))
-        {
-            pairs.push((texture, sampler));
-        }
-    }
-    pairs
 }
 
 /// Whether the struct member that ends at the end of `before`, such as
@@ -4400,10 +4375,8 @@ pub struct Resource {
     /// uploads. Work moved before that part can read it if this is older.
     main_written: AtomicU64,
     eviction: AtomicU32,
-    /// SetResourceMinLOD's clamp, as the app sees it and as draws see it,
-    /// which is set in order with them.
+    /// SetResourceMinLOD's clamp, which only GetResourceMinLOD reads.
     min_lod: AtomicU32,
-    draw_min_lod: AtomicU32,
     kind: Kind,
 }
 
@@ -4745,7 +4718,6 @@ unsafe fn new_buffer_resource(
         main_written: AtomicU64::new(0),
         eviction: AtomicU32::new(0),
         min_lod: AtomicU32::new(0),
-        draw_min_lod: AtomicU32::new(0),
         kind: Kind::Buffer(Mutex::new(BufferMemory {
             current: buffer,
             data,
@@ -4898,7 +4870,6 @@ unsafe fn new_texture_resource(
         main_written: AtomicU64::new(0),
         eviction: AtomicU32::new(0),
         min_lod: AtomicU32::new(0),
-        draw_min_lod: AtomicU32::new(0),
         kind,
     });
     if !init.is_null() && resource.texture().is_some() {
@@ -6048,13 +6019,6 @@ impl StateObject {
             _ => None,
         }
     }
-
-    fn sampler_desc(&self) -> Option<&SamplerDesc> {
-        match &self.state {
-            StateDesc::Sampler(desc, _) => Some(desc),
-            _ => None,
-        }
-    }
 }
 
 unsafe fn finish_state(
@@ -6908,7 +6872,8 @@ struct Exec {
     pass: Option<PassKey>,
     clears: Vec<PendingClear>,
     bound: Box<Bound>,
-    last_pipe: Option<(PipeKey, Arc<Pipe>)>,
+    /// With the count of [`OVERRIDES`] when it was made.
+    last_pipe: Option<(PipeKey, Arc<Pipe>, u32)>,
     occlusion: Option<Ref<Query>>,
     frames: VecDeque<u64>,
     /// Shared memory the GPU copies the game's data from.
@@ -6934,8 +6899,9 @@ struct Exec {
     gpu_times: Option<GpuTimes>,
     dump: Option<Box<Dump>>,
     burst: Option<Box<Burst>>,
-    /// Samplers with a resource's min LOD added, by their description.
-    clamped_samplers: HashMap<[u32; 13], Mtl>,
+    /// Whether a side command buffer is in place, between two
+    /// [`Exec::swap_side`]s.
+    in_side: bool,
 }
 
 /// The side command buffer that runs vertex shaders into buffers.
@@ -7230,7 +7196,7 @@ impl Exec {
             gpu_times: super::loader::logging().then(GpuTimes::default),
             dump: None,
             burst: None,
-            clamped_samplers: HashMap::new(),
+            in_side: false,
         }
     }
 
@@ -7242,6 +7208,7 @@ impl Exec {
     /// so the usual methods record into it. Swapping again goes back. The
     /// side has no clears or queries of its own.
     fn swap_side(&mut self, i: usize) {
+        self.in_side = !self.in_side;
         let side = &mut self.sides[i];
         std::mem::swap(&mut self.commands, &mut side.commands);
         std::mem::swap(&mut self.encoder, &mut side.encoder);
@@ -7393,8 +7360,10 @@ impl Exec {
             }
             msg!(encoder.id(), "endEncoding"; ());
         }
+        // A side's passes have nothing to show, as they draw into no target.
         if self.kind == ENC_RENDER
             && self.dump.is_some()
+            && !self.in_side
             && let Some(pass) = self.pass.clone()
         {
             self.dump_pass(&pass);
@@ -7777,51 +7746,6 @@ impl Exec {
         }
     }
 
-    /// The sampler for slot `index` with the min LOD of the textures it
-    /// samples added, as SetResourceMinLOD asks; `None` if they have none.
-    /// Metal has no clamp on textures, so it goes in the sampler.
-    unsafe fn clamped_sampler(
-        &mut self,
-        s: &StageState,
-        pairs: &[(u32, u32)],
-        index: u32,
-        desc: &SamplerDesc,
-    ) -> Option<Id> {
-        let mut lods = pairs
-            .iter()
-            .filter(|(_, sampler)| *sampler == index)
-            .filter_map(|(t, _)| {
-                let view = s.srvs.get(*t as usize)?.as_ref()?;
-                let lod = f32::from_bits(view.resource.draw_min_lod.load(Relaxed));
-                // It counts from the resource's first mip, and the view's
-                // textures from the view's.
-                Some((lod - view.first_mip as f32).max(0.0))
-            });
-        let first = lods.next()?;
-        let mut lod = first;
-        for other in lods {
-            if other != first {
-                log_once(
-                    "a sampler samples textures with different min LODs, so it uses the largest",
-                );
-            }
-            lod = lod.max(other);
-        }
-        if lod <= 0.0 {
-            return None;
-        }
-        let mut desc = *desc;
-        desc.MinLOD = desc.MinLOD.max(lod);
-        let key: [u32; 13] = std::mem::transmute(desc);
-        if let Some(sampler) = self.clamped_samplers.get(&key) {
-            return Some(sampler.id());
-        }
-        let sampler = new_sampler(self.gpu.device, &desc)?;
-        let id = sampler.id();
-        self.clamped_samplers.insert(key, sampler);
-        Some(id)
-    }
-
     unsafe fn set_sampler(&mut self, encoder: Id, stage: usize, sampler: Id, index: usize) {
         if index >= 16 || self.bound.samplers[stage][index] == sampler as usize {
             return;
@@ -8055,14 +7979,7 @@ impl Exec {
                     );
                 }
             }
-            let mut sampler = sampler.unwrap_or(self.gpu.default_sampler.id());
-            if RESOURCE_MIN_LODS.load(Relaxed) {
-                let desc = state.and_then(|s| s.sampler_desc());
-                let desc = desc.unwrap_or(&DEFAULT_SAMPLER);
-                if let Some(clamped) = self.clamped_sampler(s, &uses.pairs, index, desc) {
-                    sampler = clamped;
-                }
-            }
+            let sampler = sampler.unwrap_or(self.gpu.default_sampler.id());
             self.set_sampler(encoder, stage, sampler, index as usize);
         }
     }
@@ -8115,8 +8032,10 @@ impl Exec {
                 .map_or(1, |t| t.samples),
             topology_class: topology_class(state, mode, vs),
         };
-        if let Some((last, pipe)) = &self.last_pipe
+        let overrides = OVERRIDES.load(Relaxed);
+        if let Some((last, pipe, made)) = &self.last_pipe
             && *last == key
+            && *made == overrides
         {
             return Some(pipe.clone());
         }
@@ -8144,7 +8063,7 @@ impl Exec {
                 pipe
             }
         }?;
-        self.last_pipe = Some((key, pipe.clone()));
+        self.last_pipe = Some((key, pipe.clone(), overrides));
         Some(pipe)
     }
 
@@ -8910,10 +8829,12 @@ impl Exec {
         // A frame dump notes the group counts an indirect dispatch reads,
         // which waits for the GPU, so before the encoder.
         let what = match indirect {
-            Some((args, offset)) if self.dump.is_some() => {
-                format!("dispatch indirect {:?}", self.read_dispatch(args, offset))
-            }
-            _ => format!("dispatch {groups:?}"),
+            _ if self.dump.is_none() => None,
+            Some((args, offset)) => Some(format!(
+                "dispatch indirect {:?}",
+                self.read_dispatch(args, offset)
+            )),
+            None => Some(format!("dispatch {groups:?}")),
         };
         let encoder = self.compute();
         if self.bound.pipeline != pipeline as usize {
@@ -8921,7 +8842,7 @@ impl Exec {
             msg!(encoder, "setComputePipelineState:", pipeline => Id; ());
         }
         self.bind(encoder, 2, &cs, &state.stages[CS], &state.stages[CS].uavs);
-        if self.dump.is_some() {
+        if let Some(what) = what {
             self.dump_draw(state, &what, &[CS]);
         }
         let [x, y, z] = cs.shader.threads;
@@ -10202,6 +10123,10 @@ fn dump_folder() -> Option<&'static Path> {
         .as_deref()
 }
 
+/// How many times MSL in the frame dump folder has replaced a shader that
+/// was already compiled, so draws don't keep its pipeline.
+static OVERRIDES: AtomicU32 = AtomicU32::new(0);
+
 /// The MSL in the frame dump folder that replaces a shader's, if any.
 fn dump_override(key: u64) -> Option<String> {
     let folder = dump_folder()?;
@@ -10322,6 +10247,80 @@ struct Burst {
     frames: u32,
     next: u32,
     copies: VecDeque<(u64, u32, DumpCopy)>,
+}
+
+/// A burst's work for its writer thread.
+enum BurstWrite {
+    Frame {
+        path: PathBuf,
+        width: u32,
+        height: u32,
+        bgra: Vec<u8>,
+    },
+    /// Every frame of the burst in this folder is written once this is.
+    Done(PathBuf),
+}
+
+/// How many frames a burst can have waiting to be written. Each is a whole
+/// back buffer, so a burst waits for room rather than keep more.
+const BURST_QUEUE: usize = 4;
+
+/// How many of a burst's writes are waiting or being written.
+static BURST_WRITES: Mutex<u32> = Mutex::new(0);
+static BURST_WRITTEN: Condvar = Condvar::new();
+
+/// Gives work to the burst's writer thread, off the game's threads so its
+/// timing changes little, waiting if the writer has too much already.
+fn write_burst(work: BurstWrite) {
+    static WRITER: OnceLock<SyncSender<BurstWrite>> = OnceLock::new();
+    let writer = WRITER.get_or_init(|| {
+        let (send, receive) = mpsc::sync_channel(BURST_QUEUE);
+        std::thread::spawn(move || {
+            for work in receive {
+                match work {
+                    BurstWrite::Frame {
+                        path,
+                        width,
+                        height,
+                        bgra,
+                    } => {
+                        if let Err(error) = write_tga(&path, width, height, &bgra) {
+                            crate::log!("d3d11: can't write {}: {error}", path.display());
+                        }
+                    }
+                    BurstWrite::Done(folder) => {
+                        crate::log!("d3d11: recorded frames in {}", folder.display())
+                    }
+                }
+                *lock(&BURST_WRITES) -= 1;
+                BURST_WRITTEN.notify_all();
+            }
+        });
+        send
+    });
+    *lock(&BURST_WRITES) += 1;
+    if writer.send(work).is_err() {
+        *lock(&BURST_WRITES) -= 1;
+    }
+}
+
+/// Waits up to `timeout` for a burst's frames to be written, as the game
+/// exits.
+pub fn finish_burst(timeout: Duration) {
+    let writes = lock(&BURST_WRITES);
+    let _ = BURST_WRITTEN.wait_timeout_while(writes, timeout, |writes| *writes > 0);
+}
+
+/// A copy of a color picture, as BGRA with no alpha, for a TGA file.
+unsafe fn opaque_picture(copy: &DumpCopy) -> Vec<u8> {
+    let count = copy.width as usize * copy.height as usize;
+    let data = buffer_contents(copy.buffer.id());
+    let rgba = std::slice::from_raw_parts(data.cast::<[u8; 4]>(), count);
+    let mut bgra = Vec::with_capacity(count * 4);
+    for c in rgba {
+        bgra.extend_from_slice(&[c[2], c[1], c[0], 255]);
+    }
+    bgra
 }
 
 /// A frame being recorded.
@@ -10471,21 +10470,17 @@ impl Exec {
             let Some((_, number, copy)) = burst.copies.pop_front() else {
                 break;
             };
-            let (pixels, _) = dump_picture(&copy);
-            let path = burst.folder.join(format!("{number:04}.tga"));
-            let (width, height) = (copy.width, copy.height);
-            // Off this thread, so the game's timing changes little.
-            std::thread::spawn(move || {
-                let opaque: Vec<[u8; 4]> =
-                    pixels.iter().map(|&[b, g, r, _]| [b, g, r, 255]).collect();
-                if let Err(error) = write_tga(&path, width, height, opaque.as_flattened()) {
-                    crate::log!("d3d11: can't write {}: {error}", path.display());
-                }
+            write_burst(BurstWrite::Frame {
+                path: burst.folder.join(format!("{number:04}.tga")),
+                width: copy.width,
+                height: copy.height,
+                bgra: opaque_picture(&copy),
             });
         }
         if burst.next >= burst.frames {
             if burst.copies.is_empty() {
-                crate::log!("d3d11: recorded frames in {}", burst.folder.display());
+                let folder = std::mem::take(&mut burst.folder);
+                write_burst(BurstWrite::Done(folder));
                 self.burst = None;
             }
             return;
@@ -10528,7 +10523,10 @@ impl Exec {
         size: (u32, u32),
     ) -> Option<Id> {
         let (width, height) = (back.desc.width, back.desc.height);
-        if !needs_upscale((width, height), size) || back.desc.samples > 1 {
+        if !needs_upscale((width, height), size)
+            || back.desc.samples > 1
+            || !metalfx_scales(texture.pixel)
+        {
             return None;
         }
         let device = self.gpu.device;
@@ -10962,7 +10960,8 @@ unsafe fn new_scaler(
     msg!(d, "setOutputHeight:", size.1 as usize => usize; ());
     msg!(d, "setColorTextureFormat:", pixel => u64; ());
     msg!(d, "setOutputTextureFormat:", pixel => u64; ());
-    msg!(d, "setColorProcessingMode:", color_processing(pixel) => isize; ());
+    // Colors as they're shown, the only mode MetalFX takes for sRGB.
+    msg!(d, "setColorProcessingMode:", 0 => isize; ());
     let scaler = Mtl::owned(msg!(d, "newSpatialScalerWithDevice:", device => Id))?;
     let usage = msg!(scaler.id(), "outputTextureUsage"; u64) | MTL_USAGE_SHADER_READ;
     let tex = msg!(class!("MTLTextureDescriptor"), "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
@@ -10973,12 +10972,11 @@ unsafe fn new_scaler(
     Some((scaler, output))
 }
 
-/// MetalFX's color processing mode for a back buffer of this Metal pixel
-/// format: linear (1) for floats, whose values are linear and as the
-/// drawable clips them at 1, and perceptual (0) for colors as they're
-/// shown. MetalFX takes nothing else for sRGB textures.
-pub fn color_processing(pixel: u64) -> isize {
-    if pixel == MTL_PIXEL_RGBA16F { 1 } else { 0 }
+/// Whether MetalFX scales back buffers of this Metal pixel format. Not
+/// floats, which can be outside 0 to 1 and then give NaNs at edges. Core
+/// Animation scales those, as it does a window's.
+pub fn metalfx_scales(pixel: u64) -> bool {
+    pixel != MTL_PIXEL_RGBA16F
 }
 
 /// Where a copy reads from a texture: origin, size, mip and slice.
@@ -12087,23 +12085,21 @@ unsafe extern "win64" fn ctx_generate_mips(this: *mut Context, view: *mut View) 
     (*this).exec_predicated(move |ex, _| ex.generate_mips(&view));
 }
 
-/// Set once any resource has a min LOD, so draws only look for them then.
-static RESOURCE_MIN_LODS: AtomicBool = AtomicBool::new(false);
-
+/// Keeps the clamp for GetResourceMinLOD. Sampling doesn't follow it:
+/// Metal can only clamp in a sampler, which other textures share, and Just
+/// Cause 3 never sets one.
 unsafe extern "win64" fn ctx_set_resource_min_lod(
-    this: *mut Context,
+    _this: *mut Context,
     resource: *mut Resource,
     lod: f32,
 ) {
-    let Some(resource) = Ref::from_raw(resource) else {
+    if resource.is_null() {
         return;
-    };
-    resource.min_lod.store(lod.to_bits(), Relaxed);
-    let lod = if lod.is_nan() { 0.0 } else { lod.max(0.0) };
-    if lod > 0.0 {
-        RESOURCE_MIN_LODS.store(true, Relaxed);
     }
-    (*this).exec(move |_, _| resource.draw_min_lod.store(lod.to_bits(), Relaxed));
+    if lod != 0.0 {
+        log_once("SetResourceMinLOD is set, but sampling doesn't follow it");
+    }
+    (*resource).min_lod.store(lod.to_bits(), Relaxed);
 }
 
 unsafe extern "win64" fn ctx_get_resource_min_lod(
@@ -12689,6 +12685,7 @@ unsafe fn setup_layer(chain: &SwapChain, desc: &SwapChainDesc) -> Option<Id> {
     // layer's size, which MetalFX scales it up to. A window's is scaled by
     // Core Animation, which costs nothing.
     let upscale = desc.SampleCount <= 1
+        && metalfx_scales(pixel)
         && is_full_screen(desc.OutputWindow)
         && can_upscale(chain.device.gpu.device);
     let (width, height) = drawable_size(back, layer_size(layer).filter(|_| upscale));

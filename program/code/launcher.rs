@@ -32,6 +32,7 @@ extern "C" fn stop_requested(_: c_int) {
 unsafe extern "C" {
     fn signal(signal: c_int, handler: extern "C" fn(c_int)) -> usize;
     fn kill(pid: c_int, signal: c_int) -> c_int;
+    fn getppid() -> c_int;
     fn localtime_r(time: *const i64, result: *mut Tm) -> *mut Tm;
 }
 
@@ -185,6 +186,7 @@ pub fn app_id(program: &Path, env: &BTreeMap<OsString, OsString>) -> Option<OsSt
 /// resolved. Uses Steam's app ID variables only if no app's manifest says so.
 fn steam_app(program: &Path, env: &BTreeMap<OsString, OsString>) -> Option<(PathBuf, OsString)> {
     let absolute = std::path::absolute(program).unwrap_or_else(|_| program.to_path_buf());
+    let absolute = without_dot_dots(&absolute);
     let in_library = |program: &Path| {
         let steamapps = program
             .ancestors()
@@ -211,16 +213,40 @@ fn steam_app(program: &Path, env: &BTreeMap<OsString, OsString>) -> Option<(Path
     Some((steamapps, app.or_else(from_steam)?))
 }
 
+/// `path` with each `..` taking off the folder before it, as Steam and the
+/// game see it. A link isn't followed first, which canonicalize does later.
+fn without_dot_dots(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut tidy = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir if tidy.parent().is_some() => {
+                tidy.pop();
+            }
+            Component::ParentDir | Component::CurDir => {}
+            _ => tidy.push(part),
+        }
+    }
+    tidy
+}
+
 /// The app whose appmanifest's "installdir" is the folder in
-/// steamapps/common that has `program`.
+/// steamapps/common that has `program`. Without one, JustCause3.exe in
+/// "Just Cause 3" is the game.
 fn installed_app(steamapps: &Path, program: &Path) -> Option<OsString> {
-    let folder = program
-        .strip_prefix(steamapps.join("common"))
-        .ok()?
-        .components()
-        .next()?;
+    let inside = program.strip_prefix(steamapps.join("common")).ok()?;
+    let folder = inside.components().next()?;
     let folder = folder.as_os_str().to_str()?;
-    for entry in fs::read_dir(steamapps).ok()?.flatten() {
+    let game = || {
+        let mut parts = inside.iter().map(|part| part.to_str().unwrap_or_default());
+        let is_game = parts.next() == Some("Just Cause 3")
+            && parts
+                .next()
+                .is_some_and(|exe| exe.eq_ignore_ascii_case("JustCause3.exe"))
+            && parts.next().is_none();
+        is_game.then(|| crate::GAME_ID.into())
+    };
+    for entry in fs::read_dir(steamapps).into_iter().flatten().flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if !(name.starts_with("appmanifest_") && name.ends_with(".acf")) {
@@ -245,7 +271,7 @@ fn installed_app(steamapps: &Path, program: &Path) -> Option<OsString> {
             return Some(app.into());
         }
     }
-    None
+    game()
 }
 
 /// The C: drive for `justOnMac --windows <program>`: JUSTONMAC_DRIVE_C if
@@ -263,10 +289,36 @@ pub fn windows_drive_c(program: &Path, env: &BTreeMap<OsString, OsString>) -> Op
 /// until it's dropped. Steam's Play button and a direct start both take it.
 pub struct GameLock(#[allow(dead_code)] fs::File);
 
+/// The variable that tells a start of `justOnMac --windows` that the
+/// process that started it holds its C: drive's lock: that process's number.
+pub const LOCK_HOLDER: &str = "JUSTONMAC_LOCK_HOLDER";
+
+/// Whether the process that started this one says it holds the lock for
+/// this start's C: drive, as Steam's Play button and a start on Apple
+/// Silicon do before they start the Intel copy. A number left over from
+/// some other process's start isn't this one's parent.
+pub fn parent_holds_lock(env: &BTreeMap<OsString, OsString>, parent: u32) -> bool {
+    var(env, LOCK_HOLDER).and_then(|holder| holder.to_str()?.parse().ok()) == Some(parent)
+}
+
+/// The file whose lock keeps a C: drive to one game: `running.lock` next to
+/// a drive named `drive_c`, as Steam's Play button's is, and otherwise one
+/// named after the drive, so drives in one folder don't share it.
+pub fn lock_file(drive_c: &Path) -> PathBuf {
+    match drive_c.file_name() {
+        Some(name) if name != "drive_c" => {
+            let mut file = name.to_os_string();
+            file.push(".running.lock");
+            drive_c.with_file_name(file)
+        }
+        _ => drive_c.with_file_name("running.lock"),
+    }
+}
+
 /// Takes the lock for the C: drive `drive_c`, which must exist. Fails if the
 /// game is already running with it.
 pub fn lock_game(drive_c: &Path) -> Result<GameLock> {
-    let path = drive_c.with_file_name("running.lock");
+    let path = lock_file(drive_c);
     let file = fs::File::create(&path).map_err(|error| failed("create", &path, error))?;
     match file.try_lock() {
         Ok(()) => Ok(GameLock(file)),
@@ -280,17 +332,29 @@ pub fn lock_game(drive_c: &Path) -> Result<GameLock> {
 /// Checks that `program` is there and is a 64-bit Windows program, from its
 /// headers. The loader reads the rest when it starts it.
 pub fn check_program(program: &Path) -> Result<()> {
-    use std::io::Read;
-    let mut start = Vec::new();
-    fs::File::open(program)
-        .and_then(|file| file.take(4096).read_to_end(&mut start))
-        .map_err(|error| failed("open", program, error))?;
-    let at = |offset: usize, count: usize| start.get(offset..offset + count);
-    let pe = at(0x3c, 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
-    let windows = at(0, 2) == Some(b"MZ")
-        && at(pe, 6) == Some(b"PE\0\0\x64\x86")
-        // A PE32+ optional header.
-        && at(pe + 24, 2) == Some(&[0x0b, 0x02]);
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(program).map_err(|error| failed("open", program, error))?;
+    // The DOS header, then the PE header wherever it says, which can be far
+    // past the start.
+    let mut read = |offset: u64, count: usize| {
+        let mut bytes = vec![0; count];
+        file.seek(SeekFrom::Start(offset))
+            .and_then(|_| file.read_exact(&mut bytes))
+            .ok()
+            .map(|()| bytes)
+    };
+    let dos = read(0, 0x40).unwrap_or_default();
+    let pe = match dos.get(0x3c..0x40) {
+        Some(b) if dos.starts_with(b"MZ") => {
+            read(u32::from_le_bytes([b[0], b[1], b[2], b[3]]).into(), 26)
+        }
+        _ => None,
+    };
+    let windows = pe.is_some_and(|pe| {
+        pe.starts_with(b"PE\0\0\x64\x86")
+            // A PE32+ optional header.
+            && pe[24..26] == [0x0b, 0x02]
+    });
     match windows {
         true => Ok(()),
         false => Err(format!(
@@ -383,6 +447,7 @@ fn start(
     let mut command = windows_command(program, args)?;
     command
         .env("JUSTONMAC_DRIVE_C", drive_c)
+        .env(LOCK_HOLDER, std::process::id().to_string())
         .stdin(Stdio::null())
         .stdout(output)
         .stderr(errors);
@@ -470,7 +535,12 @@ pub fn bring_old_saves(
         }
     }
     profiles.sort();
-    let exists = |path: PathBuf| existing(fs::symlink_metadata(path)).map(|found| found.is_some());
+    // A path through a file, such as Finder's .DS_Store, isn't there either.
+    let exists = |path: PathBuf| match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotADirectory => Ok(false),
+        Err(error) => existing(Err(error)).map(|found: Option<()>| found.is_some()),
+    };
     let has_progress = |saves: &Path, profile: &OsStr| exists(saves.join(profile).join(PROGRESS));
     let mut needed = false;
     for profile in &profiles {
@@ -481,7 +551,10 @@ pub fn bring_old_saves(
     let mut fresh = true;
     if let Some(folders) = existing(fs::read_dir(&new))? {
         for folder in folders {
-            fresh &= !has_progress(&new, &folder?.file_name())?;
+            let folder = folder?;
+            if folder.file_type()?.is_dir() {
+                fresh &= !has_progress(&new, &folder.file_name())?;
+            }
         }
     }
     let mut copying = Vec::new();
@@ -601,9 +674,10 @@ pub fn steam_library(program: &Path) -> PathBuf {
 
 /// `justOnMac --windows <program.exe> [arguments]` runs a Windows program
 /// with our own Windows code. JUSTONMAC_DRIVE_C sets the folder for its C:
-/// drive, which is otherwise [`windows_drive_c`]'s. For a game in a Steam
-/// library, this does what Steam's Play button does: it takes the game's
-/// lock, copies the saves from Bridgeplay's drive, and gives the game its
+/// drive, which is otherwise [`windows_drive_c`]'s. Every start takes its
+/// C: drive's lock, unless the process that started it holds it. For a game
+/// in a Steam library, this also does what Steam's Play button does: it
+/// copies the saves from Bridgeplay's drive and gives the game its
 /// SteamAppId. On Apple Silicon, this starts the Intel copy, which runs it.
 ///
 /// # Safety
@@ -617,8 +691,17 @@ pub unsafe fn run_windows_program(args: &[OsString]) -> Result<i32> {
     let program = Path::new(program);
     let env: BTreeMap<OsString, OsString> = env::vars_os().collect();
     let mut drive_c = var(&env, "JUSTONMAC_DRIVE_C").map(PathBuf::from);
+    // SAFETY: getppid has no requirements.
+    let held = parent_holds_lock(&env, unsafe { getppid() } as u32);
+    // SAFETY: the caller promises there are no other threads yet. Programs
+    // the game starts don't share its lock.
+    unsafe { env::remove_var(LOCK_HOLDER) };
     // Held until the game ends, as this process waits for it or is it.
     let mut _lock = None;
+    if let Some(drive) = drive_c.as_ref().filter(|_| !held) {
+        fs::create_dir_all(drive).map_err(|error| failed("create", drive, error))?;
+        _lock = Some(lock_game(drive)?);
+    }
     if drive_c.is_none()
         && let Some(data) = game_data(program, &env)
     {
@@ -635,11 +718,9 @@ pub unsafe fn run_windows_program(args: &[OsString]) -> Result<i32> {
         _lock = Some(lock);
         drive_c = Some(drive);
     }
-    // Steam gives it when it starts the game, and Mac Steam needs it.
-    let app = match var(&env, "SteamAppId") {
-        Some(_) => None,
-        None => app_id(program, &env),
-    };
+    // Steam gives it when it starts the game, and Mac Steam needs it. The
+    // manifest's wins over one left over from whatever started this.
+    let app = app_id(program, &env);
     #[cfg(target_arch = "x86_64")]
     {
         if let Some(app) = &app {
@@ -653,8 +734,12 @@ pub unsafe fn run_windows_program(args: &[OsString]) -> Result<i32> {
         // sets it to the game's Steam library.
         let drive_c = drive_c.unwrap_or_else(crate::windows::loader::default_drive_c);
         let _ = fs::create_dir_all(&drive_c);
-        // Before the game reads its settings.
-        if let Some(size) = crate::windows::user32::first_full_screen_size() {
+        if _lock.is_none() && !held {
+            _lock = Some(lock_game(&drive_c)?);
+        }
+        // Before the game reads its settings. They're Just Cause 3's.
+        let game = env::var_os("SteamAppId").is_some_and(|app| app == crate::GAME_ID);
+        if let Some(size) = crate::windows::user32::first_full_screen_size().filter(|_| game) {
             match first_settings(&drive_c, size) {
                 Ok(true) => crate::log!(
                     "justOnMac: the game starts in full screen at {} by {}",
@@ -680,6 +765,9 @@ pub unsafe fn run_windows_program(args: &[OsString]) -> Result<i32> {
         let mut command = windows_command(program, rest)?;
         if let Some(drive_c) = &drive_c {
             command.env("JUSTONMAC_DRIVE_C", drive_c);
+        }
+        if _lock.is_some() || held {
+            command.env(LOCK_HOLDER, std::process::id().to_string());
         }
         if let Some(app) = &app {
             command.env("SteamAppId", app).env("SteamGameId", app);

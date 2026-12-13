@@ -5280,10 +5280,6 @@ fn default_gateways() -> Vec<(u32, [u8; 4])> {
     const PF_ROUTE: c_int = 17;
     const NET_RT_FLAGS: c_int = 2;
     const RTF_GATEWAY: c_int = 0x2;
-    const RTA_DST: i32 = 0x1;
-    const RTA_GATEWAY: i32 = 0x2;
-    /// The size of a struct rt_msghdr, which the addresses follow.
-    const HEADER: usize = 92;
     unsafe extern "C" {
         fn sysctl(
             name: *const c_int,
@@ -5317,11 +5313,26 @@ fn default_gateways() -> Vec<(u32, [u8; 4])> {
         }
         table.clear();
     }
+    default_routes(&table)
+}
+
+/// The size of a struct rt_msghdr, which a route's addresses follow.
+pub const ROUTE_HEADER: usize = 92;
+
+/// The interface index and gateway of each IPv4 default route in `table`,
+/// a list of rt_msghdr messages, one for each interface. A default route
+/// goes to 0.0.0.0 with a netmask of 0. A route to 0.0.0.0 with another
+/// netmask, or with none, which makes it a host route, isn't one.
+pub fn default_routes(table: &[u8]) -> Vec<(u32, [u8; 4])> {
+    const RTA_DST: i32 = 0x1;
+    const RTA_GATEWAY: i32 = 0x2;
+    const RTA_NETMASK: i32 = 0x4;
+    const HEADER: usize = ROUTE_HEADER;
     let read_u16 = |at: usize, bytes: &[u8]| u16::from_ne_bytes([bytes[at], bytes[at + 1]]);
     let mut gateways = Vec::new();
     let mut at = 0;
     while at + HEADER <= table.len() {
-        let length = usize::from(read_u16(at, &table));
+        let length = usize::from(read_u16(at, table));
         if length < HEADER || at + length > table.len() {
             break;
         }
@@ -5333,7 +5344,8 @@ fn default_gateways() -> Vec<(u32, [u8; 4])> {
         let mut offset = HEADER;
         let mut destination = None;
         let mut gateway = None;
-        for bit in [RTA_DST, RTA_GATEWAY] {
+        let mut netmask = None;
+        for bit in [RTA_DST, RTA_GATEWAY, RTA_NETMASK] {
             if addresses & bit == 0 {
                 continue;
             }
@@ -5352,10 +5364,19 @@ fn default_gateways() -> Vec<(u32, [u8; 4])> {
                 .map(|address| [address[4], address[5], address[6], address[7]]);
             match bit {
                 RTA_DST => destination = v4,
-                _ => gateway = v4,
+                RTA_GATEWAY => gateway = v4,
+                // A mask leaves out its family and its trailing zeros, so
+                // a mask of 0 can have no bytes at all.
+                _ => {
+                    netmask = address.map(|address| {
+                        let mask = address.iter().take(size).skip(4).take(4);
+                        mask.into_iter().all(|&byte| byte == 0)
+                    })
+                }
             }
         }
         if destination == Some([0; 4])
+            && netmask == Some(true)
             && let Some(gateway) = gateway
             && !gateways.iter().any(|&(other, _)| other == index)
         {

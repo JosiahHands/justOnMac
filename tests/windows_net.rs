@@ -2639,3 +2639,47 @@ fn lists_every_imported_function() {
     );
     assert_ne!(address("wsock32.dll", "#21"), address("ws2_32.dll", "#21"));
 }
+
+/// A routing message for interface `index`, with its addresses, each a
+/// sockaddr as the kernel gives it.
+fn route(index: u16, addresses: &[(i32, &[u8])]) -> Vec<u8> {
+    let mut message = vec![0u8; ROUTE_HEADER];
+    message[4..6].copy_from_slice(&index.to_ne_bytes());
+    let bits = addresses.iter().fold(0, |bits, (bit, _)| bits | bit);
+    message[12..16].copy_from_slice(&bits.to_ne_bytes());
+    for (_, address) in addresses {
+        message.extend_from_slice(address);
+        message.resize(message.len().next_multiple_of(4), 0);
+    }
+    let length = message.len() as u16;
+    message[0..2].copy_from_slice(&length.to_ne_bytes());
+    message
+}
+
+#[test]
+fn only_routes_with_no_netmask_bits_are_default_gateways() {
+    let v4 = |a: [u8; 4]| [16, 2, 0, 0, a[0], a[1], a[2], a[3], 0, 0, 0, 0, 0, 0, 0, 0];
+    let (any, router) = (v4([0; 4]), v4([192, 168, 1, 1]));
+    let table = [
+        // 0.0.0.0/8, as some VPNs add, isn't the default.
+        route(3, &[(1, &any), (2, &router), (4, &[5, 0, 0, 0, 255])]),
+        // Nor is a host route to 0.0.0.0, which has no netmask.
+        route(4, &[(1, &any), (2, &router)]),
+        // The kernel leaves out a mask of 0's bytes, even its length's.
+        route(5, &[(1, &any), (2, &router), (4, &[0])]),
+        // Or gives them all.
+        route(
+            6,
+            &[
+                (1, &any),
+                (2, &v4([10, 0, 0, 1])),
+                (4, &[8, 0, 0, 0, 0, 0, 0, 0]),
+            ],
+        ),
+    ]
+    .concat();
+    assert_eq!(
+        default_routes(&table),
+        [(5, [192, 168, 1, 1]), (6, [10, 0, 0, 1])]
+    );
+}

@@ -2446,11 +2446,11 @@ fn small_back_buffers_are_scaled_up_to_the_layer() {
         drawable_size((3024, 1000), Some((3024, 1964))),
         (3024, 1964)
     );
-    // MetalFX takes sRGB and other colors as they're shown, and floats as
-    // linear colors.
-    assert_eq!(color_processing(81), 0);
-    assert_eq!(color_processing(80), 0);
-    assert_eq!(color_processing(115), 1);
+    // MetalFX scales sRGB and other colors as they're shown, but not floats,
+    // which can be outside 0 to 1.
+    assert!(metalfx_scales(81));
+    assert!(metalfx_scales(80));
+    assert!(!metalfx_scales(115));
 }
 
 #[link(name = "Metal", kind = "framework")]
@@ -4221,7 +4221,7 @@ fn sampling_picks_the_mips_direct3d_does() {
 }
 
 #[test]
-fn resource_min_lods_clamp_sampling() {
+fn resource_min_lods_are_kept_but_dont_change_sampling() {
     let gfx = Gfx::new();
     unsafe {
         let (image, srv) = mip_texture(&gfx);
@@ -4230,33 +4230,13 @@ fn resource_min_lods_clamp_sampling() {
         call!(gfx.context, CTX_PS_SET_SHADER_RESOURCES, 0u32 => u32, 1u32 => u32, &srv => *const P; ());
         call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &view => *const P, null_mut::<c_void>() => P; ());
         gfx.viewport(gfx.context, 4, 4);
-        let mip = |filter, min_lod, how| sampled_mip(&gfx, texture, filter, 1, min_lod, how);
-        assert_eq!(mip(Some(0x15), 0.0, "level(0.0)"), 0.0);
         call!(gfx.context, CTX_SET_RESOURCE_MIN_LOD, image => P, 3.0f32 => f32; ());
         let got = call!(gfx.context, CTX_GET_RESOURCE_MIN_LOD, image => P; f32);
         assert_eq!(got, 3.0);
-        // The clamp is on all sampling, and the larger of it and the
-        // sampler's wins.
-        let cases: &[(Option<u32>, f32, &str, f32)] = &[
-            (Some(0x15), 0.0, "level(0.0)", 3.0),
-            (Some(0x15), 0.0, "level(5.0)", 5.0),
-            (Some(0x15), 0.0, IMPLICIT, 3.0),
-            (Some(0x15), 4.0, "level(0.0)", 4.0),
-            (None, 0.0, "level(1.0)", 3.0),
-        ];
-        for &(filter, min_lod, how, want) in cases {
-            let got = mip(filter, min_lod, how);
-            assert!(
-                (got - want).abs() < 0.1,
-                "filter {filter:?} min LOD {min_lod} {how:?}: mip {got}, not {want}"
-            );
-        }
-        // Fractions blend mips, and 0 takes the clamp away.
-        call!(gfx.context, CTX_SET_RESOURCE_MIN_LOD, image => P, 1.5f32 => f32; ());
-        let got = mip(Some(0x15), 0.0, "level(0.0)");
-        assert!((got - 1.5).abs() < 0.1, "mip {got}, not 1.5");
-        call!(gfx.context, CTX_SET_RESOURCE_MIN_LOD, image => P, 0.0f32 => f32; ());
-        assert_eq!(mip(Some(0x15), 0.0, "level(0.0)"), 0.0);
+        // Metal could only clamp in the sampler, which other textures
+        // share, so it doesn't.
+        let mip = sampled_mip(&gfx, texture, Some(0x15), 1, 0.0, "level(0.0)");
+        assert_eq!(mip, 0.0);
         for object in objects.into_iter().chain([srv, view, texture, image]) {
             release(object);
         }

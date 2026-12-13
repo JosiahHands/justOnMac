@@ -3272,6 +3272,8 @@ fn exit_process(code: i32) -> ! {
         thread::sleep(Duration::from_secs(5));
         exit_now(code);
     });
+    // Before the watchdog above ends it.
+    crate::windows::d3d11::finish_burst(Duration::from_secs(4));
     let _lock = loader_lock();
     let modules = lock(&INIT_ORDER).clone();
     for module in modules.iter().rev() {
