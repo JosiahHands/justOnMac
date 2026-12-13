@@ -212,10 +212,12 @@ pub fn exports() -> Vec<Export> {
     list
 }
 
-/// The folder for C: when nobody chooses one: JUSTONMAC_DRIVE_C, or
+/// The folder for C: when nobody chooses one: JUSTONMAC_DRIVE_C if it isn't
+/// empty, or
 /// justOnMac's folder in Application Support.
 pub fn default_drive_c() -> PathBuf {
-    env::var_os("JUSTONMAC_DRIVE_C").map_or_else(
+    let chosen = env::var_os("JUSTONMAC_DRIVE_C").filter(|drive| !drive.is_empty());
+    chosen.map_or_else(
         || {
             let home = env::home_dir().unwrap_or_else(env::temp_dir);
             home.join("Library/Application Support/justOnMac/drive_c")

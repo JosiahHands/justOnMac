@@ -17,7 +17,9 @@ fn main() -> ExitCode {
     // The Intel copy that runs a Windows program, which the launcher starts.
     if env::args_os().nth(1).as_deref() == Some(OsStr::new("--windows")) {
         let args: Vec<OsString> = env::args_os().skip(2).collect();
-        return match launcher::run_windows_program(&args) {
+        // SAFETY: this is the first thing it does, so there are no other
+        // threads yet.
+        return match unsafe { launcher::run_windows_program(&args) } {
             Ok(code) => process::exit(code),
             Err(error) => {
                 eprintln!("justOnMac: {error}");
