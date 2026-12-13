@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs, thread};
 
-use crate::{GAME_ID, LAUNCHER_TOOL, Result, failed, mac};
+use crate::{LAUNCHER_TOOL, Result, failed, mac};
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -113,7 +113,6 @@ pub enum Request {
 
 /// Works out what Steam asked for, from this program's arguments.
 pub fn request(tool: &Path, args: &[OsString], env: &BTreeMap<OsString, OsString>) -> Request {
-    let var = |name: &str| env.get(OsStr::new(name)).filter(|value| !value.is_empty());
     // Skips any copies of this launcher, in case Steam runs it both as a
     // compatibility tool and from the launch option.
     let mut rest = args
@@ -148,20 +147,7 @@ pub fn request(tool: &Path, args: &[OsString], env: &BTreeMap<OsString, OsString
         };
     }
     let program = std::path::absolute(program).unwrap_or_else(|_| program.to_path_buf());
-    let app = [var("SteamAppId"), var("STEAM_COMPAT_APP_ID")]
-        .into_iter()
-        .flatten()
-        .find(|id| id.as_bytes().iter().all(u8::is_ascii_digit))
-        .map_or_else(|| GAME_ID.into(), OsString::clone);
-    let data = var("STEAM_COMPAT_DATA_PATH")
-        .map(PathBuf::from)
-        .or_else(|| {
-            let steamapps = program
-                .ancestors()
-                .find(|folder| folder.ends_with("steamapps"))?;
-            Some(steamapps.join("compatdata").join(app))
-        })
-        .unwrap_or_else(|| tool.to_path_buf());
+    let data = game_data(&program, env).unwrap_or_else(|| tool.to_path_buf());
     Request::Start {
         program,
         args,
@@ -169,6 +155,173 @@ pub fn request(tool: &Path, args: &[OsString], env: &BTreeMap<OsString, OsString
         old_drive_c: data.join("pfx/drive_c"),
         log: data.join("justonmac-windows.log"),
     }
+}
+
+/// A variable's value, if it's set and not empty.
+fn var<'a>(env: &'a BTreeMap<OsString, OsString>, name: &str) -> Option<&'a OsString> {
+    env.get(OsStr::new(name)).filter(|value| !value.is_empty())
+}
+
+/// The game's folder in Steam's compatdata, which has its C: drive, the one
+/// Bridgeplay used, and its log: STEAM_COMPAT_DATA_PATH if Steam gave it, or
+/// else the folder for the app that `program` belongs to. `None` if it isn't
+/// in a Steam library.
+pub fn game_data(program: &Path, env: &BTreeMap<OsString, OsString>) -> Option<PathBuf> {
+    if let Some(data) = var(env, "STEAM_COMPAT_DATA_PATH") {
+        return Some(data.into());
+    }
+    let (steamapps, app) = steam_app(program, env)?;
+    Some(steamapps.join("compatdata").join(app))
+}
+
+/// The app ID of the game that `program` belongs to, if it's in a Steam
+/// library.
+pub fn app_id(program: &Path, env: &BTreeMap<OsString, OsString>) -> Option<OsString> {
+    steam_app(program, env).map(|(_, app)| app)
+}
+
+/// The steamapps folder that has `program`, and the app ID of the game
+/// whose install folder has it. Tries the path as given, then with its links
+/// resolved. Uses Steam's app ID variables only if no app's manifest says so.
+fn steam_app(program: &Path, env: &BTreeMap<OsString, OsString>) -> Option<(PathBuf, OsString)> {
+    let absolute = std::path::absolute(program).unwrap_or_else(|_| program.to_path_buf());
+    let in_library = |program: &Path| {
+        let steamapps = program
+            .ancestors()
+            .find(|folder| folder.ends_with("steamapps"))?;
+        Some((steamapps.to_path_buf(), installed_app(steamapps, program)))
+    };
+    let found = in_library(&absolute);
+    let found = match found {
+        Some((_, Some(_))) => found,
+        _ => fs::canonicalize(&absolute)
+            .ok()
+            .and_then(|real| in_library(&real))
+            .filter(|(_, app)| app.is_some())
+            .or(found),
+    };
+    let (steamapps, app) = found?;
+    let from_steam = || {
+        ["SteamAppId", "STEAM_COMPAT_APP_ID"]
+            .into_iter()
+            .filter_map(|name| var(env, name))
+            .find(|id| id.as_bytes().iter().all(u8::is_ascii_digit))
+            .cloned()
+    };
+    Some((steamapps, app.or_else(from_steam)?))
+}
+
+/// The app whose appmanifest's "installdir" is the folder in
+/// steamapps/common that has `program`.
+fn installed_app(steamapps: &Path, program: &Path) -> Option<OsString> {
+    let folder = program
+        .strip_prefix(steamapps.join("common"))
+        .ok()?
+        .components()
+        .next()?;
+    let folder = folder.as_os_str().to_str()?;
+    for entry in fs::read_dir(steamapps).ok()?.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !(name.starts_with("appmanifest_") && name.ends_with(".acf")) {
+            continue;
+        }
+        let Some(manifest) = fs::read_to_string(entry.path())
+            .ok()
+            .and_then(|text| crate::parse_vdf(&text).ok())
+        else {
+            continue;
+        };
+        let Some(state) = manifest.get("AppState") else {
+            continue;
+        };
+        let app = state.text("appid").unwrap_or_default();
+        if state
+            .text("installdir")
+            .is_some_and(|dir| dir.eq_ignore_ascii_case(folder))
+            && !app.is_empty()
+            && app.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return Some(app.into());
+        }
+    }
+    None
+}
+
+/// The C: drive for `justOnMac --windows <program>`: JUSTONMAC_DRIVE_C if
+/// it's set, or else the one Steam's Play button uses for a game in a Steam
+/// library, so the game finds the same saves however it's started. `None`
+/// means the loader's default.
+pub fn windows_drive_c(program: &Path, env: &BTreeMap<OsString, OsString>) -> Option<PathBuf> {
+    if let Some(drive) = var(env, "JUSTONMAC_DRIVE_C") {
+        return Some(drive.into());
+    }
+    Some(game_data(program, env)?.join("justonmac/drive_c"))
+}
+
+/// Keeps a second copy of the game from using this C: drive, and its saves,
+/// until it's dropped. Steam's Play button and a direct start both take it.
+pub struct GameLock(#[allow(dead_code)] fs::File);
+
+/// Takes the lock for the C: drive `drive_c`, which must exist. Fails if the
+/// game is already running with it.
+pub fn lock_game(drive_c: &Path) -> Result<GameLock> {
+    let path = drive_c.with_file_name("running.lock");
+    let file = fs::File::create(&path).map_err(|error| failed("create", &path, error))?;
+    match file.try_lock() {
+        Ok(()) => Ok(GameLock(file)),
+        Err(fs::TryLockError::WouldBlock) => {
+            Err("The game is already running. Quit it first, or wait for it to close.".into())
+        }
+        Err(fs::TryLockError::Error(error)) => Err(failed("lock", &path, error)),
+    }
+}
+
+/// Checks that `program` is there and is a 64-bit Windows program, from its
+/// headers. The loader reads the rest when it starts it.
+pub fn check_program(program: &Path) -> Result<()> {
+    use std::io::Read;
+    let mut start = Vec::new();
+    fs::File::open(program)
+        .and_then(|file| file.take(4096).read_to_end(&mut start))
+        .map_err(|error| failed("open", program, error))?;
+    let at = |offset: usize, count: usize| start.get(offset..offset + count);
+    let pe = at(0x3c, 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    let windows = at(0, 2) == Some(b"MZ")
+        && at(pe, 6) == Some(b"PE\0\0\x64\x86")
+        // A PE32+ optional header.
+        && at(pe + 24, 2) == Some(&[0x0b, 0x02]);
+    match windows {
+        true => Ok(()),
+        false => Err(format!(
+            "{} can't be started, because it isn't a 64-bit Windows program.",
+            program.display()
+        )),
+    }
+}
+
+/// Gets the game's C: drive ready: checks the program, makes the drive,
+/// takes its lock, then copies the saves from Bridgeplay's drive. Returns
+/// the lock and the profiles it copied. `before_saves` runs once the lock is
+/// held, before the saves change.
+fn prepare_drive(
+    program: &Path,
+    drive_c: &Path,
+    old_drive_c: &Path,
+    before_saves: impl FnOnce() -> Result<()>,
+) -> Result<(GameLock, Vec<OsString>)> {
+    check_program(program)?;
+    fs::create_dir_all(drive_c).map_err(|error| failed("create", drive_c, error))?;
+    let lock = lock_game(drive_c)?;
+    before_saves()?;
+    // Before the game starts, or it would save new progress instead.
+    let brought = bring_old_saves(old_drive_c, drive_c, SystemTime::now()).map_err(|error| {
+        format!(
+            "Your saves from Bridgeplay couldn't be copied, so the game wasn't started. \
+             Nothing was deleted. {error}"
+        )
+    })?;
+    Ok((lock, brought))
 }
 
 impl Request {
@@ -207,15 +360,16 @@ fn start(
     old_drive_c: &Path,
     log: &Path,
 ) -> Result<i32> {
-    fs::create_dir_all(drive_c).map_err(|error| failed("create", drive_c, error))?;
-    let mut output = fs::File::create(log).map_err(|error| failed("create", log, error))?;
-    // Before the game starts, or it would save new progress instead.
-    let brought = bring_old_saves(old_drive_c, drive_c, SystemTime::now()).map_err(|error| {
-        format!(
-            "Your saves from Bridgeplay couldn't be copied, so the game wasn't started. \
-             Nothing was deleted. {error}"
-        )
+    // The log is opened once the lock is held, so a second start can't
+    // empty the running game's log.
+    let mut log_file = None;
+    let (_lock, brought) = prepare_drive(program, drive_c, old_drive_c, || {
+        log_file = Some(fs::File::create(log).map_err(|error| failed("create", log, error))?);
+        Ok(())
     })?;
+    let Some(mut output) = log_file else {
+        return Err(failed("create", log, "it wasn't opened"));
+    };
     if !brought.is_empty() {
         let _ = writeln!(
             output,
@@ -263,6 +417,29 @@ const GAME_SAVES: &str = "users/steamuser/Documents/Square Enix/Just Cause 3/Sav
 /// The file in a profile's folder that has the player's progress.
 const PROGRESS: &str = "player_save_data";
 
+/// The game's settings, in the profile that has no progress.
+const SETTINGS: &str = "0/settings.json";
+
+/// Gives the game its first settings, if it has none: full screen at
+/// `size`. Otherwise it starts at the largest display mode, the display's
+/// whole resolution, which its GPU work at the highest settings can't draw
+/// at 100 frames a second. The game fills in the rest of its settings.
+/// Returns whether it wrote them.
+pub fn first_settings(drive_c: &Path, (width, height): (u32, u32)) -> io::Result<bool> {
+    let path = drive_c.join(GAME_SAVES).join(SETTINGS);
+    if fs::symlink_metadata(&path).is_ok() {
+        return Ok(false);
+    }
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    let text = format!(
+        "{{\n    \"DisplayFullscreen\": 1,\n    \"DisplayFullscreenWidth\": {width},\n    \"DisplayFullscreenHeight\": {height}\n}}\n"
+    );
+    fs::write(&path, text)?;
+    Ok(true)
+}
+
 /// Copies the game's saves from Bridgeplay's C: drive, which versions before
 /// v0.6.0 used, so players keep their progress. A profile is copied if it
 /// has progress there but not on our drive. A profile without progress, such
@@ -278,37 +455,47 @@ pub fn bring_old_saves(
 ) -> io::Result<Vec<OsString>> {
     let old = old_drive_c.join(GAME_SAVES);
     let new = drive_c.join(GAME_SAVES);
-    let Ok(folders) = fs::read_dir(&old) else {
+    // Only a missing folder means there's nothing to copy. Any other error,
+    // such as one we can't read, stops the start.
+    let Some(folders) = existing(fs::read_dir(&old))? else {
         return Ok(Vec::new());
     };
-    // Not links, which could lead anywhere.
-    let mut profiles: Vec<OsString> = folders
-        .flatten()
-        .filter(|folder| folder.file_type().is_ok_and(|kind| kind.is_dir()))
-        .map(|folder| folder.file_name())
-        .filter(|name| !name.as_bytes().starts_with(b"."))
-        .collect();
+    let mut profiles = Vec::new();
+    for folder in folders {
+        let folder = folder?;
+        let name = folder.file_name();
+        // Not links, which could lead anywhere.
+        if folder.file_type()?.is_dir() && !name.as_bytes().starts_with(b".") {
+            profiles.push(name);
+        }
+    }
     profiles.sort();
-    let has_progress = |saves: &Path, profile: &OsStr| {
-        fs::symlink_metadata(saves.join(profile).join(PROGRESS)).is_ok()
-    };
-    let needed = profiles
-        .iter()
-        .any(|profile| has_progress(&old, profile) && !has_progress(&new, profile));
+    let exists = |path: PathBuf| existing(fs::symlink_metadata(path)).map(|found| found.is_some());
+    let has_progress = |saves: &Path, profile: &OsStr| exists(saves.join(profile).join(PROGRESS));
+    let mut needed = false;
+    for profile in &profiles {
+        needed |= has_progress(&old, profile)? && !has_progress(&new, profile)?;
+    }
     // Whether our drive has only what runs before the copy saved, such as
     // settings, and no progress.
-    let fresh = fs::read_dir(&new).map_or(true, |folders| {
-        !folders
-            .flatten()
-            .any(|folder| has_progress(&new, &folder.file_name()))
-    });
-    profiles.retain(|profile| {
-        let missing = fs::symlink_metadata(new.join(profile)).is_err();
-        match has_progress(&old, profile) {
-            true => !has_progress(&new, profile),
-            false => missing || (needed && fresh),
+    let mut fresh = true;
+    if let Some(folders) = existing(fs::read_dir(&new))? {
+        for folder in folders {
+            fresh &= !has_progress(&new, &folder?.file_name())?;
         }
-    });
+    }
+    let mut copying = Vec::new();
+    for profile in profiles {
+        let missing = !exists(new.join(&profile))?;
+        let copy = match has_progress(&old, &profile)? {
+            true => !has_progress(&new, &profile)?,
+            false => missing || (needed && fresh),
+        };
+        if copy {
+            copying.push(profile);
+        }
+    }
+    let profiles = copying;
     let backup = new.with_file_name(format!("Saves backup {}", date_and_time(local(now))));
     for profile in &profiles {
         let mut name = OsString::from(".");
@@ -328,6 +515,15 @@ pub fn bring_old_saves(
         fs::rename(&partial, &replaced)?;
     }
     Ok(profiles)
+}
+
+/// `Some` if it worked, `None` if the file or folder isn't there.
+fn existing<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// Copies a folder's files and folders, but not its links.
@@ -405,18 +601,70 @@ pub fn steam_library(program: &Path) -> PathBuf {
 
 /// `justOnMac --windows <program.exe> [arguments]` runs a Windows program
 /// with our own Windows code. JUSTONMAC_DRIVE_C sets the folder for its C:
-/// drive. On Apple Silicon, this starts the Intel copy, which runs it.
-pub fn run_windows_program(args: &[OsString]) -> Result<i32> {
+/// drive, which is otherwise [`windows_drive_c`]'s. For a game in a Steam
+/// library, this does what Steam's Play button does: it takes the game's
+/// lock, copies the saves from Bridgeplay's drive, and gives the game its
+/// SteamAppId. On Apple Silicon, this starts the Intel copy, which runs it.
+///
+/// # Safety
+///
+/// Call it before this program starts any threads, because it can set
+/// environment variables.
+pub unsafe fn run_windows_program(args: &[OsString]) -> Result<i32> {
     let (program, rest) = args
         .split_first()
         .ok_or("Usage: justOnMac --windows <program.exe> [arguments]")?;
     let program = Path::new(program);
+    let env: BTreeMap<OsString, OsString> = env::vars_os().collect();
+    let mut drive_c = var(&env, "JUSTONMAC_DRIVE_C").map(PathBuf::from);
+    // Held until the game ends, as this process waits for it or is it.
+    let mut _lock = None;
+    if drive_c.is_none()
+        && let Some(data) = game_data(program, &env)
+    {
+        let drive = data.join("justonmac/drive_c");
+        let (lock, brought) = prepare_drive(program, &drive, &data.join("pfx/drive_c"), || Ok(()))?;
+        if !brought.is_empty() {
+            let names: Vec<_> = brought.iter().map(|name| name.to_string_lossy()).collect();
+            eprintln!(
+                "justOnMac: copied {} save folders from Bridgeplay: {}",
+                brought.len(),
+                names.join(", ")
+            );
+        }
+        _lock = Some(lock);
+        drive_c = Some(drive);
+    }
+    // Steam gives it when it starts the game, and Mac Steam needs it.
+    let app = match var(&env, "SteamAppId") {
+        Some(_) => None,
+        None => app_id(program, &env),
+    };
     #[cfg(target_arch = "x86_64")]
     {
+        if let Some(app) = &app {
+            // SAFETY: the caller promises there are no other threads yet.
+            unsafe {
+                env::set_var("SteamAppId", app);
+                env::set_var("SteamGameId", app);
+            }
+        }
         // Not `windows::drives()`, which would fix S: before the loader
         // sets it to the game's Steam library.
-        let drive_c = crate::windows::loader::default_drive_c();
+        let drive_c = drive_c.unwrap_or_else(crate::windows::loader::default_drive_c);
         let _ = fs::create_dir_all(&drive_c);
+        // Before the game reads its settings.
+        if let Some(size) = crate::windows::user32::first_full_screen_size() {
+            match first_settings(&drive_c, size) {
+                Ok(true) => crate::log!(
+                    "justOnMac: the game starts in full screen at {} by {}",
+                    size.0,
+                    size.1
+                ),
+                Ok(false) => {}
+                Err(error) => crate::log!("justOnMac: couldn't write the game's settings: {error}"),
+            }
+        }
         let drives = crate::windows::Drives {
             c: drive_c,
             s: steam_library(&fs::canonicalize(program).unwrap_or(program.to_path_buf())),
@@ -429,7 +677,14 @@ pub fn run_windows_program(args: &[OsString]) -> Result<i32> {
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let status = windows_command(program, rest)?
+        let mut command = windows_command(program, rest)?;
+        if let Some(drive_c) = &drive_c {
+            command.env("JUSTONMAC_DRIVE_C", drive_c);
+        }
+        if let Some(app) = &app {
+            command.env("SteamAppId", app).env("SteamGameId", app);
+        }
+        let status = command
             .status()
             .map_err(|error| failed("run", program, error))?;
         Ok(exit_code(status))

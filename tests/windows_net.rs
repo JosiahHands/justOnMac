@@ -2455,6 +2455,101 @@ fn writes_uuids() {
     }
 }
 
+/// Calls an iphlpapi list function until the buffer fits, as the network can
+/// change between calls. Returns the result, the buffer and the size used.
+fn list_until_it_fits(
+    list: impl Fn(*mut u8, *mut u32) -> u32,
+    too_small: u32,
+) -> (u32, Vec<u64>, usize) {
+    // A null buffer only asks for the size, whatever the size says.
+    let mut size = u32::MAX;
+    let mut result = list(null_mut(), &mut size);
+    for _ in 0..10 {
+        if result != too_small {
+            break;
+        }
+        // 8-byte aligned, like Windows' lists.
+        let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
+        result = list(buffer.as_mut_ptr().cast(), &mut size);
+        if result == 0 {
+            return (result, buffer, size as usize);
+        }
+    }
+    (result, Vec::new(), size as usize)
+}
+
+/// The text of an IP_ADDR_STRING's address or mask.
+unsafe fn dotted(at: *const u8) -> std::net::Ipv4Addr {
+    let text = unsafe { CStr::from_ptr(at.cast()) };
+    text.to_str().unwrap().parse().unwrap()
+}
+
+#[test]
+fn lists_ipv4_addresses_with_loopback() {
+    let list = |table: *mut u8, size: *mut u32| unsafe { GetIpAddrTable(table, size, 1) };
+    let (result, table, size) = list_until_it_fits(list, 122);
+    assert_eq!(result, 0);
+    let table = unsafe { slice::from_raw_parts(table.as_ptr().cast::<u8>(), size) };
+    let count = u32::from_le_bytes(table[..4].try_into().unwrap()) as usize;
+    assert_eq!(4 + count * 24, size);
+    let rows: Vec<&[u8]> = table[4..].chunks(24).collect();
+    let loopback = rows
+        .iter()
+        .find(|row| row[..4] == LOOPBACK)
+        .expect("loopback");
+    assert_eq!(loopback[8..12], [255, 0, 0, 0]);
+    // Sorted by address.
+    let addresses: Vec<u32> = rows
+        .iter()
+        .map(|row| u32::from_be_bytes(row[..4].try_into().unwrap()))
+        .collect();
+    assert!(addresses.is_sorted());
+    unsafe {
+        let mut size = 0u32;
+        assert_eq!(GetIpAddrTable(null_mut(), null_mut(), 0), 87);
+        assert_eq!(GetIpAddrTable(null_mut(), &mut size, 0), 122);
+        assert!(size >= 28);
+    }
+}
+
+#[test]
+fn lists_network_adapters() {
+    let list = |info: *mut u8, size: *mut u32| unsafe { GetAdaptersInfo(info, size) };
+    let (result, buffer, size) = list_until_it_fits(list, 111);
+    if result == 232 {
+        // ERROR_NO_DATA: this Mac has no network ports.
+        return;
+    }
+    assert_eq!(result, 0);
+    let start = buffer.as_ptr().cast::<u8>();
+    let inside = |at: *const u8| (start..start.wrapping_add(size)).contains(&at);
+    let mut adapter = start;
+    let mut count = 0;
+    unsafe {
+        while !adapter.is_null() {
+            assert!(inside(adapter));
+            count += 1;
+            let bytes = slice::from_raw_parts(adapter, 704);
+            let name = CStr::from_bytes_until_nul(&bytes[12..]).unwrap();
+            assert!(name.to_str().unwrap().starts_with('{'));
+            let kind = u32::from_le_bytes(bytes[420..424].try_into().unwrap());
+            assert!([6, 23, 71].contains(&kind), "type {kind}");
+            // Every address, chained from the first.
+            let mut address = adapter.add(440);
+            while !address.is_null() {
+                assert!(inside(address));
+                assert!(!dotted(address.add(8)).is_loopback());
+                dotted(address.add(24));
+                address = (address as *const *const u8).read_unaligned().cast_mut();
+            }
+            // The default gateway, or 0.0.0.0.
+            dotted(adapter.add(488 + 8));
+            adapter = (adapter as *const *mut u8).read_unaligned();
+        }
+    }
+    assert!(count * 704 <= size);
+}
+
 #[test]
 fn lists_every_imported_function() {
     let exports = just_on_mac::windows::net::exports();
@@ -2524,6 +2619,8 @@ fn lists_every_imported_function() {
         assert!(has("crypt32.dll", name), "{name}");
     }
     assert!(has("rpcrt4.dll", "UuidToStringA") && has("rpcrt4.dll", "RpcStringFreeA"));
+    // The Online Suite loads these itself.
+    assert!(has("iphlpapi.dll", "GetIpAddrTable") && has("iphlpapi.dll", "GetAdaptersInfo"));
     // The names match the numbers.
     let address = |dll: &str, name: &str| {
         exports

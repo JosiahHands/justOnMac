@@ -16,7 +16,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{env, fs, process};
 
-use just_on_mac::launcher::{Request, bring_old_saves, date_and_time, request, steam_library};
+use just_on_mac::launcher::{
+    Request, app_id, bring_old_saves, check_program, date_and_time, first_settings, game_data,
+    lock_game, request, steam_library, windows_drive_c,
+};
 
 fn env(items: &[(&str, &str)]) -> BTreeMap<OsString, OsString> {
     items
@@ -51,11 +54,6 @@ fn the_launch_option_starts_the_game_with_our_windows_code() {
     assert_eq!(
         request(Path::new(TOOL), &args(&[GAME, "-windowed"]), &steam),
         start(data, &["-windowed"])
-    );
-    // Without Steam's details, it's still this game's folder.
-    assert_eq!(
-        request(Path::new(TOOL), &args(&[GAME]), &env(&[])),
-        start(data, &[])
     );
 }
 
@@ -102,6 +100,115 @@ fn runs_mac_programs_that_a_launch_option_puts_first() {
             args: args(&["A=1", RUN, GAME]),
         }
     );
+}
+
+/// A Steam library with two games' manifests, and the folder of each.
+fn library() -> (Folder, PathBuf, PathBuf) {
+    let folder = Folder::new();
+    let steamapps = folder.0.join("steamapps");
+    let manifest = |id: &str, dir: &str| {
+        let text = format!(
+            "\"AppState\"\n{{\n\t\"appid\"\t\t\"{id}\"\n\t\"installdir\"\t\t\"{dir}\"\n}}\n"
+        );
+        put(&steamapps.join(format!("appmanifest_{id}.acf")), &text);
+    };
+    manifest("225540", "Just Cause 3");
+    manifest("480", "Spacewar");
+    let game = steamapps.join("common/Just Cause 3/JustCause3.exe");
+    let other = steamapps.join("common/Spacewar/Bin/Spacewar.exe");
+    put(&game, "");
+    put(&other, "");
+    (folder, game, other)
+}
+
+#[test]
+fn finds_the_game_from_its_steam_manifest() {
+    let (folder, game, other) = library();
+    let compatdata = folder.0.join("steamapps/compatdata");
+    assert_eq!(app_id(&game, &env(&[])), Some("225540".into()));
+    assert_eq!(app_id(&other, &env(&[])), Some("480".into()));
+    // The manifest wins over a variable left over from something else.
+    let stale = env(&[("SteamAppId", "999")]);
+    assert_eq!(app_id(&other, &stale), Some("480".into()));
+    // Steam's own folder wins.
+    let steam = env(&[("STEAM_COMPAT_DATA_PATH", "/steam/compatdata/1")]);
+    assert_eq!(game_data(&game, &steam), Some("/steam/compatdata/1".into()));
+    // Without Steam's details, the Play button finds the same folder.
+    assert_eq!(
+        request(Path::new(TOOL), &[game.clone().into()], &env(&[])),
+        Request::Start {
+            program: game.clone(),
+            args: Vec::new(),
+            drive_c: compatdata.join("225540/justonmac/drive_c"),
+            old_drive_c: compatdata.join("225540/pfx/drive_c"),
+            log: compatdata.join("225540/justonmac-windows.log"),
+        }
+    );
+    // A program in no game's folder has no app, unless Steam says.
+    let loose = folder.0.join("steamapps/common/Unknown/x.exe");
+    assert_eq!(app_id(&loose, &env(&[])), None);
+    assert_eq!(game_data(&loose, &env(&[])), None);
+    assert_eq!(app_id(&loose, &stale), Some("999".into()));
+}
+
+#[test]
+fn starting_the_game_directly_uses_the_play_buttons_c_drive() {
+    // So it finds the same saves as when Steam starts it.
+    let (folder, game, _) = library();
+    let drive = folder
+        .0
+        .join("steamapps/compatdata/225540/justonmac/drive_c");
+    assert_eq!(windows_drive_c(&game, &env(&[])), Some(drive.clone()));
+    // Through a link to the library, too.
+    let link = folder.0.join("link");
+    std::os::unix::fs::symlink(folder.0.join("steamapps/common/Just Cause 3"), &link).unwrap();
+    let real = fs::canonicalize(&folder.0).unwrap();
+    assert_eq!(
+        windows_drive_c(&link.join("JustCause3.exe"), &env(&[])),
+        Some(real.join("steamapps/compatdata/225540/justonmac/drive_c"))
+    );
+    // JUSTONMAC_DRIVE_C chooses another, unless it's empty.
+    let chosen = env(&[("JUSTONMAC_DRIVE_C", "/tmp/c")]);
+    assert_eq!(windows_drive_c(&game, &chosen), Some("/tmp/c".into()));
+    let empty = env(&[("JUSTONMAC_DRIVE_C", "")]);
+    assert_eq!(windows_drive_c(&game, &empty), Some(drive));
+    // A program outside Steam gets the loader's default.
+    assert_eq!(windows_drive_c(Path::new("/games/x.exe"), &env(&[])), None);
+}
+
+#[test]
+fn only_one_copy_of_the_game_uses_a_c_drive() {
+    let folder = Folder::new();
+    let drive = folder.0.join("justonmac/drive_c");
+    fs::create_dir_all(&drive).unwrap();
+    let first = lock_game(&drive).unwrap();
+    let second = lock_game(&drive).err().unwrap();
+    assert!(second.contains("already running"), "{second}");
+    drop(first);
+    assert!(lock_game(&drive).is_ok());
+}
+
+#[test]
+fn checks_that_the_program_is_a_64_bit_windows_program() {
+    let folder = Folder::new();
+    let missing = folder.0.join("missing.exe");
+    assert!(check_program(&missing).is_err());
+    let text = folder.0.join("text.exe");
+    put(&text, "not a program");
+    assert!(check_program(&text).is_err());
+    // The smallest headers that say so: MZ, then PE for x86-64 and PE32+.
+    let mut headers = vec![0u8; 0x200];
+    headers[..2].copy_from_slice(b"MZ");
+    headers[0x3c] = 0x80;
+    headers[0x80..0x86].copy_from_slice(b"PE\0\0\x64\x86");
+    headers[0x98..0x9a].copy_from_slice(&[0x0b, 0x02]);
+    let program = folder.0.join("game.exe");
+    fs::write(&program, &headers).unwrap();
+    assert!(check_program(&program).is_ok());
+    // A 32-bit one isn't.
+    headers[0x84..0x86].copy_from_slice(&[0x4c, 0x01]);
+    fs::write(&program, &headers).unwrap();
+    assert!(check_program(&program).is_err());
 }
 
 #[test]
@@ -158,6 +265,29 @@ fn files(folder: &Path) -> Vec<String> {
     }
     found.sort();
     found
+}
+
+#[test]
+fn stops_if_bridgeplays_saves_cant_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Folder::new();
+    let (old, new) = (home.0.join("pfx/drive_c"), home.0.join("justonmac/drive_c"));
+    let old_saves = old.join(SAVES);
+    put(&old_saves.join("765/player_save_data"), "progress");
+    // Nothing to copy only when there's no folder.
+    assert!(
+        bring_old_saves(&home.0.join("none"), &new, SystemTime::now())
+            .unwrap()
+            .is_empty()
+    );
+    fs::set_permissions(&old_saves, fs::Permissions::from_mode(0o000)).unwrap();
+    let result = bring_old_saves(&old, &new, SystemTime::now());
+    fs::set_permissions(&old_saves, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        result.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert!(!new.join(SAVES).exists());
 }
 
 #[test]
@@ -278,6 +408,21 @@ fn copies_old_settings_only_if_ours_has_none() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn a_new_game_starts_at_the_size_it_is_given() {
+    let home = Folder::new();
+    let drive_c = home.0.join("justonmac/drive_c");
+    let settings = drive_c.join(SAVES).join("0/settings.json");
+    assert!(first_settings(&drive_c, (1512, 982)).unwrap());
+    let text = read(&settings);
+    assert!(text.contains("\"DisplayFullscreenWidth\": 1512"), "{text}");
+    assert!(text.contains("\"DisplayFullscreenHeight\": 982"), "{text}");
+    // Settings the game has, or Bridgeplay's, stay as they are.
+    put(&settings, "the player's settings");
+    assert!(!first_settings(&drive_c, (1512, 982)).unwrap());
+    assert_eq!(read(&settings), "the player's settings");
 }
 
 #[test]

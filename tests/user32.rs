@@ -120,6 +120,10 @@ mod tests {
             ("gdi_draws_in_memory", gdi_draws_in_memory),
             ("display_modes_change", display_modes_change),
             (
+                "full_screen_uses_the_displays_own_resolution",
+                full_screen_uses_the_displays_own_resolution,
+            ),
+            (
                 "dxgi_full_screen_covers_the_screen",
                 dxgi_full_screen_covers_the_screen,
             ),
@@ -2680,6 +2684,63 @@ mod tests {
             );
             assert_eq!(devices(ptr::null(), 1, device.as_mut_ptr(), 0), 0);
         }
+    }
+
+    fn full_screen_uses_the_displays_own_resolution() {
+        // Some of a 14-inch MacBook Pro's modes, set to look like 1352 by 878.
+        let mode = |points: (u32, u32), pixels: (u32, u32), refresh: f64, native: bool| RealMode {
+            points,
+            pixels,
+            refresh,
+            native,
+        };
+        let modes = [
+            mode((1352, 878), (2704, 1756), 120.0, false),
+            mode((1512, 982), (3024, 1964), 60.0, true),
+            mode((1512, 982), (3024, 1964), 120.0, true),
+            mode((3024, 1964), (3024, 1964), 120.0, true),
+            mode((1800, 1169), (3600, 2338), 120.0, false),
+            mode((2704, 1756), (2704, 1756), 120.0, false),
+            mode((1512, 982), (3024, 1964), 59.94, true),
+        ];
+        assert_eq!(native_size(&modes), Some((3024, 1964)));
+        // The Retina mode at the display's own resolution, no slower than
+        // the display is now, and then the fastest.
+        assert_eq!(full_screen_mode(&modes, 120.0), Some(2));
+        assert_eq!(full_screen_mode(&modes, 60.0), Some(2));
+        assert_eq!(full_screen_mode(&modes[..2], 60.0), Some(1));
+        // A whole 60 over 59.94.
+        let sixty = [modes[6], modes[1]];
+        assert_eq!(full_screen_mode(&sixty, 59.94), Some(1));
+        assert_eq!(full_screen_mode(&[modes[6]], 60.0), Some(0), "the only one");
+        assert_eq!(full_screen_mode(&modes[..1], 120.0), None, "no native mode");
+        // The game can choose the display's sizes up to its own resolution,
+        // in pixels and in points, and the desktop's.
+        let sizes = mode_sizes(&modes, (1352, 878));
+        assert_eq!(sizes.last(), Some(&(3024, 1964)));
+        for size in [
+            (1352, 878),
+            (1512, 982),
+            (1800, 1169),
+            (2704, 1756),
+            (1920, 1080),
+        ] {
+            assert!(sizes.contains(&size), "{size:?} in {sizes:?}");
+        }
+        assert!(!sizes.contains(&(3600, 2338)));
+        assert!(!sizes.contains(&(3840, 2160)));
+        assert!(sizes.windows(2).all(|pair| pair[0] < pair[1]));
+        // A desktop larger than the display's resolution is there too.
+        assert!(mode_sizes(&modes, (3360, 2100)).contains(&(3360, 2100)));
+        // A game that hasn't chosen a size starts at the points of the
+        // display's own resolution: half of it on a Retina display, all of
+        // it on another.
+        assert_eq!(first_size(&modes), Some((1512, 982)));
+        assert_eq!(first_size(&modes[3..4]), Some((3024, 1964)));
+        assert_eq!(first_size(&modes[..1]), None, "no native mode");
+        // The desktop is the display's size in points.
+        let desktop = desktop_mode();
+        assert!(display_modes().contains(&desktop));
     }
 
     fn system_settings() {

@@ -12,6 +12,7 @@
 //!   Info.plist says so.
 //! - **crypt32** (certificates) reads them itself and checks them with
 //!   Security.framework, so the game trusts what this Mac trusts.
+//! - **iphlpapi** lists the network adapters and their IPv4 addresses.
 //! - **rpcrt4** only turns UUIDs into text.
 //!
 //! This covers every function that Just Cause 3, its DLLs and CrashSender
@@ -176,6 +177,10 @@ pub fn exports() -> Vec<Export> {
             CertGetCertificateChain => CertGetCertificateChain,
             CertVerifyCertificateChainPolicy => CertVerifyCertificateChainPolicy,
             CertFreeCertificateChain => CertFreeCertificateChain,
+        ),
+        table!("iphlpapi.dll";
+            GetIpAddrTable => GetIpAddrTable,
+            GetAdaptersInfo => GetAdaptersInfo,
         ),
         table!("rpcrt4.dll";
             UuidToStringA => UuidToStringA,
@@ -5101,33 +5106,434 @@ pub unsafe extern "win64" fn InternetGetConnectedState(flags: *mut u32, _reserve
 /// Whether this Mac has a network connection: a working interface, other
 /// than loopback, with an address that isn't link-local.
 fn has_network() -> bool {
+    interfaces().iter().any(|interface| {
+        interface.up
+            && !interface.loopback
+            && (interface
+                .v4
+                .iter()
+                .any(|(address, _)| address[..2] != [169, 254])
+                || interface.v6_routable)
+    })
+}
+
+/// What kind of network port an interface is, from its media.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Media {
+    /// No media, such as a tunnel or a bridge.
+    #[default]
+    None,
+    Ethernet,
+    WiFi,
+}
+
+/// One of this Mac's network interfaces, from `getifaddrs`.
+#[derive(Default)]
+struct Interface {
+    name: String,
+    index: u32,
+    up: bool,
+    loopback: bool,
+    point_to_point: bool,
+    /// IPv4 addresses and their masks.
+    v4: Vec<([u8; 4], [u8; 4])>,
+    /// Whether it has an IPv6 address that isn't link-local.
+    v6_routable: bool,
+    /// The hardware (MAC) address.
+    hardware: Vec<u8>,
+    media: Media,
+}
+
+/// This Mac's network interfaces, in the order macOS lists them.
+fn interfaces() -> Vec<Interface> {
+    const AF_LINK: c_int = 18;
+    const IFF_POINTOPOINT: u32 = 0x10;
     let mut list = null_mut();
     if unsafe { sys::getifaddrs(&mut list) } != 0 {
-        return false;
+        return Vec::new();
     }
-    let mut found = false;
+    let mut found: Vec<Interface> = Vec::new();
     let mut entry = list;
-    while let Some(interface) = unsafe { entry.as_ref() } {
-        entry = interface.next;
-        let up = sys::IFF_UP | sys::IFF_RUNNING;
-        if interface.flags & up != up || interface.flags & sys::IFF_LOOPBACK != 0 {
+    while let Some(item) = unsafe { entry.as_ref() } {
+        entry = item.next;
+        if item.name.is_null() {
             continue;
         }
-        let Some(address) = (unsafe { interface.addr.as_ref() }) else {
+        let name = unsafe { CStr::from_ptr(item.name) }
+            .to_string_lossy()
+            .into_owned();
+        let at = match found.iter().position(|interface| interface.name == name) {
+            Some(at) => at,
+            None => {
+                let up = sys::IFF_UP | sys::IFF_RUNNING;
+                found.push(Interface {
+                    up: item.flags & up == up,
+                    loopback: item.flags & sys::IFF_LOOPBACK != 0,
+                    point_to_point: item.flags & IFF_POINTOPOINT != 0,
+                    name,
+                    ..Interface::default()
+                });
+                found.len() - 1
+            }
+        };
+        let interface = &mut found[at];
+        let Some(address) = (unsafe { item.addr.as_ref() }) else {
             continue;
         };
         // The address starts with its length, then its family.
         let header = unsafe { slice::from_raw_parts(address, 2) };
         let length = usize::from(header[0]);
         let address = unsafe { slice::from_raw_parts(address, length.max(2)) };
-        found |= match c_int::from(header[1]) {
-            sys::AF_INET if length >= 8 => address[4..6] != [169, 254],
-            sys::AF_INET6 if length >= 24 => !(address[8] == 0xfe && address[9] & 0xc0 == 0x80),
-            _ => false,
-        };
+        match c_int::from(header[1]) {
+            sys::AF_INET if length >= 8 => {
+                let mut mask = [0u8; 4];
+                if let Some(netmask) = unsafe { item.netmask.as_ref() } {
+                    // The mask can be shorter than a whole sockaddr_in.
+                    let length = usize::from(*netmask).clamp(4, 8);
+                    let netmask = unsafe { slice::from_raw_parts(netmask, length) };
+                    mask[..length - 4].copy_from_slice(&netmask[4..length]);
+                }
+                let mut v4 = [0u8; 4];
+                v4.copy_from_slice(&address[4..8]);
+                interface.v4.push((v4, mask));
+            }
+            sys::AF_INET6 if length >= 24 => {
+                interface.v6_routable |= !(address[8] == 0xfe && address[9] & 0xc0 == 0x80);
+            }
+            // A sockaddr_dl: its index, then the name's and the address's
+            // lengths, then the name and the address.
+            AF_LINK if length >= 8 => {
+                interface.index = u32::from(u16::from_ne_bytes([address[2], address[3]]));
+                let (name, size) = (usize::from(address[5]), usize::from(address[6]));
+                if let Some(hardware) = address.get(8 + name..8 + name + size) {
+                    interface.hardware = hardware.to_vec();
+                }
+            }
+            _ => {}
+        }
     }
     unsafe { sys::freeifaddrs(list) };
+    for interface in &mut found {
+        interface.media = media(&interface.name);
+    }
     found
+}
+
+/// An interface's kind of media, from SIOCGIFMEDIA.
+fn media(name: &str) -> Media {
+    /// _IOWR('i', 56, struct ifmediareq), which is 44 bytes.
+    const SIOCGIFMEDIA: u64 = 0xC02C_6938;
+    const IFM_NMASK: i32 = 0xE0;
+    const IFM_TMASK: i32 = 0x1F;
+    const IFM_ETHER: i32 = 0x20;
+    const IFM_IEEE80211: i32 = 0x80;
+    /// A port that can't have media, such as the Mac's own USB network.
+    const IFM_NONE: i32 = 2;
+    /// struct ifmediareq, which macOS packs to 4 bytes.
+    #[repr(C, packed(4))]
+    struct MediaRequest {
+        name: [u8; 16],
+        current: i32,
+        mask: i32,
+        status: i32,
+        active: i32,
+        count: i32,
+        list: *mut i32,
+    }
+    if name.len() >= 16 {
+        return Media::None;
+    }
+    let mut request = MediaRequest {
+        name: [0; 16],
+        current: 0,
+        mask: 0,
+        status: 0,
+        active: 0,
+        count: 0,
+        list: null_mut(),
+    };
+    request.name[..name.len()].copy_from_slice(name.as_bytes());
+    let fd = unsafe { sys::socket(sys::AF_INET, sys::SOCK_DGRAM, 0) };
+    if fd < 0 {
+        return Media::None;
+    }
+    let result = unsafe { sys::ioctl(fd, SIOCGIFMEDIA, &raw mut request) };
+    unsafe { sys::close(fd) };
+    if result != 0 {
+        return Media::None;
+    }
+    let current = request.current;
+    if current & IFM_TMASK == IFM_NONE {
+        return Media::None;
+    }
+    match current & IFM_NMASK {
+        IFM_ETHER => Media::Ethernet,
+        IFM_IEEE80211 => Media::WiFi,
+        _ => Media::None,
+    }
+}
+
+/// The IPv4 default gateway of each interface that has one, by its index,
+/// from the routing table.
+fn default_gateways() -> Vec<(u32, [u8; 4])> {
+    const CTL_NET: c_int = 4;
+    const PF_ROUTE: c_int = 17;
+    const NET_RT_FLAGS: c_int = 2;
+    const RTF_GATEWAY: c_int = 0x2;
+    const RTA_DST: i32 = 0x1;
+    const RTA_GATEWAY: i32 = 0x2;
+    /// The size of a struct rt_msghdr, which the addresses follow.
+    const HEADER: usize = 92;
+    unsafe extern "C" {
+        fn sysctl(
+            name: *const c_int,
+            count: u32,
+            old: *mut u8,
+            old_size: *mut usize,
+            new: *const u8,
+            new_size: usize,
+        ) -> c_int;
+    }
+    let name = [
+        CTL_NET,
+        PF_ROUTE,
+        0,
+        sys::AF_INET,
+        NET_RT_FLAGS,
+        RTF_GATEWAY,
+    ];
+    let mut table = Vec::new();
+    // The table can grow between the two calls.
+    for _ in 0..4 {
+        let mut size = 0;
+        if unsafe { sysctl(name.as_ptr(), 6, null_mut(), &mut size, null(), 0) } != 0 {
+            return Vec::new();
+        }
+        size += size / 2 + 1024;
+        table = vec![0u8; size];
+        if unsafe { sysctl(name.as_ptr(), 6, table.as_mut_ptr(), &mut size, null(), 0) } == 0 {
+            table.truncate(size);
+            break;
+        }
+        table.clear();
+    }
+    let read_u16 = |at: usize, bytes: &[u8]| u16::from_ne_bytes([bytes[at], bytes[at + 1]]);
+    let mut gateways = Vec::new();
+    let mut at = 0;
+    while at + HEADER <= table.len() {
+        let length = usize::from(read_u16(at, &table));
+        if length < HEADER || at + length > table.len() {
+            break;
+        }
+        let message = &table[at..at + length];
+        at += length;
+        let index = u32::from(read_u16(4, message));
+        let addresses = i32::from_ne_bytes(message[12..16].try_into().unwrap_or_default());
+        // Each address is a sockaddr, rounded up to 4 bytes.
+        let mut offset = HEADER;
+        let mut destination = None;
+        let mut gateway = None;
+        for bit in [RTA_DST, RTA_GATEWAY] {
+            if addresses & bit == 0 {
+                continue;
+            }
+            let Some(&size) = message.get(offset) else {
+                break;
+            };
+            let size = usize::from(size);
+            let address = message.get(offset..offset + size.max(2));
+            offset += if size == 0 {
+                4
+            } else {
+                size.next_multiple_of(4)
+            };
+            let v4 = address
+                .filter(|address| address.len() >= 8 && c_int::from(address[1]) == sys::AF_INET)
+                .map(|address| [address[4], address[5], address[6], address[7]]);
+            match bit {
+                RTA_DST => destination = v4,
+                _ => gateway = v4,
+            }
+        }
+        if destination == Some([0; 4])
+            && let Some(gateway) = gateway
+            && !gateways.iter().any(|&(other, _)| other == index)
+        {
+            gateways.push((index, gateway));
+        }
+    }
+    gateways
+}
+
+// ---- iphlpapi ----
+//
+// The game's online code loads iphlpapi.dll when it starts, for these two.
+// Windows always has it.
+
+const NO_ERROR: u32 = 0;
+const ERROR_BUFFER_OVERFLOW: u32 = 111;
+const ERROR_NO_DATA: u32 = 232;
+
+/// The size of a MIB_IPADDRROW.
+const IP_ADDR_ROW: usize = 24;
+
+/// Lists the IPv4 addresses, like Windows, with loopback's too. `order` sorts
+/// them by address.
+pub unsafe extern "win64" fn GetIpAddrTable(table: *mut u8, size: *mut u32, order: i32) -> u32 {
+    if size.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let mut rows: Vec<(u32, [u8; 4], [u8; 4])> = Vec::new();
+    for interface in interfaces().iter().filter(|interface| interface.up) {
+        for &(address, mask) in &interface.v4 {
+            rows.push((interface.index, address, mask));
+        }
+    }
+    if order != 0 {
+        rows.sort_by_key(|&(_, address, _)| u32::from_be_bytes(address));
+    }
+    let needed = 4 + rows.len() * IP_ADDR_ROW;
+    // A null table only asks for the size, which can be anything.
+    let fits = !table.is_null() && unsafe { size.read_unaligned() } as usize >= needed;
+    unsafe { size.write_unaligned(needed as u32) };
+    if !fits {
+        return ERROR_INSUFFICIENT_BUFFER;
+    }
+    let mut bytes = (rows.len() as u32).to_le_bytes().to_vec();
+    for (index, address, mask) in rows {
+        bytes.extend_from_slice(&address);
+        bytes.extend_from_slice(&index.to_le_bytes());
+        bytes.extend_from_slice(&mask);
+        // The broadcast address's low bit, the largest datagram, and
+        // MIB_IPADDR_PRIMARY.
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&0xffffu32.to_le_bytes());
+        bytes.extend_from_slice(&[0, 0, 1, 0]);
+    }
+    unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), table, bytes.len()) };
+    NO_ERROR
+}
+
+/// The size of an IP_ADAPTER_INFO, and where its fields are.
+const ADAPTER_INFO: usize = 704;
+const ADAPTER_NAME: usize = 12;
+const ADAPTER_DESCRIPTION: usize = 272;
+const ADAPTER_ADDRESS_LENGTH: usize = 404;
+const ADAPTER_INDEX: usize = 416;
+const ADAPTER_ADDRESSES: usize = 440;
+/// GatewayList, DhcpServer, then after HaveWins, the two WINS servers.
+const ADAPTER_OTHER_LISTS: [usize; 4] = [488, 536, 592, 640];
+/// The size of an IP_ADDR_STRING: the next one, then the address and the
+/// mask as text, and a context number.
+const ADDR_STRING: usize = 48;
+/// MIB_IF_TYPE_ETHERNET, MIB_IF_TYPE_PPP and IF_TYPE_IEEE80211.
+const IF_TYPE_ETHERNET: u32 = 6;
+const IF_TYPE_PPP: u32 = 23;
+const IF_TYPE_WIFI: u32 = 71;
+
+/// Fills in an IP_ADDR_STRING, without its link to the next one.
+fn put_addr_string(entry: &mut [u8], address: [u8; 4], mask: [u8; 4]) {
+    let dotted = |bytes: [u8; 4]| std::net::Ipv4Addr::from(bytes).to_string();
+    let (address, mask) = (dotted(address), dotted(mask));
+    entry[8..8 + address.len()].copy_from_slice(address.as_bytes());
+    entry[24..24 + mask.len()].copy_from_slice(mask.as_bytes());
+}
+
+/// The adapters Windows would list: those with an IPv4 address, and network
+/// ports that could have one but aren't connected, which Windows lists with
+/// 0.0.0.0. Not loopback.
+fn adapters() -> Vec<Interface> {
+    interfaces()
+        .into_iter()
+        .filter(|interface| {
+            !interface.loopback
+                && (!interface.v4.is_empty()
+                    || (interface.hardware.len() == 6 && interface.media != Media::None))
+        })
+        .collect()
+}
+
+/// Lists the network adapters, without loopback, like Windows. Each one has
+/// all its IPv4 addresses, its default gateway and its kind.
+pub unsafe extern "win64" fn GetAdaptersInfo(info: *mut u8, size: *mut u32) -> u32 {
+    if size.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let adapters = adapters();
+    if adapters.is_empty() {
+        return ERROR_NO_DATA;
+    }
+    // More addresses than the first go after the adapters.
+    let extra: usize = adapters
+        .iter()
+        .map(|adapter| adapter.v4.len().saturating_sub(1))
+        .sum();
+    let needed = adapters.len() * ADAPTER_INFO + extra * ADDR_STRING;
+    // A null buffer only asks for the size, which can be anything.
+    let fits = !info.is_null() && unsafe { size.read_unaligned() } as usize >= needed;
+    unsafe { size.write_unaligned(needed as u32) };
+    if !fits {
+        return ERROR_BUFFER_OVERFLOW;
+    }
+    let gateways = default_gateways();
+    let base = info as usize;
+    let mut bytes = vec![0u8; needed];
+    let mut next_extra = adapters.len() * ADAPTER_INFO;
+    for (i, adapter) in adapters.iter().enumerate() {
+        let at = i * ADAPTER_INFO;
+        if i + 1 < adapters.len() {
+            let next = base + at + ADAPTER_INFO;
+            bytes[at..at + 8].copy_from_slice(&next.to_le_bytes());
+        }
+        let entry = &mut bytes[at..at + ADAPTER_INFO];
+        entry[8..12].copy_from_slice(&adapter.index.to_le_bytes());
+        // Windows names adapters with a GUID.
+        let name = format!("{{4A55534F-4E4D-4143-0000-{:012X}}}", adapter.index);
+        entry[ADAPTER_NAME..ADAPTER_NAME + name.len()].copy_from_slice(name.as_bytes());
+        let description = &adapter.name.as_bytes()[..adapter.name.len().min(127)];
+        entry[ADAPTER_DESCRIPTION..ADAPTER_DESCRIPTION + description.len()]
+            .copy_from_slice(description);
+        let hardware = &adapter.hardware[..adapter.hardware.len().min(8)];
+        entry[ADAPTER_ADDRESS_LENGTH..ADAPTER_ADDRESS_LENGTH + 4]
+            .copy_from_slice(&(hardware.len() as u32).to_le_bytes());
+        entry[ADAPTER_ADDRESS_LENGTH + 4..ADAPTER_ADDRESS_LENGTH + 4 + hardware.len()]
+            .copy_from_slice(hardware);
+        let kind = match adapter.media {
+            Media::WiFi => IF_TYPE_WIFI,
+            _ if adapter.point_to_point => IF_TYPE_PPP,
+            _ => IF_TYPE_ETHERNET,
+        };
+        entry[ADAPTER_INDEX..ADAPTER_INDEX + 4].copy_from_slice(&adapter.index.to_le_bytes());
+        entry[ADAPTER_INDEX + 4..ADAPTER_INDEX + 8].copy_from_slice(&kind.to_le_bytes());
+        let (first, more) = match adapter.v4.split_first() {
+            Some((first, more)) => (*first, more),
+            None => (([0; 4], [0; 4]), &[][..]),
+        };
+        put_addr_string(&mut entry[ADAPTER_ADDRESSES..], first.0, first.1);
+        let gateway = gateways
+            .iter()
+            .find(|&&(index, _)| index == adapter.index)
+            .map_or([0; 4], |&(_, gateway)| gateway);
+        for (n, list) in ADAPTER_OTHER_LISTS.into_iter().enumerate() {
+            let address = if n == 0 { gateway } else { [0; 4] };
+            put_addr_string(&mut entry[list..], address, [0; 4]);
+        }
+        // Chain the rest of the addresses after the first.
+        let mut link = at + ADAPTER_ADDRESSES;
+        for &(address, mask) in more {
+            let next = base + next_extra;
+            bytes[link..link + 8].copy_from_slice(&next.to_le_bytes());
+            put_addr_string(
+                &mut bytes[next_extra..next_extra + ADDR_STRING],
+                address,
+                mask,
+            );
+            link = next_extra;
+            next_extra += ADDR_STRING;
+        }
+    }
+    unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), info, bytes.len()) };
+    NO_ERROR
 }
 
 // ---- crypt32 ----

@@ -86,6 +86,7 @@ const CTX_IA_SET_INPUT_LAYOUT: usize = 17;
 const CTX_IA_SET_VERTEX_BUFFERS: usize = 18;
 const CTX_IA_SET_INDEX_BUFFER: usize = 19;
 const CTX_GS_SET_SHADER: usize = 23;
+const CTX_GS_SET_SHADER_RESOURCES: usize = 31;
 const CTX_IA_SET_PRIMITIVE_TOPOLOGY: usize = 24;
 const CTX_BEGIN: usize = 27;
 const CTX_END: usize = 28;
@@ -2134,6 +2135,75 @@ fn maps_see_what_a_command_list_copied() {
     }
 }
 
+/// Direct3D's floats keep NaN and infinity, and HLSL relies on it: `isnan(x)`
+/// is `x != x`, `max` and `min` with a NaN give the other value, and
+/// `saturate` of a NaN is 0. Shaders build with Metal's fast math, so
+/// shaders.rs writes these in ways it keeps.
+#[test]
+fn shaders_keep_direct3d_nan_rules() {
+    let gfx = Gfx::new();
+    unsafe {
+        let out = gfx.buffer_desc(
+            BufferDesc {
+                ByteWidth: 32,
+                Usage: USAGE_DEFAULT,
+                BindFlags: BIND_UNORDERED_ACCESS,
+                CPUAccessFlags: 0,
+                MiscFlags: MISC_BUFFER_STRUCTURED,
+                StructureByteStride: 4,
+            },
+            &[0; 32],
+        );
+        let uav_desc: [u32; 5] = [0, 1, 0, 8, 0];
+        let mut uav = null_mut();
+        assert_eq!(
+            call!(gfx.device, DEV_CREATE_UAV, out => P, &uav_desc => *const [u32; 5], &mut uav => *mut P; i32),
+            0
+        );
+        // A NaN, infinity, 1 and infinity, from memory so Metal can't fold
+        // them.
+        let values = gfx.buffer(
+            bytes_of(&[0x7fc0_0000u32, 0x7f80_0000, 1.0f32.to_bits(), 0x7f80_0000]),
+            BIND_CONSTANT_BUFFER,
+            USAGE_DEFAULT,
+            0,
+        );
+        // Written as shaders.rs writes these instructions.
+        let code = "compute cs_main 1 1 1\nbuffer Uav 0 29\ncb 0 16\n---\n\
+            #include <metal_stdlib>\nusing namespace metal;\n\
+            kernel void cs_main(device uint* u0 [[buffer(29)]], constant uint4* cb0 [[buffer(0)]]) {\n\
+                float nan = as_type<float>(cb0[0].x), inf = as_type<float>(cb0[0].y), one = as_type<float>(cb0[0].z);\n\
+                float made = inf - as_type<float>(cb0[0].w);\n\
+                u0[0] = as_type<uint>(precise::fmax(nan, one));\n\
+                u0[1] = as_type<uint>(precise::fmin(nan, one));\n\
+                u0[2] = as_type<uint>(precise::clamp(nan, float(0.0f), float(1.0f)));\n\
+                u0[3] = select(uint(0u), uint(0xffffffffu), ((as_type<uint>(nan) & 0x7fffffffu) > 0x7f800000u));\n\
+                u0[4] = select(uint(0u), uint(0xffffffffu), ((as_type<uint>(made) & 0x7fffffffu) > 0x7f800000u));\n\
+                u0[5] = select(uint(0u), uint(0xffffffffu), nan < one);\n\
+                u0[6] = as_type<uint>(one / made);\n\
+                u0[7] = as_type<uint>(inf);\n\
+            }\n";
+        let cs = gfx.shader(DEV_CREATE_COMPUTE_SHADER, code.as_bytes());
+        call!(gfx.context, CTX_CS_SET_SHADER, cs => P, null::<P>() => *const P, 0u32 => u32; ());
+        call!(gfx.context, CTX_CS_SET_CONSTANT_BUFFERS, 0u32 => u32, 1u32 => u32, &values => *const P; ());
+        call!(gfx.context, CTX_CS_SET_UAVS, 0u32 => u32, 1u32 => u32, &uav => *const P, null::<u32>() => *const u32; ());
+        call!(gfx.context, CTX_DISPATCH, 1u32 => u32, 1u32 => u32, 1u32 => u32; ());
+        let got = gfx.read_buffer(out, 32);
+        let one = 1.0f32.to_bits();
+        assert_eq!(got[0], one, "max(NaN, 1)");
+        assert_eq!(got[1], one, "min(NaN, 1)");
+        assert_eq!(got[2], 0, "saturate(NaN)");
+        assert_eq!(got[3], u32::MAX, "NaN != NaN");
+        assert_eq!(got[4], u32::MAX, "inf - inf is NaN");
+        assert_eq!(got[5], 0, "NaN < 1");
+        assert!(f32::from_bits(got[6]).is_nan(), "1 / NaN");
+        assert_eq!(got[7], 0x7f80_0000, "infinity");
+        for object in [cs, values, uav, out] {
+            release(object);
+        }
+    }
+}
+
 #[test]
 fn compute_shaders_write_and_clear_uavs() {
     let gfx = Gfx::new();
@@ -2328,10 +2398,64 @@ fn swap_chains_present_into_a_metal_layer() {
         call!(back, RESOURCE_GET_DESC, &mut back_desc => *mut Texture2DDesc; ());
         assert_eq!((back_desc.Width, back_desc.Height), (128, 96));
         assert_eq!(call!(chain, SWAP_PRESENT, 0u32 => u32, 0u32 => u32; i32), 0);
+
+        // Pixels show as on a desktop that isn't HDR, whatever the format,
+        // and changing it sets the layer again.
+        let shown = || {
+            let space = send!(layer, "colorspace");
+            let name = CGColorSpaceCopyName(space);
+            let text = objc::to_string(name).unwrap_or_default();
+            send!(name, "release"; ());
+            (
+                send!(layer, "pixelFormat"; u64),
+                text,
+                send!(layer, "wantsExtendedDynamicRangeContent"; bool),
+            )
+        };
+        assert_eq!(shown(), (80, "kCGColorSpaceSRGB".into(), false));
+        send!(layer, "setWantsExtendedDynamicRangeContent:", true => bool; ());
+        for (format, shows) in [
+            (10u32, (115, "kCGColorSpaceLinearSRGB")),
+            (87, (80, "kCGColorSpaceSRGB")),
+        ] {
+            release(back);
+            assert_eq!(
+                call!(chain, SWAP_RESIZE_BUFFERS, 0u32 => u32, 128u32 => u32, 96u32 => u32, format => u32, 0u32 => u32; i32),
+                0
+            );
+            call!(chain, SWAP_GET_BUFFER, 0u32 => u32, &IID_D3D11_TEXTURE2D => *const [u8; 16], &mut back => *mut P; i32);
+            assert_eq!(call!(chain, SWAP_PRESENT, 0u32 => u32, 0u32 => u32; i32), 0);
+            assert_eq!(shown(), (shows.0, shows.1.into(), false), "format {format}");
+        }
+
+        // Frames scaled up by a whole number keep sharp pixels, as Windows
+        // shows them; others are smoothed.
+        let set_bounds: unsafe extern "C" fn(Id, Id, [f64; 4]) =
+            std::mem::transmute(objc::objc_msgSend as *const ());
+        send!(layer, "setContentsScale:", 2.0f64 => f64; ());
+        for (points, filter) in [
+            ((64.0, 48.0), "nearest"),
+            ((128.0, 96.0), "nearest"),
+            ((100.0, 75.0), "linear"),
+        ] {
+            set_bounds(
+                layer,
+                objc::selector("setBounds:"),
+                [0.0, 0.0, points.0, points.1],
+            );
+            assert_eq!(call!(chain, SWAP_PRESENT, 0u32 => u32, 0u32 => u32; i32), 0);
+            let shown = objc::to_string(send!(layer, "magnificationFilter"));
+            assert_eq!(shown.as_deref(), Some(filter), "{points:?} points");
+        }
         for object in [back, chain, factory, adapter, dxgi] {
             release(object);
         }
     }
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGColorSpaceCopyName(space: Id) -> Id;
 }
 
 /// What swap chains asked of their windows, by window.
@@ -2526,6 +2650,150 @@ fn each_swap_chain_counts_its_own_frame_rate() {
 }
 
 #[test]
+fn small_back_buffers_are_scaled_up_to_the_layer() {
+    // A back buffer smaller than the layer is drawn at the layer's size.
+    assert_eq!(
+        drawable_size((2016, 1310), Some((3024, 1964))),
+        (3024, 1964)
+    );
+    // One the same size or larger, or with no layer, keeps its own.
+    assert_eq!(
+        drawable_size((3024, 1964), Some((3024, 1964))),
+        (3024, 1964)
+    );
+    assert_eq!(
+        drawable_size((3024, 1964), Some((2704, 1756))),
+        (3024, 1964)
+    );
+    assert_eq!(drawable_size((1280, 720), None), (1280, 720));
+    // So does one that's only smaller one way.
+    assert_eq!(
+        drawable_size((3000, 1000), Some((2704, 1756))),
+        (3000, 1000)
+    );
+    // One that's only larger one way is scaled up that way.
+    assert_eq!(
+        drawable_size((3024, 1000), Some((3024, 1964))),
+        (3024, 1964)
+    );
+    // MetalFX takes sRGB and other colors as they're shown, and floats as
+    // linear colors.
+    assert_eq!(color_processing(81), 0);
+    assert_eq!(color_processing(80), 0);
+    assert_eq!(color_processing(115), 1);
+}
+
+#[link(name = "Metal", kind = "framework")]
+unsafe extern "C" {
+    fn MTLCreateSystemDefaultDevice() -> Id;
+}
+
+/// Draws a row of gray values through the present shader's sharpening, and
+/// gives what it drew.
+fn sharpen_row(row: &[u8], sharpness: f32) -> Vec<u8> {
+    objc::autoreleasepool(|| unsafe {
+        let device = MTLCreateSystemDefaultDevice();
+        assert!(!device.is_null());
+        let mut error: Id = null_mut();
+        let library = send!(device, "newLibraryWithSource:options:error:",
+            objc::string(PRESENT_SHADER) => Id, null_mut::<c_void>() => Id, &mut error => *mut Id);
+        assert!(!library.is_null(), "the present shader doesn't compile");
+        let function =
+            |name: &str| send!(library, "newFunctionWithName:", objc::string(name) => Id);
+        let desc = send!(objc::class("MTLRenderPipelineDescriptor"), "new");
+        send!(desc, "setVertexFunction:", function("present_vertex") => Id; ());
+        send!(desc, "setFragmentFunction:", function("present_sharpen") => Id; ());
+        let color =
+            send!(send!(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0usize => usize);
+        send!(color, "setPixelFormat:", 70u64 => u64; ());
+        let pipeline = send!(device, "newRenderPipelineStateWithDescriptor:error:", desc => Id, &mut error => *mut Id);
+        assert!(!pipeline.is_null());
+        let texture = |usage: u64| {
+            let desc = send!(objc::class("MTLTextureDescriptor"), "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
+                70u64 => u64, row.len() => usize, 1usize => usize, false => bool);
+            send!(desc, "setUsage:", usage => u64; ());
+            send!(device, "newTextureWithDescriptor:", desc => Id)
+        };
+        // Shader read, and render target.
+        let (image, target) = (texture(1), texture(4));
+        let pixels: Vec<u8> = row.iter().flat_map(|&v| [v, v, v, 255]).collect();
+        #[repr(C)]
+        struct Region([usize; 6]);
+        let region = Region([0, 0, 0, row.len(), 1, 1]);
+        send!(image, "replaceRegion:mipmapLevel:withBytes:bytesPerRow:", region => Region, 0usize => usize,
+            pixels.as_ptr() => *const u8, pixels.len() => usize; ());
+        let queue = send!(device, "newCommandQueue");
+        let commands = send!(queue, "commandBuffer");
+        let pass = send!(
+            objc::class("MTLRenderPassDescriptor"),
+            "renderPassDescriptor"
+        );
+        let attachment =
+            send!(send!(pass, "colorAttachments"), "objectAtIndexedSubscript:", 0usize => usize);
+        send!(attachment, "setTexture:", target => Id; ());
+        send!(attachment, "setStoreAction:", 1u64 => u64; ());
+        let encoder = send!(commands, "renderCommandEncoderWithDescriptor:", pass => Id);
+        send!(encoder, "setRenderPipelineState:", pipeline => Id; ());
+        send!(encoder, "setFragmentTexture:atIndex:", image => Id, 0usize => usize; ());
+        send!(encoder, "setFragmentBytes:length:atIndex:", (&raw const sharpness).cast::<c_void>() => *const c_void, 4usize => usize, 0usize => usize; ());
+        send!(encoder, "drawPrimitives:vertexStart:vertexCount:", 3u64 => u64, 0usize => usize, 3usize => usize; ());
+        send!(encoder, "endEncoding"; ());
+        send!(commands, "commit"; ());
+        send!(commands, "waitUntilCompleted"; ());
+        let mut out = vec![0u8; pixels.len()];
+        let region = Region([0, 0, 0, row.len(), 1, 1]);
+        send!(target, "getBytes:bytesPerRow:fromRegion:mipmapLevel:", out.as_mut_ptr() => *mut u8,
+            out.len() => usize, region => Region, 0usize => usize; ());
+        for object in [library, desc, pipeline, image, target, queue] {
+            send!(object, "release"; ());
+        }
+        out.chunks(4).map(|pixel| pixel[0]).collect()
+    })
+}
+
+#[test]
+fn upscaled_pictures_are_sharpened_at_edges() {
+    let row = [64, 64, 64, 64, 192, 192, 192, 192];
+    let sharp = sharpen_row(&row, 1.0);
+    // Flat parts stay as they were.
+    assert_eq!((sharp[0], sharp[7]), (64, 192), "{sharp:?}");
+    // Each side of the edge moves away from the other.
+    assert!(sharp[3] < 64 && sharp[4] > 192, "{sharp:?}");
+    // Less sharpness moves them less.
+    let soft = sharpen_row(&row, 0.0);
+    assert!(soft[3] > sharp[3] && soft[3] < 64, "{soft:?}");
+    // And a picture that's already as dark or bright as can be is left alone.
+    assert_eq!(sharpen_row(&[0, 0, 255, 255], 1.0), [0, 0, 255, 255]);
+}
+
+#[test]
+fn gpu_times_add_up_each_frame() {
+    let mut times = GpuTimes::default();
+    // Frame n takes 1 ms in each of its two command buffers, except one slow
+    // frame of 20 ms. Each frame starts 50 ms after the last.
+    for frame in 0..600u64 {
+        let end = frame * 2 + 1;
+        let at = frame as f64 * 0.05;
+        times.frame_ends(end);
+        times.ran(at, at + 0.001);
+        assert_eq!(times.done(end - 1), None);
+        let last = if frame == 7 { 0.019 } else { 0.001 };
+        // The second overlaps the first by half a millisecond, which counts
+        // once.
+        times.ran(at + 0.0005, at + 0.001 + last);
+        let summary = times.done(end);
+        if frame < 599 {
+            assert_eq!(summary, None);
+        } else {
+            let (average, slowest) = summary.unwrap();
+            assert!((average - (599.0 * 2.0 + 20.0) / 600.0).abs() < 1e-6);
+            // The slowest 6 frames: the slow one and five of 2 ms.
+            assert!((slowest - 30.0 / 6.0).abs() < 1e-6);
+        }
+    }
+}
+
+#[test]
 fn structured_buffers_have_sizes_counters_and_offsets() {
     let gfx = Gfx::new();
     unsafe {
@@ -2684,6 +2952,131 @@ fn geometry_shaders_draw_what_they_emit() {
 /// A geometry shader's indexed draw reads its indices on the CPU, so it
 /// waits for the GPU to write them, but only for that: once they're
 /// written, other GPU work doesn't hold up its draws.
+#[test]
+fn geometry_draws_in_a_pass_read_vertices_as_they_were_then() {
+    let gfx = Gfx::new();
+    unsafe {
+        let (texture, rtv) = gfx.target(8, 8, RGBA8);
+        call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &rtv => *const P, null_mut::<c_void>() => P; ());
+        gfx.viewport(gfx.context, 8, 8);
+        let whole = quad(-1.0, 1.0, 1.0, -1.0, 0.5, [0.0, 0.0, 1.0, 1.0]);
+        let mut objects = gfx.geometry_with(gfx.context, &whole, &staged_vertex_shader());
+        let gs = gfx.shader(
+            DEV_CREATE_GEOMETRY_SHADER,
+            first_triangle_in_red().as_bytes(),
+        );
+        let ps = gfx.shader(DEV_CREATE_PIXEL_SHADER, &color_shader());
+        call!(gfx.context, CTX_PS_SET_SHADER, ps => P, null::<P>() => *const P, 0u32 => u32; ());
+        let set_gs = |gs: P| call!(gfx.context, CTX_GS_SET_SHADER, gs => P, null::<P>() => *const P, 0u32 => u32; ());
+        // Blue all over, the geometry shader's red triangle on top, then
+        // blue again over the right half, all in one pass.
+        let right = gfx.buffer(
+            bytes_of(&quad(0.0, 1.0, 1.0, -1.0, 0.5, [0.0, 0.0, 1.0, 1.0])),
+            BIND_VERTEX_BUFFER,
+            USAGE_DEFAULT,
+            0,
+        );
+        let stride = size_of::<Vertex>() as u32;
+        let offset = 0u32;
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        set_gs(gs);
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        set_gs(null_mut());
+        call!(gfx.context, CTX_IA_SET_VERTEX_BUFFERS, 0u32 => u32, 1u32 => u32, &right => *const P, &stride => *const u32, &offset => *const u32; ());
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        let pixels = gfx.read(texture, 8, 8, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 8, 1, 1), [255, 0, 0, 255], "the triangle");
+        assert_eq!(pixel(&pixels, 8, 6, 1), [0, 0, 255, 255], "drawn over it");
+        assert_eq!(pixel(&pixels, 8, 1, 6), [0, 0, 255, 255], "drawn before it");
+
+        // The GPU writes the vertices just before a geometry draw, which
+        // then reads what it wrote.
+        call!(gfx.context, CTX_CLEAR_RENDER_TARGET_VIEW, rtv => P, &[0.0f32; 4] => *const [f32; 4]; ());
+        let offscreen = vec![
+            Vertex {
+                position: [9.0, 9.0, 0.5, 1.0],
+                color: [0.0; 4],
+            };
+            6
+        ];
+        let vb = gfx.buffer(bytes_of(&offscreen), BIND_VERTEX_BUFFER, USAGE_DEFAULT, 0);
+        let source = gfx.buffer(bytes_of(&whole), 0, USAGE_DEFAULT, 0);
+        // The right half first, so a pass is open.
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        call!(gfx.context, CTX_COPY_RESOURCE, vb => P, source => P; ());
+        call!(gfx.context, CTX_IA_SET_VERTEX_BUFFERS, 0u32 => u32, 1u32 => u32, &vb => *const P, &stride => *const u32, &offset => *const u32; ());
+        set_gs(gs);
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        set_gs(null_mut());
+        let pixels = gfx.read(texture, 8, 8, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 8, 1, 1), [255, 0, 0, 255]);
+        assert_eq!(pixel(&pixels, 8, 1, 6), [0, 0, 0, 0]);
+        objects.extend([texture, rtv, gs, ps, right, vb, source]);
+        for object in objects {
+            release(object);
+        }
+    }
+}
+
+/// A geometry shader that draws the first triangle in the color of its
+/// texture 0's first pixel.
+fn first_triangle_in_texture_color() -> String {
+    first_triangle_in_red()
+        .replace(
+            "device uint* counts [[buffer(26)]]) {\n",
+            "device uint* counts [[buffer(26)]], texture2d<float> t0 [[texture(0)]]) {\n",
+        )
+        .replace("float4(1, 0, 0, 1)", "t0.read(uint2(0, 0))")
+}
+
+#[test]
+fn geometry_draws_see_texture_writes_before_them() {
+    let gfx = Gfx::new();
+    unsafe {
+        let (texture, rtv) = gfx.target(8, 8, RGBA8);
+        call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &rtv => *const P, null_mut::<c_void>() => P; ());
+        gfx.viewport(gfx.context, 8, 8);
+        let whole = quad(-1.0, 1.0, 1.0, -1.0, 0.5, [0.0, 0.0, 1.0, 1.0]);
+        let mut objects = gfx.geometry_with(gfx.context, &whole, &staged_vertex_shader());
+        let gs = gfx.shader(
+            DEV_CREATE_GEOMETRY_SHADER,
+            first_triangle_in_texture_color().as_bytes(),
+        );
+        let ps = gfx.shader(DEV_CREATE_PIXEL_SHADER, &color_shader());
+        call!(gfx.context, CTX_PS_SET_SHADER, ps => P, null::<P>() => *const P, 0u32 => u32; ());
+        call!(gfx.context, CTX_GS_SET_SHADER, gs => P, null::<P>() => *const P, 0u32 => u32; ());
+        // The color the geometry shader reads, green to start with.
+        let (color, color_rtv) = gfx.target(1, 1, RGBA8);
+        let green = [0.0f32, 1.0, 0.0, 1.0];
+        call!(gfx.context, CTX_CLEAR_RENDER_TARGET_VIEW, color_rtv => P, &green => *const [f32; 4]; ());
+        let mut srv = null_mut();
+        assert_eq!(
+            call!(gfx.device, DEV_CREATE_SRV, color => P, null::<c_void>() => *const c_void, &mut srv => *mut P; i32),
+            0
+        );
+        call!(gfx.context, CTX_GS_SET_SHADER_RESOURCES, 0u32 => u32, 1u32 => u32, &srv => *const P; ());
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        // An upload after that draw, then a draw that must see it.
+        let red = [255u8, 0, 0, 255];
+        call!(gfx.context, CTX_UPDATE_SUBRESOURCE, color => P, 0u32 => u32, null::<Box3>() => *const Box3, red.as_ptr() => *const u8, 4u32 => u32, 4u32 => u32; ());
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        let pixels = gfx.read(texture, 8, 8, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 8, 1, 1), red, "the upload");
+        // A clear, which waits for a pass, then a draw that must see it.
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        let blue = [0.0f32, 0.0, 1.0, 1.0];
+        call!(gfx.context, CTX_CLEAR_RENDER_TARGET_VIEW, color_rtv => P, &blue => *const [f32; 4]; ());
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        let pixels = gfx.read(texture, 8, 8, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 8, 1, 1), [0, 0, 255, 255], "the clear");
+        assert_eq!(pixel(&pixels, 8, 6, 6), [0, 0, 0, 0]);
+        objects.extend([texture, rtv, gs, ps, color, color_rtv, srv]);
+        for object in objects {
+            release(object);
+        }
+    }
+}
+
 #[test]
 fn geometry_draws_wait_only_for_writes_to_their_indices() {
     let gfx = Gfx::new();
@@ -3903,4 +4296,277 @@ fn notes_the_pipelines_it_makes_for_later_starts() {
     let file = std::fs::read(test_cache().join("pipelines")).unwrap();
     assert!(file.starts_with(b"JOMPIP01"));
     assert!(file.len() > 8, "no pipeline was noted");
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Size3(usize, usize, usize);
+
+/// A Metal texture of one row holding `bytes`.
+unsafe fn row_texture(device: Id, pixel: u64, width: usize, bytes: &[u8]) -> Id {
+    unsafe {
+        let desc = send!(objc::class("MTLTextureDescriptor"), "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
+            pixel => u64, width => usize, 1usize => usize, false => bool);
+        // Depth textures must be private, so this copies from a buffer.
+        send!(desc, "setStorageMode:", 2u64 => u64; ());
+        let texture = send!(device, "newTextureWithDescriptor:", desc => Id);
+        assert!(!texture.is_null(), "format {pixel}");
+        let buffer = send!(device, "newBufferWithBytes:length:options:",
+            bytes.as_ptr() => *const u8, bytes.len() => usize, 0usize => usize);
+        let queue = send!(device, "newCommandQueue");
+        let commands = send!(queue, "commandBuffer");
+        let blit = send!(commands, "blitCommandEncoder");
+        send!(blit, "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:",
+            buffer => Id, 0usize => usize, bytes.len() => usize, bytes.len() => usize, Size3(width, 1, 1) => Size3,
+            texture => Id, 0usize => usize, 0usize => usize, Size3(0, 0, 0) => Size3; ());
+        send!(blit, "endEncoding"; ());
+        send!(commands, "commit"; ());
+        send!(commands, "waitUntilCompleted"; ());
+        send!(buffer, "release"; ());
+        send!(queue, "release"; ());
+        texture
+    }
+}
+
+/// Frame dumps show what targets hold: sRGB bytes as they are, signed
+/// integers clamped, NaN and infinity as magenta, and depths stretched even
+/// when they're only 0 and 1.
+#[test]
+fn frame_dumps_show_what_targets_hold() {
+    const MAGENTA: [u8; 4] = [255, 0, 255, 255];
+    let half = |value: f32| half_bits(value).to_le_bytes();
+    let floats = |values: &[f32]| {
+        values
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<u8>>()
+    };
+    unsafe {
+        let device = MTLCreateSystemDefaultDevice();
+        let picture = |pixel: u64, width: usize, bytes: &[u8]| {
+            let texture = row_texture(device, pixel, width, bytes);
+            let picture = d3d11::frame_dump_picture(device, texture).expect("a picture");
+            send!(texture, "release"; ());
+            picture
+        };
+        // RGBA8Unorm_sRGB, in BGRA.
+        assert_eq!(
+            picture(71, 2, &[8, 128, 255, 200, 0, 1, 2, 255]),
+            [[255, 128, 8, 200], [2, 1, 0, 255]]
+        );
+        // RGBA8Sint.
+        assert_eq!(
+            picture(74, 1, &[(-5i8) as u8, 7, 100, 127]),
+            [[100, 7, 0, 127]]
+        );
+        // RGBA16Float with a NaN, an infinity and 1.
+        let mut bytes = Vec::new();
+        for pixel in [
+            [f32::NAN, 0.0, 0.0, 1.0],
+            [0.0, f32::INFINITY, 0.0, 1.0],
+            [1.0, 1.0, 1.0, 1.0],
+        ] {
+            bytes.extend(pixel.iter().flat_map(|&v| half(v)));
+        }
+        let shown = picture(115, 3, &bytes);
+        assert_eq!(shown[..2], [MAGENTA, MAGENTA]);
+        assert_eq!(shown[2][3], 255);
+        // R32Float.
+        assert_eq!(picture(55, 2, &floats(&[f32::NAN, 0.0]))[0], MAGENTA);
+        // Depth32Float, cleared to 0 and 1 with nothing between.
+        assert_eq!(
+            picture(252, 3, &floats(&[0.0, 1.0, f32::NAN])),
+            [[0, 0, 0, 255], [255, 255, 255, 255], MAGENTA]
+        );
+        send!(device, "release"; ());
+    }
+}
+
+/// A float's bits as a half.
+fn half_bits(value: f32) -> u16 {
+    match value {
+        v if v.is_nan() => 0x7e00,
+        v if v.is_infinite() => 0x7c00 | ((v < 0.0) as u16) << 15,
+        0.0 => 0,
+        1.0 => 0x3c00,
+        _ => unimplemented!("only the values the tests use"),
+    }
+}
+
+const CTX_SET_RESOURCE_MIN_LOD: usize = 55;
+const CTX_GET_RESOURCE_MIN_LOD: usize = 56;
+
+/// How a sampling case picks its mip, as MSL after `t0.sample(smp0, `.
+const IMPLICIT: &str = "";
+
+/// Draws to the 4x4 `target` with a sampler of `filter`, `aniso` and
+/// `min_lod` (none bound if `filter` is `None`) reading a 64x64 texture
+/// whose mip n is red n * 32, and gives the mip it read.
+fn sampled_mip(
+    gfx: &Gfx,
+    target: P,
+    filter: Option<u32>,
+    aniso: u32,
+    min_lod: f32,
+    how: &str,
+) -> f32 {
+    unsafe {
+        let body = if how == IMPLICIT {
+            "t0.sample(smp0, input.position.xy * float2(1.0 / 64, 8.0 / 64))".to_string()
+        } else {
+            format!("t0.sample(smp0, float2(0.5, 0.5), {how})")
+        };
+        let shader = format!(
+            "pixel ps_mip\n---\n{COMMON}\
+        fragment float4 ps_mip(Out input [[stage_in]], texture2d<float> t0 [[texture(0)]], \
+        sampler smp0 [[sampler(0)]]) {{ return {body}; }}\n"
+        );
+        let ps = gfx.shader(DEV_CREATE_PIXEL_SHADER, shader.as_bytes());
+        call!(gfx.context, CTX_PS_SET_SHADER, ps => P, null::<P>() => *const P, 0u32 => u32; ());
+        let mut sampler = null_mut();
+        if let Some(filter) = filter {
+            let desc = SamplerDesc {
+                Filter: filter,
+                AddressU: 1,
+                AddressV: 1,
+                AddressW: 1,
+                MaxAnisotropy: aniso,
+                ComparisonFunc: 1,
+                MinLOD: min_lod,
+                MaxLOD: f32::MAX,
+                ..SamplerDesc::default()
+            };
+            call!(gfx.device, DEV_CREATE_SAMPLER_STATE, &desc => *const SamplerDesc, &mut sampler => *mut P; i32);
+        }
+        call!(gfx.context, CTX_PS_SET_SAMPLERS, 0u32 => u32, 1u32 => u32, &sampler => *const P; ());
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        let pixels = gfx.read(target, 4, 4, RGBA8, 4);
+        if !sampler.is_null() {
+            release(sampler);
+        }
+        release(ps);
+        pixel(&pixels, 4, 1, 1)[0] as f32 / 32.0
+    }
+}
+
+/// A 64x64 texture whose mip n is red n * 32, and its view.
+fn mip_texture(gfx: &Gfx) -> (P, P) {
+    let mips: Vec<Vec<[u8; 4]>> = (0..7)
+        .map(|i| vec![[(i * 32) as u8, 0, 0, 255]; 4096 >> (2 * i)])
+        .collect();
+    let init: Vec<SubresourceData> = mips
+        .iter()
+        .enumerate()
+        .map(|(i, data)| SubresourceData {
+            pSysMem: data.as_ptr().cast(),
+            SysMemPitch: (256 >> i) as u32,
+            SysMemSlicePitch: 0,
+        })
+        .collect();
+    let mut desc = tex_desc(64, 64, RGBA8, BIND_SHADER_RESOURCE, USAGE_DEFAULT, 0);
+    desc.MipLevels = 7;
+    let image = gfx.texture(desc, &init);
+    (image, srv_of(gfx, image, None))
+}
+
+#[test]
+fn sampling_picks_the_mips_direct3d_does() {
+    let gfx = Gfx::new();
+    unsafe {
+        let (image, srv) = mip_texture(&gfx);
+        let (texture, view) = gfx.target(4, 4, RGBA8);
+        let objects = gfx.geometry(gfx.context, &quad(-1.0, 1.0, 1.0, -1.0, 0.0, [1.0; 4]));
+        call!(gfx.context, CTX_PS_SET_SHADER_RESOURCES, 0u32 => u32, 1u32 => u32, &srv => *const P; ());
+        call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &view => *const P, null_mut::<c_void>() => P; ());
+        gfx.viewport(gfx.context, 4, 4);
+        let one_by_eight = "gradient2d(float2(1.0 / 64, 0), float2(0, 8.0 / 64))";
+        // Anisotropic filtering picks the mip from the short axis, unless
+        // the ratio is more than it allows.
+        let cases: &[(Option<u32>, u32, f32, &str, f32)] = &[
+            (Some(0x55), 8, 0.0, one_by_eight, 0.0),
+            (Some(0x55), 4, 0.0, one_by_eight, 1.0),
+            (Some(0x55), 16, 0.0, one_by_eight, 0.0),
+            (Some(0x15), 1, 0.0, one_by_eight, 3.0),
+            (
+                Some(0x55),
+                8,
+                0.0,
+                "gradient2d(float2(4.0 / 64, 0), float2(0, 4.0 / 64))",
+                2.0,
+            ),
+            (
+                Some(0x55),
+                8,
+                0.0,
+                "gradient2d(float2(2.0 / 64, 0), float2(0, 16.0 / 64))",
+                1.0,
+            ),
+            (
+                Some(0x55),
+                8,
+                0.0,
+                "gradient2d(float2(0.7071 / 64, 0.7071 / 64), float2(-5.657 / 64, 5.657 / 64))",
+                0.0,
+            ),
+            (Some(0x55), 8, 0.0, IMPLICIT, 0.0),
+            (Some(0x15), 1, 0.0, IMPLICIT, 3.0),
+            (Some(0x15), 1, 0.0, "level(2.5)", 2.5),
+            (Some(0x15), 1, 2.0, "level(0.0)", 2.0),
+            // With no sampler bound, Direct3D's default is trilinear.
+            (None, 1, 0.0, "level(2.5)", 2.5),
+        ];
+        for &(filter, aniso, min_lod, how, want) in cases {
+            let got = sampled_mip(&gfx, texture, filter, aniso, min_lod, how);
+            assert!(
+                (got - want).abs() < 0.1,
+                "filter {filter:?} aniso {aniso} min LOD {min_lod} {how:?}: mip {got}, not {want}"
+            );
+        }
+        for object in objects.into_iter().chain([srv, view, texture, image]) {
+            release(object);
+        }
+    }
+}
+
+#[test]
+fn resource_min_lods_clamp_sampling() {
+    let gfx = Gfx::new();
+    unsafe {
+        let (image, srv) = mip_texture(&gfx);
+        let (texture, view) = gfx.target(4, 4, RGBA8);
+        let objects = gfx.geometry(gfx.context, &quad(-1.0, 1.0, 1.0, -1.0, 0.0, [1.0; 4]));
+        call!(gfx.context, CTX_PS_SET_SHADER_RESOURCES, 0u32 => u32, 1u32 => u32, &srv => *const P; ());
+        call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &view => *const P, null_mut::<c_void>() => P; ());
+        gfx.viewport(gfx.context, 4, 4);
+        let mip = |filter, min_lod, how| sampled_mip(&gfx, texture, filter, 1, min_lod, how);
+        assert_eq!(mip(Some(0x15), 0.0, "level(0.0)"), 0.0);
+        call!(gfx.context, CTX_SET_RESOURCE_MIN_LOD, image => P, 3.0f32 => f32; ());
+        let got = call!(gfx.context, CTX_GET_RESOURCE_MIN_LOD, image => P; f32);
+        assert_eq!(got, 3.0);
+        // The clamp is on all sampling, and the larger of it and the
+        // sampler's wins.
+        let cases: &[(Option<u32>, f32, &str, f32)] = &[
+            (Some(0x15), 0.0, "level(0.0)", 3.0),
+            (Some(0x15), 0.0, "level(5.0)", 5.0),
+            (Some(0x15), 0.0, IMPLICIT, 3.0),
+            (Some(0x15), 4.0, "level(0.0)", 4.0),
+            (None, 0.0, "level(1.0)", 3.0),
+        ];
+        for &(filter, min_lod, how, want) in cases {
+            let got = mip(filter, min_lod, how);
+            assert!(
+                (got - want).abs() < 0.1,
+                "filter {filter:?} min LOD {min_lod} {how:?}: mip {got}, not {want}"
+            );
+        }
+        // Fractions blend mips, and 0 takes the clamp away.
+        call!(gfx.context, CTX_SET_RESOURCE_MIN_LOD, image => P, 1.5f32 => f32; ());
+        let got = mip(Some(0x15), 0.0, "level(0.0)");
+        assert!((got - 1.5).abs() < 0.1, "mip {got}, not 1.5");
+        call!(gfx.context, CTX_SET_RESOURCE_MIN_LOD, image => P, 0.0f32 => f32; ());
+        assert_eq!(mip(Some(0x15), 0.0, "level(0.0)"), 0.0);
+        for object in objects.into_iter().chain([srv, view, texture, image]) {
+            release(object);
+        }
+    }
 }

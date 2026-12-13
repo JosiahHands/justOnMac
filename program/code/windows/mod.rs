@@ -166,6 +166,14 @@ pub fn connect() {
     });
     // DXGI changes the window, and the display mode for full screen.
     d3d11::set_target_handler(user32::set_swap_chain_target);
+    d3d11::set_full_screen_check(user32::is_full_screen);
+    d3d11::set_mode_provider(|| {
+        let mode = |mode: user32::Mode| (mode.width, mode.height, mode.refresh);
+        let modes = user32::display_modes().into_iter().map(mode).collect();
+        (modes, mode(user32::current_mode()))
+    });
+    // Full screen shows the display at its own resolution.
+    user32::allow_real_mode_switch(true);
 
     // steam_api64.dll finds steamclient64.dll, and checks that Steam is
     // open, through these registry values.
