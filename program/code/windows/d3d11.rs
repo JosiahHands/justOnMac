@@ -6739,6 +6739,16 @@ struct State {
 /// The stages that draws use, which share the output merger's views.
 const GRAPHICS: [usize; 5] = [VS, HS, DS, GS, PS];
 
+/// Whether draws with `state` read `r`, or write it through a UAV.
+fn reads(state: &State, r: &Resource) -> bool {
+    let mut views = GRAPHICS
+        .iter()
+        .flat_map(|&stage| &state.stages[stage].srvs)
+        .chain(&state.ps_uavs)
+        .flatten();
+    views.any(|view| ptr::eq(&*view.resource, r))
+}
+
 impl State {
     /// Whether a shader resource view overlaps a view bound for writing,
     /// by draws or by compute shaders. Direct3D binds nothing in its place
@@ -7524,13 +7534,23 @@ impl Exec {
         let (mine, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.clears)
             .into_iter()
             .partition(|c| targets.contains(&c.target));
-        self.clears = others;
+        // Clears of textures this pass neither draws into nor reads wait
+        // for a pass that draws into them. The rest run first, in passes of
+        // their own.
+        let outputs = state.rtvs.iter().chain([&state.dsv]).flatten();
+        let outputs = outputs.map(|view| &*view.resource);
+        let (now, later): (Vec<_>, Vec<_>) = others.into_iter().partition(|c| {
+            let r = &*c.view.resource;
+            outputs.clone().any(|output| ptr::eq(output, r)) || reads(state, r)
+        });
+        self.clears = now;
         self.flush_clears();
         // Sends what's encoded every so many draws, between passes, so the
         // GPU starts on a frame while the rest is encoded.
         if self.unsent_draws >= flush_draws() {
             self.flush();
         }
+        self.clears = later;
         for view in state.rtvs.iter().flatten().chain(state.dsv.iter()) {
             self.mark(&view.resource);
             self.wrote(&view.resource);
@@ -7551,15 +7571,7 @@ impl Exec {
 
     /// Whether a draw reads a texture whose clear hasn't run yet.
     fn reads_cleared(&self, state: &State) -> bool {
-        if self.clears.is_empty() {
-            return false;
-        }
-        let mut views = GRAPHICS
-            .iter()
-            .flat_map(|&stage| &state.stages[stage].srvs)
-            .chain(&state.ps_uavs)
-            .flatten();
-        views.any(|view| self.clears.iter().any(|c| c.view.resource == view.resource))
+        self.clears.iter().any(|c| reads(state, &c.view.resource))
     }
 
     unsafe fn begin_pass(&mut self, key: PassKey, clears: &[PendingClear]) {

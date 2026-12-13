@@ -3328,6 +3328,62 @@ fn draws_read_textures_cleared_while_another_pass_is_open() {
 }
 
 #[test]
+fn clears_wait_for_a_pass_that_draws_into_them() {
+    let gfx = Gfx::new();
+    unsafe {
+        let (a, a_rtv) = gfx.target(8, 8, RGBA8);
+        let (b, b_rtv) = gfx.target(8, 8, RGBA8);
+        let (c, c_rtv) = gfx.target(8, 8, RGBA8);
+        let (d, d_rtv) = gfx.target(8, 8, RGBA8);
+        let b_srv = srv_of(&gfx, b, None);
+        let red = [1.0f32, 0.0, 0.0, 1.0];
+        let green = [0.0f32, 1.0, 0.0, 1.0];
+        let blue = [0.0f32, 0.0, 1.0, 1.0];
+        call!(gfx.context, CTX_CLEAR_RENDER_TARGET_VIEW, b_rtv => P, &blue => *const [f32; 4]; ());
+        call!(gfx.context, CTX_CLEAR_RENDER_TARGET_VIEW, c_rtv => P, &green => *const [f32; 4]; ());
+        let target = |view: P| {
+            call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &view => *const P, null_mut::<c_void>() => P; ());
+        };
+        let color = gfx.shader(DEV_CREATE_PIXEL_SHADER, &color_shader());
+        let sample = gfx.shader(DEV_CREATE_PIXEL_SHADER, &texture_shader());
+        gfx.viewport(gfx.context, 8, 8);
+        // A red, while B's and C's clears wait.
+        let mut objects = gfx.geometry(gfx.context, &quad(-1.0, 1.0, 1.0, -1.0, 0.5, red));
+        call!(gfx.context, CTX_PS_SET_SHADER, color => P, null::<P>() => *const P, 0u32 => u32; ());
+        target(a_rtv);
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        // D's pass reads B, so B's clear runs first. The vertex color is
+        // where texture_shader samples.
+        let uv = [0.5, 0.5, 0.0, 1.0];
+        objects.extend(gfx.geometry(gfx.context, &quad(-1.0, 1.0, 1.0, -1.0, 0.5, uv)));
+        call!(gfx.context, CTX_PS_SET_SHADER, sample => P, null::<P>() => *const P, 0u32 => u32; ());
+        call!(gfx.context, CTX_PS_SET_SHADER_RESOURCES, 0u32 => u32, 1u32 => u32, &b_srv => *const P; ());
+        target(d_rtv);
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        // C's left half red, over its clear.
+        objects.extend(gfx.geometry(gfx.context, &quad(-1.0, 1.0, 0.0, -1.0, 0.5, red)));
+        call!(gfx.context, CTX_PS_SET_SHADER, color => P, null::<P>() => *const P, 0u32 => u32; ());
+        target(c_rtv);
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        let pixels = gfx.read(a, 8, 8, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 8, 4, 4), [255, 0, 0, 255], "A");
+        let pixels = gfx.read(d, 8, 8, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 8, 4, 4), [0, 0, 255, 255], "D, from B");
+        let pixels = gfx.read(c, 8, 8, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 8, 2, 4), [255, 0, 0, 255], "C's left");
+        assert_eq!(pixel(&pixels, 8, 6, 4), [0, 255, 0, 255], "C's right");
+        let pixels = gfx.read(b, 8, 8, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 8, 4, 4), [0, 0, 255, 255], "B");
+        for object in objects
+            .into_iter()
+            .chain([sample, color, b_srv, a_rtv, a, b_rtv, b, c_rtv, c, d_rtv, d])
+        {
+            release(object);
+        }
+    }
+}
+
+#[test]
 fn binding_a_view_for_writing_unbinds_it_for_reading() {
     let gfx = Gfx::new();
     unsafe {
