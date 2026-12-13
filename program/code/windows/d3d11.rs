@@ -6369,6 +6369,7 @@ struct Exec {
     occlusion: Option<Ref<Query>>,
     frames: VecDeque<u64>,
     dump: Option<Box<Dump>>,
+    burst: Option<Box<Burst>>,
     /// Samplers with a resource's min LOD added, by their description.
     clamped_samplers: HashMap<[u32; 13], Mtl>,
 }
@@ -6457,6 +6458,7 @@ impl Exec {
             occlusion: None,
             frames: VecDeque::new(),
             dump: None,
+            burst: None,
             clamped_samplers: HashMap::new(),
         }
     }
@@ -9117,18 +9119,24 @@ impl Exec {
             self.wait(oldest);
         }
         self.dump_frame();
+        self.burst_frame(back);
     }
 }
 
 // ---- Frame dumps ----
 //
 // For finding drawing faults. With JUSTONMAC_FRAME_DUMP set to a folder,
-// making a file named `go` in it records the next frame there: what each
+// making a file named `go` in it records the next frame there, or as many
+// frames in a row as the file says, up to 10: what each
 // render pass drew into, as it was when the pass ended, as TGA pictures, and
 // what each draw and dispatch used, in frame.txt. NaN and infinity show as
 // magenta. Shaders are named as in the shader cache, and their bytecode is in
 // dxbc/. A file `<name>.metal` in the folder replaces that shader's MSL, for
 // shaders the game makes once it's there, to try changes.
+//
+// A file named `burst` instead records the next frames that are shown, 90
+// or as many as the file says, as the game made them, to find what moves
+// between frames.
 //
 // Not recorded: the samples of a multisampled target past the first,
 // multisampled integer targets, stencils, 3D targets, and the pass that
@@ -9260,9 +9268,23 @@ struct DumpCopy {
     depth: bool,
 }
 
+/// How many frames a burst records, unless its file gives a number.
+const BURST_FRAMES: u32 = 90;
+
+/// A burst being recorded: how many frames, how many have started, and
+/// the copies the GPU is making, with the command buffer that makes each.
+struct Burst {
+    folder: PathBuf,
+    frames: u32,
+    next: u32,
+    copies: VecDeque<(u64, u32, DumpCopy)>,
+}
+
 /// A frame being recorded.
 struct Dump {
     folder: PathBuf,
+    /// How many frames to record after this one.
+    left: u32,
     passes: u32,
     text: String,
     copies: Vec<DumpCopy>,
@@ -9272,9 +9294,20 @@ struct Dump {
 fn describe_view(view: &View) -> String {
     let d = &view.resource.desc;
     let resource = &*view.resource as *const Resource as usize & 0xffffff;
-    if view.resource.is_buffer() {
+    if let Kind::Buffer(memory) = &view.resource.kind {
+        // What the view covers, if the CPU's copy is current.
+        let contents = match view.resource.gpu_written.load(Relaxed) {
+            true => "written by the GPU".to_string(),
+            false => {
+                let data = lock(memory).data;
+                let end = (view.first_byte + view.bytes).min(d.width as usize);
+                let start = view.first_byte.min(end);
+                let bytes = unsafe { std::slice::from_raw_parts(data.add(start), end - start) };
+                format!("contents {:016x}", hash_of(bytes))
+            }
+        };
         return format!(
-            "{resource:x} buffer of {} | view from byte {} for {} stride {}",
+            "{resource:x} buffer of {} | view from byte {} for {} stride {} | {contents}",
             d.width, view.first_byte, view.bytes, d.stride
         );
     }
@@ -9303,7 +9336,11 @@ impl Exec {
             self.commands();
             self.flush();
             self.wait(serial);
+            let (folder, left) = (dump.folder.clone(), dump.left);
             write_dump(*dump);
+            if left > 0 {
+                self.start_dump(folder.with_extension(format!("{left}")), left - 1);
+            }
             return;
         }
         let Some(folder) = dump_folder() else { return };
@@ -9314,10 +9351,20 @@ impl Exec {
             return;
         }
         NEXT_LOOK.store(now + 1_000_000_000, Relaxed);
-        if fs::remove_file(folder.join("go")).is_err() {
+        // It can say how many frames in a row to record.
+        let Ok(text) = fs::read_to_string(folder.join("go")) else {
             return;
-        }
-        let folder = folder.join(format!("frame-{}", now / 1_000_000));
+        };
+        let _ = fs::remove_file(folder.join("go"));
+        let frames = text.trim().parse::<u32>().unwrap_or(1).clamp(1, 10);
+        self.start_dump(
+            folder.join(format!("frame-{}", now / 1_000_000)),
+            frames - 1,
+        );
+    }
+
+    /// Starts recording a frame in `folder`, and `left` more after it.
+    unsafe fn start_dump(&mut self, folder: PathBuf, left: u32) {
         if let Err(error) = fs::create_dir_all(&folder) {
             crate::log!("d3d11: can't dump a frame to {}: {error}", folder.display());
             return;
@@ -9325,10 +9372,106 @@ impl Exec {
         crate::log!("d3d11: dumping a frame to {}", folder.display());
         self.dump = Some(Box::new(Dump {
             folder,
+            left,
             passes: 0,
             text: DUMP_HEADER.into(),
             copies: Vec::new(),
         }));
+    }
+
+    /// At each present: starts a burst if asked to, copies the back
+    /// buffer for one, and writes the copies the GPU has done.
+    unsafe fn burst_frame(&mut self, back: &Resource) {
+        if self.burst.is_none() {
+            let Some(folder) = dump_folder() else { return };
+            // Looks for the file once a second, as `dump_frame` does.
+            static NEXT_LOOK: AtomicU64 = AtomicU64::new(0);
+            let now = now_ns();
+            if now < NEXT_LOOK.load(Relaxed) {
+                return;
+            }
+            NEXT_LOOK.store(now + 1_000_000_000, Relaxed);
+            let Ok(text) = fs::read_to_string(folder.join("burst")) else {
+                return;
+            };
+            if fs::remove_file(folder.join("burst")).is_err() {
+                return;
+            }
+            let frames = text.trim().parse().unwrap_or(BURST_FRAMES).clamp(1, 10_000);
+            let folder = folder.join(format!("burst-{}", now / 1_000_000));
+            if let Err(error) = fs::create_dir_all(&folder) {
+                crate::log!(
+                    "d3d11: can't record frames in {}: {error}",
+                    folder.display()
+                );
+                return;
+            }
+            crate::log!("d3d11: recording {frames} frames in {}", folder.display());
+            self.burst = Some(Box::new(Burst {
+                folder,
+                frames,
+                next: 0,
+                copies: VecDeque::new(),
+            }));
+        }
+        let completed = self.gpu.completed.load(Acquire);
+        let device = self.gpu.device;
+        let Some(burst) = self.burst.as_mut() else {
+            return;
+        };
+        while burst
+            .copies
+            .front()
+            .is_some_and(|(serial, ..)| *serial <= completed)
+        {
+            let Some((_, number, copy)) = burst.copies.pop_front() else {
+                break;
+            };
+            let (pixels, _) = dump_picture(&copy);
+            let path = burst.folder.join(format!("{number:04}.tga"));
+            let (width, height) = (copy.width, copy.height);
+            // Off this thread, so the game's timing changes little.
+            std::thread::spawn(move || {
+                let opaque: Vec<[u8; 4]> =
+                    pixels.iter().map(|&[b, g, r, _]| [b, g, r, 255]).collect();
+                if let Err(error) = write_tga(&path, width, height, opaque.as_flattened()) {
+                    crate::log!("d3d11: can't write {}: {error}", path.display());
+                }
+            });
+        }
+        if burst.next >= burst.frames {
+            if burst.copies.is_empty() {
+                crate::log!("d3d11: recorded frames in {}", burst.folder.display());
+                self.burst = None;
+            }
+            return;
+        }
+        let (Some(kernels), Some(texture)) = (dump_kernels(device), back.texture()) else {
+            return;
+        };
+        let size = (back.desc.width, back.desc.height);
+        let commands = self.commands();
+        let encoder = msg!(commands, "computeCommandEncoder");
+        let copy = encode_dump_copy(
+            device,
+            encoder,
+            kernels,
+            texture.mtl.id(),
+            texture.pixel,
+            0,
+            0,
+            size,
+        );
+        msg!(encoder, "endEncoding"; ());
+        let serial = self.serial;
+        self.flush();
+        let Some(burst) = self.burst.as_mut() else {
+            return;
+        };
+        if let Ok(copy) = copy {
+            burst.copies.push_back((serial, burst.next, copy));
+        }
+        burst.next += 1;
     }
 
     /// The group counts an indirect dispatch reads, for a frame dump.
