@@ -897,6 +897,51 @@ fn instructions_compute_what_direct3d_does() {
     }
 }
 
+/// Direct3D drops writes past the end of an indexable temp array and reads
+/// 0 there. Just Cause 3's terrain counts patches into `x1[lod]` with
+/// `lod` of -2 to 1, leaving out the negative ones; counting them in made
+/// far terrain draw old vertices, so patches jumped up and down.
+#[test]
+fn indexed_arrays_ignore_indices_past_their_end() {
+    // x0[index] for writing (mask x) and reading (component x).
+    let at = |write: bool, register: Option<(u32, u32)>, index: u32| {
+        let kind = match write {
+            true => 1 << 4,
+            false => 2 << 2,
+        };
+        match register {
+            None => vec![2 | kind | INDEXABLE << 12 | 2 << 20, 0, index],
+            Some((r, c)) => [
+                vec![2 | kind | INDEXABLE << 12 | 2 << 20 | 3 << 25, 0, index],
+                one(TEMP, r, ["x", "y"][c as usize]),
+            ]
+            .concat(),
+        }
+    };
+    let program = vec![
+        ins(157, &[vec![UAV << 12 | 1 << 20, 0]]), // dcl_uav_raw u0
+        vec![104 | 2 << 24, 3],                    // dcl_temps 3
+        vec![105 | 4 << 24, 0, 2, 4],              // dcl_indexable_temp x0[2], 4
+        vec![155 | 4 << 24, 1, 1, 1],              // dcl_thread_group 1, 1, 1
+        ins(54, &[at(true, None, 0), imm(5)]),
+        ins(54, &[at(true, None, 1), imm(6)]),
+        ins(54, &[dst(TEMP, 0, "xy"), imm4([-2i32 as u32, 2, 0, 0])]),
+        // Past the end, before the start, and back in with an offset.
+        ins(54, &[at(true, Some((0, 0)), 0), imm(99)]),
+        ins(54, &[at(true, Some((0, 1)), 0), imm(88)]),
+        ins(54, &[dst(TEMP, 1, "x"), at(false, Some((0, 0)), 0)]),
+        ins(54, &[dst(TEMP, 1, "y"), at(false, Some((0, 1)), 0)]),
+        ins(54, &[dst(TEMP, 1, "z"), at(false, None, 0)]),
+        ins(54, &[dst(TEMP, 1, "w"), at(false, None, 1)]),
+        ins(54, &[dst(TEMP, 2, "x"), at(false, Some((0, 0)), 3)]),
+        ins(166, &[dst(UAV, 0, "xyzw"), imm(0), src(TEMP, 1, "xyzw")]),
+        ins(166, &[dst(UAV, 0, "x"), imm(16), src(TEMP, 2, "xxxx")]),
+        ins(62, &[]),
+    ];
+    let result = run_compute(&container(5, &program), 32);
+    assert_eq!(result[..5], [0, 0, 5, 6, 6]);
+}
+
 /// Direct3D keeps NaN and infinity, which HLSL relies on: `isnan(x)` is
 /// `ne x, x`, `isinf(x)` is `eq |x|, inf`, `max` with a NaN gives the other
 /// value, and saturating a NaN gives 0. Shaders build with Metal's fast math,

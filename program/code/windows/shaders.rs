@@ -1895,8 +1895,10 @@ impl<'a> Generator<'a> {
 
     fn regs_struct(&mut self) {
         let mut fields = vec![format!("uint4 r[{}];", self.temps.max(1))];
+        // Two more than declared: reads past the end get the first, which
+        // stays 0, and writes past the end go to the second, as in Direct3D.
         for (&number, &size) in &self.indexable {
-            fields.push(format!("uint4 x{number}[{}];", size.max(1)));
+            fields.push(format!("uint4 x{number}[{}];", size.max(1) + 2));
         }
         let (inputs, outputs, patch) = (self.inputs, self.outputs, self.patch);
         match self.stage {
@@ -2675,16 +2677,36 @@ impl Generator<'_> {
         })
     }
 
-    /// A register as a `uint4`, which can be assigned to if the register
-    /// can be.
+    /// A register as a `uint4`, to read.
     fn register(&mut self, o: &Operand) -> Result<String, String> {
+        self.register_for(o, false)
+    }
+
+    /// A register as a `uint4`, to read, or to write if `write`.
+    fn register_for(&mut self, o: &Operand, write: bool) -> Result<String, String> {
         let (inputs, outputs, patch) = (self.inputs, self.outputs, self.patch);
         let vertices = self.input_vertices();
         Ok(match o.file {
             File::Temp => format!("R.r[{}]", o.index(0)),
             File::IndexableTemp => {
-                let size = self.indexable.get(&o.index(0)).copied().unwrap_or(1);
-                format!("R.x{}[{}]", o.index(0), self.index(o, 1, size)?)
+                let size = self.indexable.get(&o.index(0)).copied().unwrap_or(1).max(1);
+                let index = o.indices.get(1).ok_or("an operand is missing an index")?;
+                let at = match &index.relative {
+                    None if index.value < size => index.value.to_string(),
+                    None => (size + write as u32).to_string(),
+                    Some(relative) => {
+                        let relative = self.src(relative, &[0], Ty::U)?;
+                        let sum = match index.value {
+                            0 => relative,
+                            value => format!("{relative} + {value}u"),
+                        };
+                        match write {
+                            false => format!("min({sum}, {size}u)"),
+                            true => format!("select({}u, {sum}, {sum} < {size}u)", size + 1),
+                        }
+                    }
+                };
+                format!("R.x{}[{at}]", o.index(0))
             }
             File::Input if o.indices.len() == 2 => {
                 let array = match self.stage {
@@ -2786,7 +2808,7 @@ impl Generator<'_> {
             }
             File::OutputCoverageMask => "R.mask".into(),
             File::OutputStencilRef => "R.stencil".into(),
-            _ => format!("{}.{}", self.register(d)?, swizzle(&components)),
+            _ => format!("{}.{}", self.register_for(d, true)?, swizzle(&components)),
         };
         self.line(format!("{target} = {bits};"));
         Ok(())
