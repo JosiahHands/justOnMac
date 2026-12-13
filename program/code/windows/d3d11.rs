@@ -136,6 +136,24 @@ fn full_screen(desc: &SwapChainDesc, width: u32, height: u32) -> WindowTarget {
     WindowTarget::FullScreen(switch.then_some((width, height)))
 }
 
+/// Gives the display modes DXGI's output lists, as (width, height, refresh
+/// rate), smallest first, and the mode the display has now. user32.rs sets
+/// this, so DXGI and user32 agree.
+pub type ModeProvider = fn() -> (Vec<(u32, u32, u32)>, (u32, u32, u32));
+
+static MODE_PROVIDER: RwLock<Option<ModeProvider>> = RwLock::new(None);
+
+/// Tells DXGI's output which display modes there are.
+pub fn set_mode_provider(provider: ModeProvider) {
+    *MODE_PROVIDER
+        .write()
+        .unwrap_or_else(PoisonError::into_inner) = Some(provider);
+}
+
+fn mode_provider() -> Option<ModeProvider> {
+    *MODE_PROVIDER.read().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Turns the game's DXBC into Metal Shading Language.
 pub type Translator = fn(&[u8]) -> Result<Translated, String>;
 
@@ -315,6 +333,9 @@ unsafe extern "C" {
 }
 
 #[link(name = "QuartzCore", kind = "framework")]
+unsafe extern "C" {}
+
+#[link(name = "MetalFX", kind = "framework")]
 unsafe extern "C" {}
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -3403,6 +3424,9 @@ unsafe extern "win64" fn output_get_parent(
 
 /// The main display's modes as (width, height, refresh rate), smallest first.
 fn display_modes() -> Vec<(u32, u32, u32)> {
+    if let Some(provider) = mode_provider() {
+        return provider().0;
+    }
     let mut modes = Vec::new();
     unsafe {
         let display = CGMainDisplayID();
@@ -3435,6 +3459,9 @@ fn display_modes() -> Vec<(u32, u32, u32)> {
 }
 
 fn current_display_mode() -> (u32, u32, u32) {
+    if let Some(provider) = mode_provider() {
+        return provider().1;
+    }
     unsafe {
         let mode = CGDisplayCopyDisplayMode(CGMainDisplayID());
         if mode.is_null() {
@@ -5802,6 +5829,13 @@ const DEFAULT_BLEND: BlendDesc = BlendDesc {
     }; 8],
 };
 
+const NO_DEPTH: DepthStencilDesc = DepthStencilDesc {
+    DepthEnable: 0,
+    DepthWriteMask: 0,
+    StencilEnable: 0,
+    ..DEFAULT_DEPTH
+};
+
 const DEFAULT_DEPTH: DepthStencilDesc = DepthStencilDesc {
     DepthEnable: 1,
     DepthWriteMask: 1,
@@ -6762,6 +6796,9 @@ struct Exec {
     /// The targets of the last pass draws began, and the [`Broke`]s since.
     last_targets: Option<PassKey>,
     broke: u8,
+    /// With JUSTONMAC_LOG=1: the GPU's time for each frame.
+    gpu_times: Option<GpuTimes>,
+    upscaler: Option<Upscaler>,
 }
 
 /// The side command buffer that runs vertex shaders into buffers.
@@ -6873,6 +6910,78 @@ impl Ring {
     }
 }
 
+/// MetalFX's spatial upscaler, which scales a back buffer up to a larger
+/// drawable, and the texture it draws into.
+struct Upscaler {
+    /// The sizes and the pixel format it's for.
+    key: (u32, u32, u32, u32, u64),
+    scaler: Mtl,
+    output: Mtl,
+}
+
+/// Whether this Mac has MetalFX's spatial upscaler.
+fn can_upscale(device: Id) -> bool {
+    static CAN: OnceLock<bool> = OnceLock::new();
+    *CAN.get_or_init(|| unsafe {
+        let class = class!("MTLFXSpatialScalerDescriptor");
+        !class.is_null() && msg!(class, "supportsDevice:", device => Id; bool)
+    })
+}
+
+/// Whether reading a texture with this Metal pixel format gives linear
+/// colors: sRGB formats, and RG11B10 and RGB9E5 floats.
+fn reads_linear_colors(pixel: u64) -> bool {
+    matches!(pixel, MTL_PIXEL_BGRA8_SRGB | 71 | 92 | 93)
+}
+
+/// Adds up the GPU's time for each frame, to log how long frames take on
+/// the GPU alone.
+#[derive(Debug, Default)]
+pub struct GpuTimes {
+    /// The command buffers that end frames, oldest first.
+    ends: VecDeque<u64>,
+    /// The GPU's time so far for the frame it's on, in seconds.
+    frame: f64,
+    /// When the last command buffer ended, so time two command buffers
+    /// overlap counts once.
+    last_end: f64,
+    /// The frames' times since the last log, in milliseconds.
+    frames: Vec<f64>,
+}
+
+impl GpuTimes {
+    /// Notes that command buffer `serial` ends a frame.
+    pub fn frame_ends(&mut self, serial: u64) {
+        self.ends.push_back(serial);
+    }
+
+    /// Counts a finished command buffer's time, from `start` to `end` in
+    /// seconds.
+    pub fn ran(&mut self, start: f64, end: f64) {
+        self.frame += (end - start.max(self.last_end)).max(0.0);
+        self.last_end = self.last_end.max(end);
+    }
+
+    /// Notes that the GPU finished `serial`'s command buffers. Every 600
+    /// frames, gives the average and the slowest 1% of them, in
+    /// milliseconds.
+    pub fn done(&mut self, serial: u64) -> Option<(f64, f64)> {
+        if self.ends.front() != Some(&serial) {
+            return None;
+        }
+        self.ends.pop_front();
+        self.frames.push(std::mem::take(&mut self.frame) * 1000.0);
+        if self.frames.len() < 600 {
+            return None;
+        }
+        let mut frames = std::mem::take(&mut self.frames);
+        frames.sort_by(f64::total_cmp);
+        let average = frames.iter().sum::<f64>() / frames.len() as f64;
+        let slowest = &frames[frames.len() - frames.len() / 100..];
+        Some((average, slowest.iter().sum::<f64>() / slowest.len() as f64))
+    }
+}
+
 fn bits(mask: u32) -> impl Iterator<Item = u32> {
     (0..32).filter(move |i| mask & (1 << i) != 0)
 }
@@ -6963,6 +7072,8 @@ impl Exec {
             sides: Default::default(),
             last_targets: None,
             broke: 0,
+            gpu_times: super::loader::logging().then(GpuTimes::default),
+            upscaler: None,
         }
     }
 
@@ -7172,6 +7283,11 @@ impl Exec {
                 let error = autoreleasepool(|| error_text(msg!(commands.id(), "error")));
                 crate::log!("d3d11: the GPU failed a command buffer: {error}");
             }
+            if let Some(times) = &mut self.gpu_times {
+                let start = msg!(commands.id(), "GPUStartTime"; f64);
+                let end = msg!(commands.id(), "GPUEndTime"; f64);
+                times.ran(start, end);
+            }
             let serial = *serial;
             self.inflight.pop_front();
             // A serial's early and side command buffers come before its
@@ -7182,6 +7298,13 @@ impl Exec {
                 .is_none_or(|(next, _)| *next != serial)
             {
                 self.gpu.completed.store(serial, Relaxed);
+                if let Some((average, slowest)) =
+                    self.gpu_times.as_mut().and_then(|times| times.done(serial))
+                {
+                    crate::log!(
+                        "d3d11: the GPU takes {average:.1} ms a frame, {slowest:.1} ms in the slowest 1%"
+                    );
+                }
             }
         }
         self.gpu.completed.load(Relaxed)
@@ -7816,8 +7939,11 @@ impl Exec {
             return false;
         };
         let read_only = state.dsv.as_ref().map_or(0, |d| d.read_only);
-        let depth_state = match &state.depth {
-            Some(depth) => {
+        // Without a depth buffer, Direct3D tests neither depth nor stencil.
+        // Metal doesn't promise that, and Apple's GPUs may still test depth.
+        let depth_state = match (&pass.depth, &state.depth) {
+            (None, _) => self.gpu.depth_state(&NO_DEPTH, read_only),
+            (Some(_), Some(depth)) => {
                 let cached = &depth.metal_depth[read_only as usize & 3];
                 match cached.load(Relaxed) {
                     0 => {
@@ -7828,7 +7954,7 @@ impl Exec {
                     made => made as Id,
                 }
             }
-            None => self.gpu.depth_state(&DEFAULT_DEPTH, read_only),
+            (Some(_), None) => self.gpu.depth_state(&DEFAULT_DEPTH, read_only),
         };
         if self.bound.depth != depth_state as usize {
             self.bound.depth = depth_state as usize;
@@ -9754,6 +9880,13 @@ impl Exec {
             if let (Some(drawable), Some(pipeline)) = (drawable, self.gpu.present_pipeline(pixel)) {
                 let commands = self.commands();
                 let target = msg!(drawable.id(), "texture");
+                let size = (
+                    msg!(target, "width"; usize) as u32,
+                    msg!(target, "height"; usize) as u32,
+                );
+                let image = self
+                    .upscale(back, texture, size)
+                    .unwrap_or(texture.mtl.id());
                 let desc = msg!(class!("MTLRenderPassDescriptor"), "renderPassDescriptor");
                 let attachment = msg!(msg!(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0usize => usize);
                 msg!(attachment, "setTexture:", target => Id; ());
@@ -9761,7 +9894,7 @@ impl Exec {
                 msg!(attachment, "setStoreAction:", MTL_STORE => u64; ());
                 let encoder = msg!(commands, "renderCommandEncoderWithDescriptor:", desc => Id);
                 msg!(encoder, "setRenderPipelineState:", pipeline => Id; ());
-                msg!(encoder, "setFragmentTexture:atIndex:", texture.mtl.id() => Id, 0usize => usize; ());
+                msg!(encoder, "setFragmentTexture:atIndex:", image => Id, 0usize => usize; ());
                 msg!(encoder, "setFragmentSamplerState:atIndex:", self.gpu.present_sampler.id() => Id, 0usize => usize; ());
                 msg!(encoder, "drawPrimitives:vertexStart:vertexCount:", 3u64 => u64, 0usize => usize, 3usize => usize; ());
                 msg!(encoder, "endEncoding"; ());
@@ -9771,6 +9904,9 @@ impl Exec {
         }
         self.commands();
         let frame = self.serial;
+        if let Some(times) = &mut self.gpu_times {
+            times.frame_ends(frame);
+        }
         self.flush();
         // Don't let the CPU get more than a few frames ahead of the GPU.
         self.frames.push_back(frame);
@@ -9778,6 +9914,76 @@ impl Exec {
             let oldest = self.frames.pop_front().unwrap_or(0);
             self.wait(oldest);
         }
+    }
+
+    /// Scales a back buffer up to `size` with MetalFX, if it's smaller.
+    /// Gives the texture it's scaled into.
+    unsafe fn upscale(
+        &mut self,
+        back: &Resource,
+        texture: &Texture,
+        size: (u32, u32),
+    ) -> Option<Id> {
+        let (width, height) = (back.desc.width, back.desc.height);
+        if size.0 <= width || size.1 <= height || back.desc.samples > 1 {
+            return None;
+        }
+        let device = self.gpu.device;
+        if !can_upscale(device) {
+            return None;
+        }
+        let key = (width, height, size.0, size.1, texture.pixel);
+        if self.upscaler.as_ref().is_none_or(|u| u.key != key) {
+            self.upscaler = None;
+            let desc = Mtl::owned(msg!(
+                msg!(class!("MTLFXSpatialScalerDescriptor"), "alloc"),
+                "init"
+            ))?;
+            let d = desc.id();
+            msg!(d, "setInputWidth:", width as usize => usize; ());
+            msg!(d, "setInputHeight:", height as usize => usize; ());
+            msg!(d, "setOutputWidth:", size.0 as usize => usize; ());
+            msg!(d, "setOutputHeight:", size.1 as usize => usize; ());
+            msg!(d, "setColorTextureFormat:", texture.pixel => u64; ());
+            msg!(d, "setOutputTextureFormat:", texture.pixel => u64; ());
+            // Linear colors, or the colors as they're shown.
+            let mode: isize = if reads_linear_colors(texture.pixel) {
+                1
+            } else {
+                0
+            };
+            msg!(d, "setColorProcessingMode:", mode => isize; ());
+            let Some(scaler) = Mtl::owned(msg!(d, "newSpatialScalerWithDevice:", device => Id))
+            else {
+                log_once("MetalFX can't scale the picture up");
+                return None;
+            };
+            let usage = msg!(scaler.id(), "outputTextureUsage"; u64) | MTL_USAGE_SHADER_READ;
+            let tex = msg!(class!("MTLTextureDescriptor"), "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
+                texture.pixel => u64, size.0 as usize => usize, size.1 as usize => usize, false => bool);
+            msg!(tex, "setStorageMode:", MTL_STORAGE_PRIVATE => u64; ());
+            msg!(tex, "setUsage:", usage => u64; ());
+            let output = Mtl::owned(msg!(device, "newTextureWithDescriptor:", tex => Id))?;
+            crate::log!(
+                "d3d11: MetalFX scales the picture from {width} by {height} to {} by {}",
+                size.0,
+                size.1
+            );
+            self.upscaler = Some(Upscaler {
+                key,
+                scaler,
+                output,
+            });
+        }
+        let commands = self.commands();
+        let upscaler = self.upscaler.as_ref()?;
+        let scaler = upscaler.scaler.id();
+        msg!(scaler, "setColorTexture:", texture.mtl.id() => Id; ());
+        msg!(scaler, "setOutputTexture:", upscaler.output.id() => Id; ());
+        msg!(scaler, "setInputContentWidth:", width as usize => usize; ());
+        msg!(scaler, "setInputContentHeight:", height as usize => usize; ());
+        msg!(scaler, "encodeToCommandBuffer:", commands => Id; ());
+        Some(upscaler.output.id())
     }
 }
 
@@ -11470,19 +11676,36 @@ unsafe extern "win64" fn swap_chain_get_device(
 unsafe fn setup_layer(chain: &SwapChain, desc: &SwapChainDesc) -> Option<Id> {
     let layer = window_layer(desc.OutputWindow)?;
     let pixel = layer_pixel(desc.BufferDesc.Format);
-    let (width, height) = (desc.BufferDesc.Width, desc.BufferDesc.Height);
+    let back = (desc.BufferDesc.Width, desc.BufferDesc.Height);
+    // A back buffer smaller than the layer is shown at the layer's size,
+    // which MetalFX scales it up to.
+    let upscale = desc.SampleCount <= 1 && can_upscale(chain.device.gpu.device);
+    let (width, height) = drawable_size(back, layer_size(layer).filter(|_| upscale));
     let mut setup = lock(&chain.layer);
     if setup.0 != layer as usize {
         msg!(layer, "setDevice:", chain.device.gpu.device => Id; ());
         msg!(layer, "setFramebufferOnly:", true => bool; ());
     }
     if *setup != (layer as usize, pixel, width, height) {
-        crate::log!("d3d11: the swap chain shows {width} by {height}");
+        crate::log!(
+            "d3d11: the swap chain shows {} by {} at {width} by {height}",
+            back.0,
+            back.1
+        );
         msg!(layer, "setPixelFormat:", pixel => u64; ());
         msg!(layer, "setDrawableSize:", CGSize { width: width as f64, height: height as f64 } => CGSize; ());
         *setup = (layer as usize, pixel, width, height);
     }
     Some(layer)
+}
+
+/// The size of a swap chain's drawables: its back buffer's, or the
+/// layer's size in pixels if that's larger in both directions.
+pub fn drawable_size(back: (u32, u32), layer: Option<(u32, u32)>) -> (u32, u32) {
+    match layer {
+        Some(layer) if layer.0 > back.0 && layer.1 > back.1 => layer,
+        _ => back,
+    }
 }
 
 unsafe extern "win64" fn swap_chain_present(this: *mut SwapChain, sync: u32, flags: u32) -> i32 {

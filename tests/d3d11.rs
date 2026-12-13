@@ -2296,6 +2296,57 @@ fn each_swap_chain_counts_its_own_frame_rate() {
 }
 
 #[test]
+fn small_back_buffers_are_scaled_up_to_the_layer() {
+    // A back buffer smaller than the layer is drawn at the layer's size.
+    assert_eq!(
+        drawable_size((2016, 1310), Some((3024, 1964))),
+        (3024, 1964)
+    );
+    // One the same size or larger, or with no layer, keeps its own.
+    assert_eq!(
+        drawable_size((3024, 1964), Some((3024, 1964))),
+        (3024, 1964)
+    );
+    assert_eq!(
+        drawable_size((3024, 1964), Some((2704, 1756))),
+        (3024, 1964)
+    );
+    assert_eq!(drawable_size((1280, 720), None), (1280, 720));
+    // So does one that's only smaller one way.
+    assert_eq!(
+        drawable_size((3000, 1000), Some((2704, 1756))),
+        (3000, 1000)
+    );
+}
+
+#[test]
+fn gpu_times_add_up_each_frame() {
+    let mut times = GpuTimes::default();
+    // Frame n takes 1 ms in each of its two command buffers, except one slow
+    // frame of 20 ms. Each frame starts 50 ms after the last.
+    for frame in 0..600u64 {
+        let end = frame * 2 + 1;
+        let at = frame as f64 * 0.05;
+        times.frame_ends(end);
+        times.ran(at, at + 0.001);
+        assert_eq!(times.done(end - 1), None);
+        let last = if frame == 7 { 0.019 } else { 0.001 };
+        // The second overlaps the first by half a millisecond, which counts
+        // once.
+        times.ran(at + 0.0005, at + 0.001 + last);
+        let summary = times.done(end);
+        if frame < 599 {
+            assert_eq!(summary, None);
+        } else {
+            let (average, slowest) = summary.unwrap();
+            assert!((average - (599.0 * 2.0 + 20.0) / 600.0).abs() < 1e-6);
+            // The slowest 6 frames: the slow one and five of 2 ms.
+            assert!((slowest - 30.0 / 6.0).abs() < 1e-6);
+        }
+    }
+}
+
+#[test]
 fn structured_buffers_have_sizes_counters_and_offsets() {
     let gfx = Gfx::new();
     unsafe {
@@ -2454,6 +2505,72 @@ fn geometry_shaders_draw_what_they_emit() {
 /// A geometry shader's indexed draw reads its indices on the CPU, so it
 /// waits for the GPU to write them, but only for that: once they're
 /// written, other GPU work doesn't hold up its draws.
+#[test]
+fn geometry_draws_in_a_pass_read_vertices_as_they_were_then() {
+    let gfx = Gfx::new();
+    unsafe {
+        let (texture, rtv) = gfx.target(8, 8, RGBA8);
+        call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &rtv => *const P, null_mut::<c_void>() => P; ());
+        gfx.viewport(gfx.context, 8, 8);
+        let whole = quad(-1.0, 1.0, 1.0, -1.0, 0.5, [0.0, 0.0, 1.0, 1.0]);
+        let mut objects = gfx.geometry_with(gfx.context, &whole, &staged_vertex_shader());
+        let gs = gfx.shader(
+            DEV_CREATE_GEOMETRY_SHADER,
+            first_triangle_in_red().as_bytes(),
+        );
+        let ps = gfx.shader(DEV_CREATE_PIXEL_SHADER, &color_shader());
+        call!(gfx.context, CTX_PS_SET_SHADER, ps => P, null::<P>() => *const P, 0u32 => u32; ());
+        let set_gs = |gs: P| call!(gfx.context, CTX_GS_SET_SHADER, gs => P, null::<P>() => *const P, 0u32 => u32; ());
+        // Blue all over, the geometry shader's red triangle on top, then
+        // blue again over the right half, all in one pass.
+        let right = gfx.buffer(
+            bytes_of(&quad(0.0, 1.0, 1.0, -1.0, 0.5, [0.0, 0.0, 1.0, 1.0])),
+            BIND_VERTEX_BUFFER,
+            USAGE_DEFAULT,
+            0,
+        );
+        let stride = size_of::<Vertex>() as u32;
+        let offset = 0u32;
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        set_gs(gs);
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        set_gs(null_mut());
+        call!(gfx.context, CTX_IA_SET_VERTEX_BUFFERS, 0u32 => u32, 1u32 => u32, &right => *const P, &stride => *const u32, &offset => *const u32; ());
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        let pixels = gfx.read(texture, 8, 8, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 8, 1, 1), [255, 0, 0, 255], "the triangle");
+        assert_eq!(pixel(&pixels, 8, 6, 1), [0, 0, 255, 255], "drawn over it");
+        assert_eq!(pixel(&pixels, 8, 1, 6), [0, 0, 255, 255], "drawn before it");
+
+        // The GPU writes the vertices just before a geometry draw, which
+        // then reads what it wrote.
+        call!(gfx.context, CTX_CLEAR_RENDER_TARGET_VIEW, rtv => P, &[0.0f32; 4] => *const [f32; 4]; ());
+        let offscreen = vec![
+            Vertex {
+                position: [9.0, 9.0, 0.5, 1.0],
+                color: [0.0; 4],
+            };
+            6
+        ];
+        let vb = gfx.buffer(bytes_of(&offscreen), BIND_VERTEX_BUFFER, USAGE_DEFAULT, 0);
+        let source = gfx.buffer(bytes_of(&whole), 0, USAGE_DEFAULT, 0);
+        // The right half first, so a pass is open.
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        call!(gfx.context, CTX_COPY_RESOURCE, vb => P, source => P; ());
+        call!(gfx.context, CTX_IA_SET_VERTEX_BUFFERS, 0u32 => u32, 1u32 => u32, &vb => *const P, &stride => *const u32, &offset => *const u32; ());
+        set_gs(gs);
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        set_gs(null_mut());
+        let pixels = gfx.read(texture, 8, 8, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 8, 1, 1), [255, 0, 0, 255]);
+        assert_eq!(pixel(&pixels, 8, 1, 6), [0, 0, 0, 0]);
+        objects.extend([texture, rtv, gs, ps, right, vb, source]);
+        for object in objects {
+            release(object);
+        }
+    }
+}
+
 #[test]
 fn geometry_draws_wait_only_for_writes_to_their_indices() {
     let gfx = Gfx::new();
