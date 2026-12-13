@@ -6,7 +6,8 @@ use std::io::{self, IsTerminal, Write};
 use std::process::{self, ExitCode};
 
 use just_on_mac::{
-    Paths, Result, ask_for_approval, check_mac, install, launcher, mac, ready_message, start_game,
+    Paths, Result, ask_for_approval, check_mac, frames, install, launcher, mac, ready_message,
+    start_game,
 };
 
 /// The licenses for all the code in this program. They're built in because
@@ -21,6 +22,19 @@ fn main() -> ExitCode {
         // threads yet.
         return match unsafe { launcher::run_windows_program(&args) } {
             Ok(code) => process::exit(code),
+            Err(error) => {
+                eprintln!("justOnMac: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if env::args().nth(1).as_deref() == Some("--frames") {
+        let args: Vec<String> = env::args().skip(2).collect();
+        return match frame_stats(&args) {
+            Ok(text) => {
+                println!("{text}");
+                ExitCode::SUCCESS
+            }
             Err(error) => {
                 eprintln!("justOnMac: {error}");
                 ExitCode::FAILURE
@@ -57,6 +71,33 @@ fn main() -> ExitCode {
         window::run(use_window);
     }
     use_terminal()
+}
+
+/// Prints the frame rates in a frame log that JUSTONMAC_FRAMES wrote:
+/// `--frames <file> [--skip <seconds>] [--length <seconds>]`.
+fn frame_stats(args: &[String]) -> Result<String> {
+    let usage = "use --frames <file> [--skip <seconds>] [--length <seconds>]";
+    let mut file = None;
+    let (mut skip, mut length) = (0.0, None);
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let mut seconds = || -> Result<f64> {
+            args.next()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| usage.to_string())
+        };
+        match arg.as_str() {
+            "--skip" => skip = seconds()?,
+            "--length" => length = Some(seconds()?),
+            _ if file.is_none() => file = Some(arg),
+            _ => return Err(usage.into()),
+        }
+    }
+    let file = file.ok_or(usage)?;
+    let text = std::fs::read_to_string(file).map_err(|e| format!("can't read {file}: {e}"))?;
+    let frames = frames::read(&text);
+    let stats = frames::stats(&frames, skip, length).ok_or("the log has no frames in that time")?;
+    Ok(stats.to_string())
 }
 
 fn use_terminal() -> ExitCode {

@@ -1,0 +1,130 @@
+#!/bin/bash
+# Measures Just Cause 3's frame rate in real gameplay, the same way each time.
+#
+#   tools/fps.sh <drive_c> [seconds] [name]
+#
+# Starts the game with C: at <drive_c>, which needs a save in it, as the
+# game's own C: drive has. It presses Return until the main menu shows,
+# which closes the offline message, then Return again for CONTINUE, and
+# waits for the save to load. Then it logs frames for [seconds] (default
+# 60), turning the camera slowly so the game draws new things, quits the
+# game, and prints the average frame rate and the 1% low. Leave the Mac
+# alone while it runs: the key presses and mouse moves go to whatever app
+# is in front.
+#
+# What it makes goes in run/fps/<name>/ (default: the time): the frame log
+# (see program/code/frames.rs), the game's log, and screenshots.
+#
+# Settings, from the environment:
+#   JUSTONMAC_BIN   the program to run (default: the Intel release build)
+#   FPS_LOAD        seconds from CONTINUE to measuring (30)
+#   FPS_TURN        how far the camera turns each frame, 0 to stand still (3)
+#   FPS_LOCK        a folder that only one game at a time may hold
+#                   (/private/tmp/justonmac-game.lock)
+#
+# Never use the game's own C: drive: it holds your saves.
+set -euo pipefail
+# The braces make bash read the whole script before it runs, so editing
+# it while a run waits doesn't break that run.
+{
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+drive_c="${1:?use tools/fps.sh <drive_c> [seconds] [name]}"
+seconds="${2:-60}"
+name="${3:-$(date +%Y-%m-%d_%H.%M.%S)}"
+bin="${JUSTONMAC_BIN:-$ROOT/program/target/x86_64-apple-darwin/release/just-on-mac}"
+load="${FPS_LOAD:-30}"
+turn="${FPS_TURN:-3}"
+lock="${FPS_LOCK:-/private/tmp/justonmac-game.lock}"
+game="$HOME/Library/Application Support/Steam/steamapps/common/Just Cause 3"
+out="$ROOT/run/fps/$name"
+
+[[ -x "$bin" ]] || { echo "no program at $bin; build it first" >&2; exit 1; }
+[[ -d "$drive_c" ]] || { echo "no C: drive at $drive_c" >&2; exit 1; }
+mkdir -p "$out"
+frames="$out/frames.csv"
+
+# Presses a key, by its Mac key code, as a real keyboard would.
+press() {
+  osascript -l JavaScript -e "ObjC.import('CoreGraphics');
+    \$.CGEventPost(0, \$.CGEventCreateKeyboardEvent(null, $1, true)); delay(0.12);
+    \$.CGEventPost(0, \$.CGEventCreateKeyboardEvent(null, $1, false));" > /dev/null
+}
+
+# Moves the mouse right by $1 points a frame for $2 seconds, which turns
+# the game's camera.
+turn_camera() {
+  osascript -l JavaScript -e "ObjC.import('CoreGraphics');
+    var end = Date.now() + $2 * 1000;
+    while (Date.now() < end) {
+      var e = \$.CGEventCreateMouseEvent(null, 5, \$.CGPointMake(700, 500), 0);
+      \$.CGEventSetIntegerValueField(e, 4, $1);
+      \$.CGEventPost(0, e);
+      delay(0.016);
+    }" > /dev/null
+}
+
+# The time in the frame log's last line, in seconds.
+log_time() {
+  tail -n 1 "$frames" 2> /dev/null | cut -d, -f1
+}
+
+# The draws in the frame log's last line. The splash screen and the
+# offline message draw a few, the main menu over a thousand.
+log_draws() {
+  local draws
+  draws="$(tail -n 1 "$frames" 2> /dev/null | cut -d, -f4)"
+  [[ "$draws" =~ ^[0-9]+$ ]] && echo "$draws" || echo 0
+}
+
+until mkdir "$lock" 2> /dev/null; do
+  echo "waiting for another game to finish ($lock)"
+  sleep 15
+done
+pid=""
+finish() {
+  [[ -n "$pid" ]] && kill "$pid" 2> /dev/null && wait "$pid" 2> /dev/null || true
+  rmdir "$lock" 2> /dev/null || true
+}
+trap finish EXIT
+
+cd "$game"
+JUSTONMAC_LOG=1 SteamAppId=225540 JUSTONMAC_DRIVE_C="$drive_c" JUSTONMAC_FRAMES="$frames" \
+  "$bin" --windows "$game/JustCause3.exe" > "$out/game.log" 2>&1 &
+pid=$!
+
+echo "waiting for the first frame"
+until [[ -n "$(log_time)" && "$(log_time)" != seconds* ]]; do
+  kill -0 "$pid" 2> /dev/null || { echo "the game stopped; see $out/game.log" >&2; exit 1; }
+  sleep 1
+done
+echo "waiting for the main menu"
+tries=0
+until (($(log_draws) > 500)); do
+  kill -0 "$pid" 2> /dev/null || { echo "the game stopped; see $out/game.log" >&2; exit 1; }
+  ((++tries < 30)) || { echo "the main menu didn't show" >&2; exit 1; }
+  sleep 6
+  press 36 # Return closes the offline message once it shows.
+done
+sleep 8
+screencapture -x "$out/menu.png"
+press 36 # Return chooses CONTINUE.
+echo "loading the save"
+sleep "$load"
+start="$(log_time)"
+screencapture -x "$out/start.png"
+echo "measuring for $seconds seconds"
+if [[ "$turn" != 0 ]]; then
+  turn_camera "$turn" "$seconds"
+else
+  sleep "$seconds"
+fi
+screencapture -x "$out/end.png"
+kill "$pid" 2> /dev/null || true
+wait "$pid" 2> /dev/null || true
+pid=""
+
+"$bin" --frames "$frames" --skip "$start" --length "$seconds" | tee "$out/stats.txt"
+echo "saved in $out"
+exit
+}

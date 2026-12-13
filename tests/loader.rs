@@ -17,8 +17,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{env, fs, process};
 
 use just_on_mac::launcher::{
-    Request, app_id, bring_old_saves, check_program, date_and_time, game_data, lock_game, request,
-    steam_library, windows_drive_c,
+    Request, app_id, bring_old_saves, check_program, date_and_time, first_settings, game_data,
+    lock_game, request, steam_library, windows_drive_c,
 };
 
 fn env(items: &[(&str, &str)]) -> BTreeMap<OsString, OsString> {
@@ -408,6 +408,21 @@ fn copies_old_settings_only_if_ours_has_none() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn a_new_game_starts_at_the_size_it_is_given() {
+    let home = Folder::new();
+    let drive_c = home.0.join("justonmac/drive_c");
+    let settings = drive_c.join(SAVES).join("0/settings.json");
+    assert!(first_settings(&drive_c, (1512, 982)).unwrap());
+    let text = read(&settings);
+    assert!(text.contains("\"DisplayFullscreenWidth\": 1512"), "{text}");
+    assert!(text.contains("\"DisplayFullscreenHeight\": 982"), "{text}");
+    // Settings the game has, or Bridgeplay's, stay as they are.
+    put(&settings, "the player's settings");
+    assert!(!first_settings(&drive_c, (1512, 982)).unwrap());
+    assert_eq!(read(&settings), "the player's settings");
 }
 
 #[test]

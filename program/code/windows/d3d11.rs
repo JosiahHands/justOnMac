@@ -90,6 +90,25 @@ pub fn set_layer_provider(provider: LayerProvider) {
         .unwrap_or_else(PoisonError::into_inner) = Some(provider);
 }
 
+/// Whether a window, by its HWND, covers the screen. user32.rs sets this.
+pub type FullScreenCheck = fn(hwnd: usize) -> bool;
+
+static FULL_SCREEN_CHECK: RwLock<Option<FullScreenCheck>> = RwLock::new(None);
+
+/// Tells swap chains how to know whether their windows are full screen.
+pub fn set_full_screen_check(check: FullScreenCheck) {
+    *FULL_SCREEN_CHECK
+        .write()
+        .unwrap_or_else(PoisonError::into_inner) = Some(check);
+}
+
+fn is_full_screen(hwnd: usize) -> bool {
+    let check = *FULL_SCREEN_CHECK
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
+    check.is_some_and(|check| check(hwnd))
+}
+
 /// What a swap chain asks of its window, as DXGI does on Windows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowTarget {
@@ -134,6 +153,24 @@ const ALLOW_MODE_SWITCH: u32 = 2;
 fn full_screen(desc: &SwapChainDesc, width: u32, height: u32) -> WindowTarget {
     let switch = desc.Flags & ALLOW_MODE_SWITCH != 0 && width != 0 && height != 0;
     WindowTarget::FullScreen(switch.then_some((width, height)))
+}
+
+/// Gives the display modes DXGI's output lists, as (width, height, refresh
+/// rate), smallest first, and the mode the display has now. user32.rs sets
+/// this, so DXGI and user32 agree.
+pub type ModeProvider = fn() -> (Vec<(u32, u32, u32)>, (u32, u32, u32));
+
+static MODE_PROVIDER: RwLock<Option<ModeProvider>> = RwLock::new(None);
+
+/// Tells DXGI's output which display modes there are.
+pub fn set_mode_provider(provider: ModeProvider) {
+    *MODE_PROVIDER
+        .write()
+        .unwrap_or_else(PoisonError::into_inner) = Some(provider);
+}
+
+fn mode_provider() -> Option<ModeProvider> {
+    *MODE_PROVIDER.read().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Turns the game's DXBC into Metal Shading Language.
@@ -315,6 +352,9 @@ unsafe extern "C" {
 }
 
 #[link(name = "QuartzCore", kind = "framework")]
+unsafe extern "C" {}
+
+#[link(name = "MetalFX", kind = "framework")]
 unsafe extern "C" {}
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -530,6 +570,65 @@ fn hash_bytes<T: Copy>(value: &T) -> u64 {
     let bytes =
         unsafe { std::slice::from_raw_parts((value as *const T).cast::<u8>(), size_of::<T>()) };
     hash_of(bytes)
+}
+
+/// Draws and dispatches since the last Present, for the frame log.
+static FRAME_DRAWS: AtomicU32 = AtomicU32::new(0);
+/// Metal encoders begun since the last Present: render passes, blits and
+/// compute passes, then staged draws, for the frame log and JUSTONMAC_LOG.
+static FRAME_ENCODERS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+const COUNT_RENDER: usize = 0;
+const COUNT_BLIT: usize = 1;
+const COUNT_COMPUTE: usize = 2;
+const COUNT_STAGED: usize = 3;
+
+fn count(what: usize) {
+    FRAME_ENCODERS[what].fetch_add(1, Relaxed);
+}
+
+/// Render passes since the last Present that draw into the same targets as
+/// the pass before them, which something else ended, then how many of them
+/// each [`Broke`] ended, for JUSTONMAC_LOG.
+static FRAME_AGAIN: [AtomicU32; 6] = [const { AtomicU32::new(0) }; 6];
+
+/// What ended a render pass that a later one carries on.
+#[derive(Clone, Copy)]
+enum Broke {
+    Blit = 1,
+    Compute = 2,
+    Clear = 4,
+    /// A pass of its own, such as a resolve.
+    Other = 8,
+    /// Sending the command buffer.
+    Flush = 16,
+}
+
+/// Time the game's threads waited for shaders and pipelines to compile
+/// since the last Present, in nanoseconds.
+static FRAME_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Runs `work`, counting its time as waiting for a compile.
+fn compile_wait<T>(work: impl FnOnce() -> T) -> T {
+    let start = Instant::now();
+    let result = work();
+    FRAME_WAIT_NS.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+    result
+}
+
+/// The frame log that JUSTONMAC_FRAMES names. See frames.rs.
+fn frame_log() -> Option<&'static Mutex<crate::frames::FrameLog>> {
+    static LOG: OnceLock<Option<Mutex<crate::frames::FrameLog>>> = OnceLock::new();
+    LOG.get_or_init(|| {
+        let path = std::env::var_os("JUSTONMAC_FRAMES").filter(|p| !p.is_empty())?;
+        match crate::frames::FrameLog::create(Path::new(&path)) {
+            Ok(log) => Some(Mutex::new(log)),
+            Err(error) => {
+                crate::log!("d3d11: can't write the frame log: {error}");
+                None
+            }
+        }
+    })
+    .as_ref()
 }
 
 fn now_ns() -> u64 {
@@ -1566,8 +1665,9 @@ struct Gpu {
     compute_pipelines: Mutex<HashMap<u64, Option<Mtl>>>,
     depth_states: Mutex<HashMap<(u64, u32), Mtl>>,
     dummies: Mutex<HashMap<(u64, u8), Mtl>>,
+    buffer_pool: Mutex<BufferPool>,
     default_sampler: Mtl,
-    present: Mutex<HashMap<u64, Mtl>>,
+    present: Mutex<HashMap<(u64, bool), Mtl>>,
     present_sampler: Mtl,
     /// The kernel that packs depth and stencil as Direct3D lays them out.
     pack_depth: OnceLock<Option<Mtl>>,
@@ -1622,11 +1722,19 @@ impl Gpu {
             compute_pipelines: Mutex::default(),
             depth_states: Mutex::default(),
             dummies: Mutex::default(),
+            buffer_pool: Mutex::default(),
             default_sampler: sampler(false)?,
             present: Mutex::default(),
             present_sampler: sampler(true)?,
             pack_depth: OnceLock::new(),
         }))
+    }
+
+    /// Shared memory of `size` bytes that a released buffer had, if the GPU
+    /// is done with it. It holds what that buffer last had.
+    fn reuse_buffer(&self, size: usize) -> Option<Mtl> {
+        let completed = self.completed.load(Relaxed);
+        lock(&self.buffer_pool).take(size, completed)
     }
 
     unsafe fn new_buffer(&self, size: usize) -> Option<Mtl> {
@@ -1641,12 +1749,6 @@ impl Gpu {
         Mtl::owned(
             msg!(self.device, "newBufferWithLength:options:", size.max(16) => usize, MTL_RESOURCE_PRIVATE => u64),
         )
-    }
-
-    unsafe fn buffer_with(&self, data: &[u8]) -> Option<Mtl> {
-        let buffer = self.new_buffer(data.len())?;
-        ptr::copy_nonoverlapping(data.as_ptr(), buffer_contents(buffer.id()), data.len());
-        Some(buffer)
     }
 
     /// Runs `work` in a command buffer of its own, which the GPU runs before
@@ -1746,7 +1848,7 @@ impl Gpu {
     /// Starts compiling a shader on a background thread, once per shader.
     /// Metal takes about a tenth of a second for each of the game's, and it
     /// makes over a thousand while it loads, so its thread mustn't wait.
-    fn compile(&self, bytecode: &[u8], want: Stage) -> Arc<Pending> {
+    fn compile(self: &Arc<Self>, bytecode: &[u8], want: Stage) -> Arc<Pending> {
         let key = hash_of(bytecode);
         let mut libraries = lock(&self.libraries);
         if let Some(pending) = libraries.get(&key) {
@@ -1762,6 +1864,7 @@ impl Gpu {
         libraries.insert(key, pending.clone());
         drop(libraries);
         compile_later(pending.clone());
+        queue_prebuilds(self, key);
         pending
     }
 
@@ -1837,9 +1940,11 @@ impl Gpu {
     }
 
     /// The pipeline that copies a back buffer into a window's drawable.
-    unsafe fn present_pipeline(&self, pixel: u64) -> Option<Id> {
+    /// The pipeline that draws a back buffer into a drawable of this pixel
+    /// format, sharpening it if `sharpen`.
+    unsafe fn present_pipeline(&self, pixel: u64, sharpen: bool) -> Option<Id> {
         let mut pipelines = lock(&self.present);
-        if let Some(pipeline) = pipelines.get(&pixel) {
+        if let Some(pipeline) = pipelines.get(&(pixel, sharpen)) {
             return Some(pipeline.id());
         }
         let pipeline = autoreleasepool(|| {
@@ -1851,7 +1956,7 @@ impl Gpu {
                 msg!(library.id(), "newFunctionWithName:", crate::objc::string("present_vertex") => Id),
             )?;
             let fragment = Mtl::owned(
-                msg!(library.id(), "newFunctionWithName:", crate::objc::string("present_fragment") => Id),
+                msg!(library.id(), "newFunctionWithName:", crate::objc::string(if sharpen { "present_sharpen" } else { "present_fragment" }) => Id),
             )?;
             let desc = msg!(msg!(class!("MTLRenderPipelineDescriptor"), "alloc"), "init");
             msg!(desc, "setVertexFunction:", vertex.id() => Id; ());
@@ -1870,12 +1975,13 @@ impl Gpu {
             Mtl::owned(state)
         })?;
         let id = pipeline.id();
-        pipelines.insert(pixel, pipeline);
+        pipelines.insert((pixel, sharpen), pipeline);
         Some(id)
     }
 }
 
-const PRESENT_SHADER: &str = r#"
+/// Draws a back buffer into a drawable, and sharpens it after MetalFX.
+pub const PRESENT_SHADER: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 struct Corner { float4 position [[position]]; float2 uv; };
@@ -1889,6 +1995,27 @@ vertex Corner present_vertex(uint id [[vertex_id]]) {
 fragment float4 present_fragment(Corner corner [[stage_in]], texture2d<float> image [[texture(0)]],
                                  sampler linear [[sampler(0)]]) {
     return float4(image.sample(linear, corner.uv).rgb, 1);
+}
+static float3 texel(texture2d<float> image, int2 at) {
+    int2 last = int2(image.get_width(), image.get_height()) - 1;
+    return image.read(uint2(clamp(at, int2(0), last))).rgb;
+}
+// Contrast-adaptive sharpening, after AMD's FidelityFX CAS: each pixel
+// moves away from its four neighbours, less where they already differ a
+// lot, so edges don't ring. The image has the drawable's size.
+fragment float4 present_sharpen(Corner corner [[stage_in]], texture2d<float> image [[texture(0)]],
+                                constant float& sharpness [[buffer(0)]]) {
+    int2 at = int2(corner.position.xy);
+    float3 c = texel(image, at);
+    float3 n = texel(image, at + int2(0, -1));
+    float3 s = texel(image, at + int2(0, 1));
+    float3 w = texel(image, at + int2(-1, 0));
+    float3 e = texel(image, at + int2(1, 0));
+    float3 lo = min(c, min(min(n, s), min(w, e)));
+    float3 hi = max(c, max(max(n, s), max(w, e)));
+    float3 amount = sqrt(saturate(min(lo, 1.0f - hi) / max(hi, 1e-5f)));
+    float3 weight = amount * -mix(0.125f, 0.2f, sharpness);
+    return float4(saturate((c + (n + s + w + e) * weight) / (1.0f + 4.0f * weight)), 1);
 }
 "#;
 
@@ -2079,6 +2206,9 @@ struct Compiled {
     /// `buffer_entry` for vertex shaders, `draw_entry` for geometry shaders.
     extra: Option<Mtl>,
     uses: Uses,
+    /// Whether it writes SV_RenderTargetArrayIndex, which pipelines need
+    /// to know. Looking through the MSL for each draw costs too much.
+    picks_layer: bool,
     shader: Translated,
 }
 
@@ -2128,20 +2258,22 @@ impl Pending {
         if let Some(done) = self.done.get() {
             return done.clone();
         }
-        let mut job = lock(&self.job);
-        if let Some(work) = job.take() {
-            drop(job);
-            return self.run(work);
-        }
-        loop {
-            if let Some(done) = self.done.get() {
-                return done.clone();
+        compile_wait(|| {
+            let mut job = lock(&self.job);
+            if let Some(work) = job.take() {
+                drop(job);
+                return self.run(work);
             }
-            job = self
-                .finished
-                .wait(job)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
+            loop {
+                if let Some(done) = self.done.get() {
+                    return done.clone();
+                }
+                job = self
+                    .finished
+                    .wait(job)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        })
     }
 
     /// Compiles it, unless someone else already started.
@@ -2167,14 +2299,16 @@ impl Pending {
     }
 }
 
-/// Shaders waiting for a background thread.
-static COMPILE_QUEUE: Mutex<VecDeque<Arc<Pending>>> = Mutex::new(VecDeque::new());
+/// Work waiting for a background thread: shaders, then pipelines that
+/// earlier starts made (see `prebuild`), which wait for shaders.
+static COMPILE_QUEUE: Mutex<(VecDeque<Arc<Pending>>, VecDeque<Prebuild>)> =
+    Mutex::new((VecDeque::new(), VecDeque::new()));
 static COMPILE_READY: Condvar = Condvar::new();
 
-/// Hands a shader to the background threads, starting them the first time.
-fn compile_later(pending: Arc<Pending>) {
+/// Starts the background threads the first time. Returns how many there are.
+fn compile_threads() -> usize {
     static THREADS: OnceLock<usize> = OnceLock::new();
-    let threads = *THREADS.get_or_init(|| {
+    *THREADS.get_or_init(|| {
         // Metal compiles in its own process, and these threads mostly wait
         // for it, so leave a core or two for the game.
         let wanted = std::thread::available_parallelism()
@@ -2189,29 +2323,43 @@ fn compile_later(pending: Arc<Pending>) {
                     .is_ok()
             })
             .count()
-    });
-    if threads == 0 {
+    })
+}
+
+/// Hands a shader to the background threads, starting them the first time.
+fn compile_later(pending: Arc<Pending>) {
+    if compile_threads() == 0 {
         pending.start();
         return;
     }
-    lock(&COMPILE_QUEUE).push_back(pending);
+    lock(&COMPILE_QUEUE).0.push_back(pending);
     COMPILE_READY.notify_one();
 }
 
 fn compile_thread() {
     loop {
-        let next = {
+        let (shader, pipeline) = {
             let mut queue = lock(&COMPILE_QUEUE);
             loop {
-                if let Some(next) = queue.pop_front() {
-                    break next;
+                if let Some(next) = queue.0.pop_front() {
+                    break (Some(next), None);
+                }
+                if let Some(next) = queue.1.pop_front() {
+                    break (None, Some(next));
                 }
                 queue = COMPILE_READY
                     .wait(queue)
                     .unwrap_or_else(PoisonError::into_inner);
             }
         };
-        next.start();
+        if let Some(shader) = shader {
+            shader.start();
+        }
+        if let Some(pipeline) = pipeline {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                autoreleasepool(|| prebuild(pipeline))
+            }));
+        }
     }
 }
 
@@ -2299,8 +2447,292 @@ unsafe fn build(device: Id, key: u64, shader: Translated) -> Option<Arc<Compiled
         function,
         extra,
         uses,
+        picks_layer: shader.msl.contains("[[render_target_array_index]]"),
         shader,
     }))
+}
+
+// ---- The disk cache of pipelines ----
+//
+// Metal makes a pipeline for each mix of shaders and states the game draws
+// with, and the draw that needs a new one waits for it, which can drop a
+// frame. So each pipeline made is noted in a file next to the translations,
+// in Direct3D's terms, and on later starts a background thread makes it
+// again as soon as the game has made its shaders, before a draw needs it.
+// Metal keeps what it compiled, so that's quick.
+
+const PIPE_MAGIC: &[u8; 8] = b"JOMPIP01";
+
+/// What a pipeline is made from.
+struct Prebuild {
+    gpu: Arc<Gpu>,
+    key: PipeKey,
+    elements: Option<Vec<Element>>,
+    blend: BlendDesc,
+}
+
+#[derive(Default)]
+struct PipeCache {
+    /// Pipelines from the file not made yet: key, layout and blend.
+    waiting: Vec<Option<(PipeKey, Option<Vec<Element>>, BlendDesc)>>,
+    /// Which of those use each shader.
+    by_shader: HashMap<u64, Vec<usize>>,
+    /// Every pipeline in the file.
+    known: HashSet<PipeKey>,
+    file: Option<fs::File>,
+}
+
+/// The pipeline cache, read from its file the first time.
+fn pipe_cache() -> &'static Mutex<PipeCache> {
+    static CACHE: OnceLock<Mutex<PipeCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(read_pipe_cache().unwrap_or_default()))
+}
+
+fn read_pipe_cache() -> Option<PipeCache> {
+    use std::io::Write;
+    let base = shader_cache()?;
+    fs::create_dir_all(&base).ok()?;
+    let path = base.join("pipelines");
+    let data = fs::read(&path).unwrap_or_default();
+    let mut cache = PipeCache::default();
+    let mut good = 0;
+    if let Some(records) = data.strip_prefix(PIPE_MAGIC) {
+        let mut reader = Reader(records);
+        good = PIPE_MAGIC.len();
+        while !reader.0.is_empty() {
+            let before = reader.0.len();
+            let Some((key, elements, blend)) = decode_pipeline(&mut reader) else {
+                break;
+            };
+            good += before - reader.0.len();
+            if !cache.known.insert(key.clone()) {
+                continue;
+            }
+            let at = cache.waiting.len();
+            for shader in [key.vs, key.hs, key.ps].into_iter().filter(|&k| k != 0) {
+                cache.by_shader.entry(shader).or_default().push(at);
+            }
+            cache.waiting.push(Some((key, elements, blend)));
+        }
+    }
+    // Start again if it's from another version, and drop a damaged end.
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .ok()?;
+    if good == 0 {
+        file.set_len(0).ok()?;
+        file.write_all(PIPE_MAGIC).ok()?;
+    } else if good < data.len() {
+        file.set_len(good as u64).ok()?;
+    }
+    use std::io::Seek;
+    file.seek(std::io::SeekFrom::End(0)).ok()?;
+    cache.file = Some(file);
+    crate::log!(
+        "d3d11: {} pipelines from earlier starts to make again",
+        cache.waiting.len()
+    );
+    Some(cache)
+}
+
+/// Notes a pipeline a draw made, for later starts.
+fn note_pipeline(key: &PipeKey, elements: Option<&[Element]>, blend: &BlendDesc) {
+    use std::io::Write;
+    let mut cache = lock(pipe_cache());
+    if !cache.known.insert(key.clone()) {
+        return;
+    }
+    let mut data = Vec::new();
+    encode_pipeline(&mut data, key, elements, blend);
+    if let Some(file) = &mut cache.file
+        && file.write_all(&data).is_err()
+    {
+        log_once("can't write the pipeline cache");
+        cache.file = None;
+    }
+}
+
+/// Queues the cached pipelines that `shader` lets the background threads
+/// make now that the game has made it, as the others they need exist.
+fn queue_prebuilds(gpu: &Arc<Gpu>, shader: u64) {
+    if compile_threads() == 0 {
+        return;
+    }
+    let mut cache = lock(pipe_cache());
+    let Some(list) = cache.by_shader.get(&shader).cloned() else {
+        return;
+    };
+    let libraries = lock(&gpu.libraries);
+    let mut ready = Vec::new();
+    for at in list {
+        let Some(Some((key, ..))) = cache.waiting.get(at) else {
+            continue;
+        };
+        let made = [key.vs, key.hs, key.ps]
+            .iter()
+            .all(|k| *k == 0 || libraries.contains_key(k));
+        if made && let Some((key, elements, blend)) = cache.waiting[at].take() {
+            ready.push(Prebuild {
+                gpu: gpu.clone(),
+                key,
+                elements,
+                blend,
+            });
+        }
+    }
+    drop(libraries);
+    drop(cache);
+    if !ready.is_empty() {
+        lock(&COMPILE_QUEUE).1.extend(ready);
+        COMPILE_READY.notify_all();
+    }
+}
+
+/// Makes a pipeline from the cache, unless a draw already has.
+unsafe fn prebuild(work: Prebuild) {
+    let Prebuild {
+        gpu,
+        key,
+        elements,
+        blend,
+    } = work;
+    if lock(&gpu.pipelines).contains_key(&key) {
+        return;
+    }
+    let shader = |k: u64| -> Option<Option<Arc<Compiled>>> {
+        if k == 0 {
+            return Some(None);
+        }
+        let pending = lock(&gpu.libraries).get(&k).cloned()?;
+        pending.get().map(Some)
+    };
+    let (Some(Some(vs)), Some(hs), Some(ps)) = (shader(key.vs), shader(key.hs), shader(key.ps))
+    else {
+        return;
+    };
+    let tessellation = hs.as_ref().and_then(|hs| hs.shader.tessellation.as_ref());
+    let pipe = make_pipeline(
+        &gpu,
+        &key,
+        &vs,
+        tessellation,
+        ps.as_ref(),
+        elements.as_deref(),
+        &blend,
+    )
+    .map(Arc::new);
+    lock(&gpu.pipelines).entry(key).or_insert(pipe);
+}
+
+fn encode_pipeline(
+    out: &mut Vec<u8>,
+    key: &PipeKey,
+    elements: Option<&[Element]>,
+    blend: &BlendDesc,
+) {
+    out.push(key.mode);
+    for value in [key.vs, key.hs, key.ps, key.layout, key.blend, key.depth] {
+        out.extend(value.to_le_bytes());
+    }
+    for &stride in &key.strides {
+        put_u32(out, stride);
+    }
+    for &color in &key.colors {
+        out.extend(color.to_le_bytes());
+    }
+    put_u32(out, key.samples);
+    out.push(key.topology_class);
+    put_option(out, elements.as_ref(), |out, elements| {
+        put_u32(out, elements.len() as u32);
+        for e in *elements {
+            put_str(out, &e.semantic);
+            for value in [e.index, e.format, e.slot, e.offset, e.step] {
+                put_u32(out, value);
+            }
+            out.push(e.per_instance as u8);
+        }
+    });
+    put_u32(out, blend.AlphaToCoverageEnable as u32);
+    put_u32(out, blend.IndependentBlendEnable as u32);
+    for rt in &blend.RenderTarget {
+        for value in [
+            rt.BlendEnable as u32,
+            rt.SrcBlend,
+            rt.DestBlend,
+            rt.BlendOp,
+            rt.SrcBlendAlpha,
+            rt.DestBlendAlpha,
+            rt.BlendOpAlpha,
+        ] {
+            put_u32(out, value);
+        }
+        out.push(rt.RenderTargetWriteMask);
+    }
+}
+
+fn decode_pipeline(r: &mut Reader) -> Option<(PipeKey, Option<Vec<Element>>, BlendDesc)> {
+    let mode = r.u8()?;
+    let [vs, hs, ps, layout, blend_hash, depth] = [(); 6].map(|_| r.u64());
+    let mut strides = [0; VB_SLOTS];
+    for stride in &mut strides {
+        *stride = r.u32()?;
+    }
+    let mut colors = [0; RT_SLOTS];
+    for color in &mut colors {
+        *color = r.u64()?;
+    }
+    let samples = r.u32()?;
+    let topology_class = r.u8()?;
+    let elements = r.option(|r| {
+        r.list(|r| {
+            let semantic = r.string()?;
+            let [index, format, slot, offset, step] = [(); 5].map(|_| r.u32());
+            Some(Element {
+                semantic,
+                index: index?,
+                format: format?,
+                slot: slot?,
+                offset: offset?,
+                per_instance: r.u8()? != 0,
+                step: step?,
+            })
+        })
+    })?;
+    let mut blend = DEFAULT_BLEND;
+    blend.AlphaToCoverageEnable = r.u32()? as i32;
+    blend.IndependentBlendEnable = r.u32()? as i32;
+    for rt in &mut blend.RenderTarget {
+        let [enable, src, dest, op, src_alpha, dest_alpha, op_alpha] = [(); 7].map(|_| r.u32());
+        *rt = RenderTargetBlendDesc {
+            BlendEnable: enable? as i32,
+            SrcBlend: src?,
+            DestBlend: dest?,
+            BlendOp: op?,
+            SrcBlendAlpha: src_alpha?,
+            DestBlendAlpha: dest_alpha?,
+            BlendOpAlpha: op_alpha?,
+            RenderTargetWriteMask: r.u8()?,
+        };
+    }
+    let key = PipeKey {
+        mode,
+        vs: vs?,
+        hs: hs?,
+        ps: ps?,
+        layout: layout?,
+        strides,
+        blend: blend_hash?,
+        colors,
+        depth: depth?,
+        samples,
+        topology_class,
+    };
+    // A key that doesn't match what it's made from would never be found.
+    let layout_hash = elements.as_ref().map_or(0, hash_of);
+    (key.blend == hash_of(blend) && key.layout == layout_hash).then_some((key, elements, blend))
 }
 
 // ---- The disk cache of translations ----
@@ -3035,6 +3467,9 @@ unsafe extern "win64" fn output_get_parent(
 
 /// The main display's modes as (width, height, refresh rate), smallest first.
 fn display_modes() -> Vec<(u32, u32, u32)> {
+    if let Some(provider) = mode_provider() {
+        return provider().0;
+    }
     let mut modes = Vec::new();
     unsafe {
         let display = CGMainDisplayID();
@@ -3067,6 +3502,9 @@ fn display_modes() -> Vec<(u32, u32, u32)> {
 }
 
 fn current_display_mode() -> (u32, u32, u32) {
+    if let Some(provider) = mode_provider() {
+        return provider().1;
+    }
     unsafe {
         let mode = CGDisplayCopyDisplayMode(CGMainDisplayID());
         if mode.is_null() {
@@ -3897,6 +4335,9 @@ pub struct Resource {
     /// The newest command buffer that writes it. Once that's done, the CPU
     /// sees what the GPU wrote.
     written: AtomicU64,
+    /// The newest command buffer whose main part writes it, after its early
+    /// uploads. Work moved before that part can read it if this is older.
+    main_written: AtomicU64,
     eviction: AtomicU32,
     min_lod: AtomicU32,
     kind: Kind,
@@ -3913,8 +4354,8 @@ struct BufferMemory {
     current: Mtl,
     data: *mut u8,
     /// Memory replaced by WRITE_DISCARD, and the command buffer that last
-    /// used it.
-    spare: Vec<(Mtl, u64)>,
+    /// used it, oldest first.
+    spare: VecDeque<(Mtl, u64)>,
 }
 
 unsafe impl Send for BufferMemory {}
@@ -4043,6 +4484,64 @@ unsafe extern "win64" fn texture3d_get_desc(this: *mut Resource, out: *mut Textu
     }
 }
 
+impl Drop for Resource {
+    /// Keeps a buffer's Metal memory for a new buffer of the same size.
+    fn drop(&mut self) {
+        if let Kind::Buffer(memory) = &mut self.kind {
+            let memory = memory.get_mut().unwrap_or_else(PoisonError::into_inner);
+            let used = self.used.load(Relaxed);
+            let mut pool = lock(&self.device.gpu.buffer_pool);
+            let size = self.desc.width as usize;
+            let current = std::mem::replace(&mut memory.current, self.device.gpu.zeros.clone());
+            pool.give(size, current, used);
+            for (buffer, used) in memory.spare.drain(..) {
+                pool.give(size, buffer, used);
+            }
+        }
+    }
+}
+
+/// Metal memory of buffers the game released, by size, to use for new
+/// ones once the GPU is done with it. Games make and release buffers every
+/// frame, and Metal takes much longer to make one.
+#[derive(Default)]
+struct BufferPool {
+    /// Each size's memories, with the last command buffer that used each,
+    /// oldest first.
+    sizes: HashMap<usize, VecDeque<(Mtl, u64)>>,
+    bytes: usize,
+}
+
+/// The most memory the pool keeps, and the biggest buffer it keeps.
+const POOL_BYTES: usize = 128 << 20;
+const POOL_BIGGEST: usize = 4 << 20;
+/// The most memories it keeps of one size.
+const POOL_EACH: usize = 64;
+
+impl BufferPool {
+    fn give(&mut self, size: usize, buffer: Mtl, used: u64) {
+        if size > POOL_BIGGEST || self.bytes + size > POOL_BYTES {
+            return;
+        }
+        let list = self.sizes.entry(size).or_default();
+        if list.len() < POOL_EACH {
+            list.push_back((buffer, used));
+            self.bytes += size;
+        }
+    }
+
+    fn take(&mut self, size: usize, completed: u64) -> Option<Mtl> {
+        let list = self.sizes.get_mut(&size)?;
+        match list.front() {
+            Some((_, used)) if *used <= completed => {
+                self.bytes -= size;
+                list.pop_front().map(|(buffer, _)| buffer)
+            }
+            _ => None,
+        }
+    }
+}
+
 impl Resource {
     fn is_buffer(&self) -> bool {
         matches!(self.kind, Kind::Buffer(_))
@@ -4143,10 +4642,18 @@ unsafe fn new_buffer_resource(
         return Err(E_INVALIDARG);
     }
     let size = desc.ByteWidth as usize;
-    let buffer = device.gpu.new_buffer(size).ok_or(E_OUTOFMEMORY)?;
+    let reused = device.gpu.reuse_buffer(size);
+    let fresh = reused.is_none();
+    let buffer = match reused {
+        Some(buffer) => buffer,
+        None => device.gpu.new_buffer(size).ok_or(E_OUTOFMEMORY)?,
+    };
     let data = buffer_contents(buffer.id());
     if !init.is_null() && !(*init).pSysMem.is_null() {
         ptr::copy_nonoverlapping((*init).pSysMem.cast::<u8>(), data, size);
+    } else if !fresh {
+        // New buffers start as zeros.
+        ptr::write_bytes(data, 0, size);
     }
     let gpu_writes = desc.BindFlags & (BIND_UNORDERED_ACCESS | BIND_STREAM_OUTPUT) != 0;
     Ok(Ref::new(Resource {
@@ -4171,12 +4678,13 @@ unsafe fn new_buffer_resource(
         used: AtomicU64::new(0),
         gpu_written: AtomicBool::new(gpu_writes),
         written: AtomicU64::new(0),
+        main_written: AtomicU64::new(0),
         eviction: AtomicU32::new(0),
         min_lod: AtomicU32::new(0),
         kind: Kind::Buffer(Mutex::new(BufferMemory {
             current: buffer,
             data,
-            spare: Vec::new(),
+            spare: VecDeque::new(),
         })),
     }))
 }
@@ -4322,6 +4830,7 @@ unsafe fn new_texture_resource(
         used: AtomicU64::new(0),
         gpu_written: AtomicBool::new(false),
         written: AtomicU64::new(0),
+        main_written: AtomicU64::new(0),
         eviction: AtomicU32::new(0),
         min_lod: AtomicU32::new(0),
         kind,
@@ -4346,7 +4855,7 @@ unsafe fn new_texture_resource(
                 };
                 upload_texture(
                     blit,
-                    gpu,
+                    &mut |size| Upload::own(gpu, size),
                     &resource,
                     sub,
                     region,
@@ -4393,10 +4902,11 @@ unsafe fn copy_rows(
     }
 }
 
-/// Encodes copying CPU pixels into part of a texture, through a buffer.
+/// Encodes copying CPU pixels into part of a texture, through memory from
+/// `alloc`.
 unsafe fn upload_texture(
     blit: Id,
-    gpu: &Gpu,
+    alloc: &mut dyn FnMut(usize) -> Option<Upload>,
     resource: &Resource,
     sub: u32,
     region: Box3,
@@ -4420,18 +4930,6 @@ unsafe fn upload_texture(
     }
     let tight = sub_layout(info, width, height, depth);
     let rows = height.div_ceil(info.block);
-    let mut bytes = vec![0u8; tight.size()];
-    copy_rows(
-        data,
-        row_pitch,
-        slice_pitch,
-        bytes.as_mut_ptr(),
-        tight.row,
-        tight.slice,
-        tight.row,
-        rows,
-        depth,
-    );
     let origin = MTLOrigin {
         x: region.left as usize,
         y: region.top as usize,
@@ -4447,6 +4945,48 @@ unsafe fn upload_texture(
     } else {
         0
     };
+    let copy = |from: &Upload, row: usize, image: usize, options: u64| {
+        msg!(blit, "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:options:",
+            from.buffer => Id, from.offset => usize, row => usize, image => usize, size => MTLSize,
+            texture.mtl.id() => Id, slice as usize => usize, mip as usize => usize, origin => MTLOrigin, options => u64; ());
+    };
+    let copy_bytes =
+        |alloc: &mut dyn FnMut(usize) -> Option<Upload>, bytes: &[u8], row: usize, options: u64| {
+            if let Some(to) = alloc(bytes.len()) {
+                ptr::copy_nonoverlapping(bytes.as_ptr(), to.data, bytes.len());
+                copy(&to, row, 0, options);
+            }
+        };
+    if !matches!(info.dxgi, 19 | 20 | 44 | 45) {
+        let Some(to) = alloc(tight.size()) else {
+            return;
+        };
+        copy_rows(
+            data,
+            row_pitch,
+            slice_pitch,
+            to.data,
+            tight.row,
+            tight.slice,
+            tight.row,
+            rows,
+            depth,
+        );
+        copy(&to, tight.row, image, 0);
+        return;
+    }
+    let mut bytes = vec![0u8; tight.size()];
+    copy_rows(
+        data,
+        row_pitch,
+        slice_pitch,
+        bytes.as_mut_ptr(),
+        tight.row,
+        tight.slice,
+        tight.row,
+        rows,
+        depth,
+    );
     // Direct3D's depth formats differ from Metal's, so convert them.
     let (depth_bytes, stencil_bytes) = match info.dxgi {
         45 | 44 => {
@@ -4475,20 +5015,9 @@ unsafe fn upload_texture(
         }
         _ => (None, None),
     };
-    let copy = |bytes: &[u8], row: usize, image: usize, options: u64| {
-        let Some(buffer) = gpu.buffer_with(bytes) else {
-            return;
-        };
-        msg!(blit, "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:options:",
-            buffer.id() => Id, 0usize => usize, row => usize, image => usize, size => MTLSize,
-            texture.mtl.id() => Id, slice as usize => usize, mip as usize => usize, origin => MTLOrigin, options => u64; ());
-    };
-    match (depth_bytes, stencil_bytes) {
-        (Some(depth_bytes), Some(stencil_bytes)) => {
-            copy(&depth_bytes, width as usize * 4, 0, MTL_BLIT_DEPTH);
-            copy(&stencil_bytes, width as usize, 0, MTL_BLIT_STENCIL);
-        }
-        _ => copy(&bytes, tight.row, image, 0),
+    if let (Some(depth_bytes), Some(stencil_bytes)) = (depth_bytes, stencil_bytes) {
+        copy_bytes(alloc, &depth_bytes, width as usize * 4, MTL_BLIT_DEPTH);
+        copy_bytes(alloc, &stencil_bytes, width as usize, MTL_BLIT_STENCIL);
     }
 }
 
@@ -4662,7 +5191,11 @@ pub struct View {
     /// Metal texture starts, as Metal needs an aligned start. Shaders add
     /// it to each element, from [`Buffer::Sizes`].
     skip: usize,
-    buffer_view: Mutex<Option<(usize, Mtl)>>,
+    /// For typed buffer views: Metal textures of the buffer's memories,
+    /// newest first. A buffer that WRITE_DISCARD maps takes turns with a
+    /// few memories, so this keeps one for each. Each texture keeps its
+    /// memory, so another buffer can't take its address.
+    buffer_view: Mutex<Vec<(usize, Mtl)>>,
     /// For UAVs: the hidden counter of append, consume and counter buffers.
     counter: OnceLock<Option<Mtl>>,
 }
@@ -4796,9 +5329,7 @@ impl View {
         }
         let buffer = self.resource.buffer()?;
         let mut cached = lock(&self.buffer_view);
-        if let Some((from, view)) = &*cached
-            && *from == buffer as usize
-        {
+        if let Some((_, view)) = cached.iter().find(|(from, _)| *from == buffer as usize) {
             return Some(view.id());
         }
         let gpu = self.gpu();
@@ -4818,7 +5349,8 @@ impl View {
         });
         let view = Mtl::owned(view)?;
         let id = view.id();
-        *cached = Some((buffer as usize, view));
+        cached.truncate(7);
+        cached.insert(0, (buffer as usize, view));
         Some(id)
     }
 }
@@ -5011,7 +5543,7 @@ unsafe fn new_view(
         bytes: 0,
         elements: 0,
         skip: 0,
-        buffer_view: Mutex::new(None),
+        buffer_view: Mutex::new(Vec::new()),
         counter: OnceLock::new(),
     };
     if resource.is_buffer() {
@@ -5340,6 +5872,13 @@ const DEFAULT_BLEND: BlendDesc = BlendDesc {
     }; 8],
 };
 
+const NO_DEPTH: DepthStencilDesc = DepthStencilDesc {
+    DepthEnable: 0,
+    DepthWriteMask: 0,
+    StencilEnable: 0,
+    ..DEFAULT_DEPTH
+};
+
 const DEFAULT_DEPTH: DepthStencilDesc = DepthStencilDesc {
     DepthEnable: 1,
     DepthWriteMask: 1,
@@ -5388,6 +5927,9 @@ pub struct StateObject {
     device: Ref<Device>,
     hash: u64,
     state: StateDesc,
+    /// For depth states, the Metal state for each read-only kind of depth
+    /// view, once made. The device keeps them, so this doesn't count them.
+    metal_depth: [AtomicUsize; 4],
 }
 
 static BLEND_IIDS: [Guid; 2] = [IID_D3D11_DEVICE_CHILD, IID_D3D11_BLEND_STATE];
@@ -5463,6 +6005,7 @@ unsafe fn finish_state(
         device,
         hash,
         state,
+        metal_depth: Default::default(),
     })
     .into_raw();
     S_OK
@@ -6277,6 +6820,226 @@ struct Exec {
     last_pipe: Option<(PipeKey, Arc<Pipe>)>,
     occlusion: Option<Ref<Query>>,
     frames: VecDeque<u64>,
+    /// Shared memory the GPU copies the game's data from.
+    uploads: Ring,
+    /// Memory only the GPU uses, to pass vertices between stages.
+    scratch: Ring,
+    /// Buffers to keep until the command buffer is sent, which then keeps
+    /// them itself.
+    keep: Vec<Mtl>,
+    /// A command buffer sent just before `commands`, and its blit encoder,
+    /// for uploads to resources that `commands` doesn't use yet. Doing them
+    /// there doesn't end the render pass.
+    early: Option<(Mtl, Mtl)>,
+    /// Command buffers sent after `early` and before `commands`, for the
+    /// vertex shaders and then the hull or geometry shaders of draws that
+    /// need them, when nothing in `commands` writes what they read. That
+    /// saves ending the render pass for each such draw.
+    sides: [Side; 2],
+    /// The targets of the last pass draws began, and the [`Broke`]s since.
+    last_targets: Option<PassKey>,
+    broke: u8,
+    /// With JUSTONMAC_LOG=1: the GPU's time for each frame.
+    gpu_times: Option<GpuTimes>,
+}
+
+/// The side command buffer that runs vertex shaders into buffers.
+const SIDE_VERTICES: usize = 0;
+/// The one that runs hull and geometry shaders' kernels.
+const SIDE_KERNELS: usize = 1;
+
+/// A command buffer and encoder that [`Exec::swap_side`] puts in place of
+/// the usual ones.
+#[derive(Default)]
+struct Side {
+    commands: Option<Mtl>,
+    encoder: Option<Mtl>,
+    kind: u8,
+    pass: Option<PassKey>,
+    bound: Box<Bound>,
+    clears: Vec<PendingClear>,
+    occlusion: Option<Ref<Query>>,
+}
+
+/// Memory for the GPU to copy from: part of a shared Metal buffer.
+struct Upload {
+    buffer: Id,
+    offset: usize,
+    data: *mut u8,
+    /// A buffer of its own, for data too big to share one. Command buffers
+    /// keep what they use, so it can go once its copy is encoded.
+    _own: Option<Mtl>,
+}
+
+impl Upload {
+    unsafe fn own(gpu: &Gpu, size: usize) -> Option<Upload> {
+        let buffer = gpu.new_buffer(size)?;
+        Some(Upload {
+            buffer: buffer.id(),
+            offset: 0,
+            data: buffer_contents(buffer.id()),
+            _own: Some(buffer),
+        })
+    }
+}
+
+/// Memory for one command buffer at a time: big Metal buffers, handed out
+/// in pieces and used again once the GPU has run the command buffers that
+/// used them. Making a Metal buffer costs much more than a draw.
+struct Ring {
+    /// Metal's resource options for its buffers.
+    options: u64,
+    /// The buffer being handed out, and how much of it is.
+    current: Option<(Mtl, usize)>,
+    /// Buffers handed out, with the last command buffer that uses each,
+    /// oldest first.
+    full: VecDeque<(Mtl, u64)>,
+}
+
+const RING_CHUNK: usize = 4 << 20;
+/// Full buffers kept to use again. More are released.
+const RING_KEEP: usize = 16;
+
+impl Ring {
+    fn new(options: u64) -> Ring {
+        Ring {
+            options,
+            current: None,
+            full: VecDeque::new(),
+        }
+    }
+
+    /// Whether `size` bytes need another buffer.
+    fn needs_buffer(&self, size: usize) -> bool {
+        // 256 bytes keeps every format's pixels and blocks aligned.
+        !self
+            .current
+            .as_ref()
+            .is_some_and(|(_, used)| used.next_multiple_of(256) + size <= RING_CHUNK)
+    }
+
+    /// `size` bytes for command buffer `serial`: a buffer and an offset in
+    /// it. The GPU has finished command buffers up to `completed`.
+    unsafe fn take(
+        &mut self,
+        device: Id,
+        size: usize,
+        serial: u64,
+        completed: u64,
+    ) -> Option<(Id, usize)> {
+        if self.needs_buffer(size) {
+            if let Some((buffer, _)) = self.current.take()
+                && self.full.len() < RING_KEEP
+            {
+                self.full.push_back((buffer, serial));
+            }
+            let buffer = match self.full.front() {
+                Some((_, last)) if *last <= completed => self.full.pop_front().map(|(b, _)| b),
+                _ => None,
+            };
+            let buffer = match buffer {
+                Some(buffer) => buffer,
+                None => Mtl::owned(
+                    msg!(device, "newBufferWithLength:options:", RING_CHUNK => usize, self.options => u64),
+                )?,
+            };
+            self.current = Some((buffer, 0));
+        }
+        let (buffer, used) = self.current.as_mut()?;
+        let offset = used.next_multiple_of(256);
+        *used = offset + size;
+        Some((buffer.id(), offset))
+    }
+}
+
+/// A swap chain's MetalFX spatial scaler, which scales its back buffer up
+/// to a larger drawable, and the texture it draws into.
+#[derive(Default)]
+pub struct Upscaling {
+    /// What it's for: the back buffer's size, the drawable's and the pixel
+    /// format.
+    key: Option<(u32, u32, u32, u32, u64)>,
+    /// How many presents in a row wanted `key`. Making a scaler waits for a
+    /// few, so resizing a window doesn't make one for every size on the way.
+    steady: u32,
+    /// The scaler and its output, once made. `None` with `tried` set if
+    /// MetalFX couldn't make one for `key`.
+    made: Option<(Mtl, Mtl)>,
+    tried: bool,
+}
+
+/// How many presents a size must last before MetalFX scales to it.
+const STEADY_PRESENTS: u32 = 3;
+
+/// How much to sharpen an upscaled picture, from 0 to 1: JUSTONMAC_SHARPEN,
+/// or 0.5, which brings edges and text close to the display's own
+/// resolution without halos.
+fn sharpness() -> f32 {
+    static SHARPNESS: OnceLock<f32> = OnceLock::new();
+    *SHARPNESS.get_or_init(|| {
+        std::env::var("JUSTONMAC_SHARPEN")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0.5f32)
+            .clamp(0.0, 1.0)
+    })
+}
+
+/// Whether this Mac has MetalFX's spatial upscaler.
+fn can_upscale(device: Id) -> bool {
+    static CAN: OnceLock<bool> = OnceLock::new();
+    *CAN.get_or_init(|| unsafe {
+        let class = class!("MTLFXSpatialScalerDescriptor");
+        !class.is_null() && msg!(class, "supportsDevice:", device => Id; bool)
+    })
+}
+
+/// Adds up the GPU's time for each frame, to log how long frames take on
+/// the GPU alone.
+#[derive(Debug, Default)]
+pub struct GpuTimes {
+    /// The command buffers that end frames, oldest first.
+    ends: VecDeque<u64>,
+    /// The GPU's time so far for the frame it's on, in seconds.
+    frame: f64,
+    /// When the last command buffer ended, so time two command buffers
+    /// overlap counts once.
+    last_end: f64,
+    /// The frames' times since the last log, in milliseconds.
+    frames: Vec<f64>,
+}
+
+impl GpuTimes {
+    /// Notes that command buffer `serial` ends a frame.
+    pub fn frame_ends(&mut self, serial: u64) {
+        self.ends.push_back(serial);
+    }
+
+    /// Counts a finished command buffer's time, from `start` to `end` in
+    /// seconds.
+    pub fn ran(&mut self, start: f64, end: f64) {
+        self.frame += (end - start.max(self.last_end)).max(0.0);
+        self.last_end = self.last_end.max(end);
+    }
+
+    /// Notes that the GPU finished `serial`'s command buffers. Every 600
+    /// frames, gives the average and the slowest 1% of them, in
+    /// milliseconds.
+    pub fn done(&mut self, serial: u64) -> Option<(f64, f64)> {
+        if self.ends.front() != Some(&serial) {
+            return None;
+        }
+        self.ends.pop_front();
+        self.frames.push(std::mem::take(&mut self.frame) * 1000.0);
+        if self.frames.len() < 600 {
+            return None;
+        }
+        let mut frames = std::mem::take(&mut self.frames);
+        frames.sort_by(f64::total_cmp);
+        let average = frames.iter().sum::<f64>() / frames.len() as f64;
+        let slowest = &frames[frames.len() - frames.len() / 100..];
+        Some((average, slowest.iter().sum::<f64>() / slowest.len() as f64))
+    }
 }
 
 fn bits(mask: u32) -> impl Iterator<Item = u32> {
@@ -6287,7 +7050,7 @@ fn bits(mask: u32) -> impl Iterator<Item = u32> {
 /// draws, if it writes SV_RenderTargetArrayIndex; otherwise 0. The vertex
 /// function's MSL says so, which covers geometry shaders too.
 fn topology_class(state: &State, mode: u8, vs: &Compiled) -> u8 {
-    if !vs.shader.msl.contains("[[render_target_array_index]]") {
+    if !vs.picks_layer {
         return 0;
     }
     match mode {
@@ -6362,7 +7125,137 @@ impl Exec {
             last_pipe: None,
             occlusion: None,
             frames: VecDeque::new(),
+            uploads: Ring::new(MTL_RESOURCE_SHARED),
+            scratch: Ring::new(MTL_RESOURCE_PRIVATE),
+            keep: Vec::new(),
+            early: None,
+            sides: Default::default(),
+            last_targets: None,
+            broke: 0,
+            gpu_times: super::loader::logging().then(GpuTimes::default),
         }
+    }
+
+    fn broke(&mut self, why: Broke) {
+        self.broke |= why as u8;
+    }
+
+    /// Swaps the command buffer, encoder and what's bound with side `i`'s,
+    /// so the usual methods record into it. Swapping again goes back. The
+    /// side has no clears or queries of its own.
+    fn swap_side(&mut self, i: usize) {
+        let side = &mut self.sides[i];
+        std::mem::swap(&mut self.commands, &mut side.commands);
+        std::mem::swap(&mut self.encoder, &mut side.encoder);
+        std::mem::swap(&mut self.kind, &mut side.kind);
+        std::mem::swap(&mut self.pass, &mut side.pass);
+        std::mem::swap(&mut self.bound, &mut side.bound);
+        std::mem::swap(&mut self.clears, &mut side.clears);
+        std::mem::swap(&mut self.occlusion, &mut side.occlusion);
+    }
+
+    /// Whether a staged draw's vertex shader and its hull or geometry
+    /// shader `stage` can run in the side command buffers: only if nothing
+    /// in this one so far writes what they read.
+    fn can_go_early(&self, state: &State, stage: usize) -> bool {
+        let early = |r: &Resource| {
+            r.main_written.load(Relaxed) < self.serial
+                && !self.clears.iter().any(|c| ptr::eq(&*c.view.resource, r))
+        };
+        // The CPU reads the indices too, and mustn't wait for this one.
+        if let Some(ib) = &state.ib
+            && (ib.written.load(Relaxed) >= self.serial || !early(ib))
+        {
+            return false;
+        }
+        let stages = [&state.stages[VS], &state.stages[stage]];
+        state
+            .vbs
+            .iter()
+            .filter_map(|vb| vb.buffer.as_ref())
+            .all(|r| early(r))
+            && stages.iter().all(|s| {
+                s.cbs.iter().flatten().all(|r| early(r))
+                    && s.srvs.iter().flatten().all(|v| early(&v.resource))
+            })
+    }
+
+    /// A blit encoder for uploading into `r`: the early one if nothing
+    /// before it in this command buffer uses `r`, otherwise the usual one.
+    unsafe fn upload_blit(&mut self, r: &Resource) -> Id {
+        let untouched = r.used.load(Relaxed) < self.serial
+            && !self.clears.iter().any(|c| ptr::eq(&*c.view.resource, r));
+        if !untouched {
+            self.wrote(r);
+            return self.blit();
+        }
+        if self.early.is_none() {
+            let commands = Mtl::retain(msg!(self.gpu.queue.id(), "commandBuffer"));
+            if let Some(commands) = commands {
+                let blit = Mtl::retain(msg!(commands.id(), "blitCommandEncoder"));
+                count(COUNT_BLIT);
+                self.early = blit.map(|blit| (commands, blit));
+            }
+        }
+        match &self.early {
+            Some((_, blit)) => blit.id(),
+            None => {
+                self.wrote(r);
+                self.blit()
+            }
+        }
+    }
+
+    /// The GPU's newest finished command buffer, asking Metal if `ring`
+    /// will want a buffer for `size` bytes.
+    unsafe fn completed_for(&mut self, private: bool, size: usize) -> u64 {
+        let ring = if private {
+            &self.scratch
+        } else {
+            &self.uploads
+        };
+        if ring.needs_buffer(size) {
+            self.poll();
+        }
+        self.gpu.completed.load(Relaxed)
+    }
+
+    /// GPU memory for this command buffer to pass vertices between stages.
+    unsafe fn scratch(&mut self, size: usize) -> Option<(Id, usize)> {
+        let size = size.max(16);
+        if size > RING_CHUNK / 4 {
+            let buffer = self.gpu.scratch(size)?;
+            let id = buffer.id();
+            self.keep.push(buffer);
+            return Some((id, 0));
+        }
+        let completed = self.completed_for(true, size);
+        self.scratch
+            .take(self.gpu.device, size, self.serial, completed)
+    }
+
+    /// Memory the GPU can copy from in this command buffer.
+    unsafe fn upload(&mut self, size: usize) -> Option<Upload> {
+        if size > RING_CHUNK / 4 {
+            return Upload::own(&self.gpu, size);
+        }
+        let completed = self.completed_for(false, size);
+        let (buffer, offset) = self
+            .uploads
+            .take(self.gpu.device, size, self.serial, completed)?;
+        Some(Upload {
+            buffer,
+            offset,
+            data: buffer_contents(buffer).add(offset),
+            _own: None,
+        })
+    }
+
+    /// Upload memory holding `bytes`.
+    unsafe fn upload_bytes(&mut self, bytes: &[u8]) -> Option<Upload> {
+        let upload = self.upload(bytes.len())?;
+        ptr::copy_nonoverlapping(bytes.as_ptr(), upload.data, bytes.len());
+        Some(upload)
     }
 
     unsafe fn commands(&mut self) -> Id {
@@ -6378,9 +7271,21 @@ impl Exec {
 
     /// Notes that the current command buffer writes a resource with the GPU.
     fn mark_written(&self, resource: &Resource) {
+        self.mark_uploaded(resource);
+        self.wrote(resource);
+    }
+
+    /// The same for a copy that [`Exec::upload_blit`] may have put early.
+    fn mark_uploaded(&self, resource: &Resource) {
         self.mark(resource);
         resource.gpu_written.store(true, Relaxed);
         resource.written.fetch_max(self.serial, Relaxed);
+    }
+
+    /// Notes that the main part of the current command buffer writes a
+    /// resource.
+    fn wrote(&self, resource: &Resource) {
+        resource.main_written.fetch_max(self.serial, Relaxed);
     }
 
     unsafe fn end_encoder(&mut self) {
@@ -6398,11 +7303,31 @@ impl Exec {
     unsafe fn flush(&mut self) {
         self.flush_clears();
         self.end_encoder();
+        self.broke(Broke::Flush);
+        if let Some((commands, blit)) = self.early.take() {
+            msg!(blit.id(), "endEncoding"; ());
+            msg!(commands.id(), "commit"; ());
+            // It counts as part of the next, which waits for it.
+            self.inflight.push_back((self.serial, commands));
+            self.commands();
+        }
+        for i in 0..self.sides.len() {
+            self.swap_side(i);
+            self.end_encoder();
+            let commands = self.commands.take();
+            self.swap_side(i);
+            if let Some(commands) = commands {
+                msg!(commands.id(), "commit"; ());
+                self.inflight.push_back((self.serial, commands));
+                self.commands();
+            }
+        }
         if let Some(commands) = self.commands.take() {
             msg!(commands.id(), "commit"; ());
             self.inflight.push_back((self.serial, commands));
             self.serial += 1;
         }
+        self.keep.clear();
         self.poll();
     }
 
@@ -6417,8 +7342,29 @@ impl Exec {
                 let error = autoreleasepool(|| error_text(msg!(commands.id(), "error")));
                 crate::log!("d3d11: the GPU failed a command buffer: {error}");
             }
-            self.gpu.completed.store(*serial, Relaxed);
+            if let Some(times) = &mut self.gpu_times {
+                let start = msg!(commands.id(), "GPUStartTime"; f64);
+                let end = msg!(commands.id(), "GPUEndTime"; f64);
+                times.ran(start, end);
+            }
+            let serial = *serial;
             self.inflight.pop_front();
+            // A serial's early and side command buffers come before its
+            // main one, which finishes it.
+            if self
+                .inflight
+                .front()
+                .is_none_or(|(next, _)| *next != serial)
+            {
+                self.gpu.completed.store(serial, Relaxed);
+                if let Some((average, slowest)) =
+                    self.gpu_times.as_mut().and_then(|times| times.done(serial))
+                {
+                    crate::log!(
+                        "d3d11: the GPU takes {average:.1} ms a frame, {slowest:.1} ms in the slowest 1%"
+                    );
+                }
+            }
         }
         self.gpu.completed.load(Relaxed)
     }
@@ -6470,6 +7416,8 @@ impl Exec {
             self.end_encoder();
             let commands = self.commands();
             self.encoder = Mtl::retain(msg!(commands, "blitCommandEncoder"));
+            count(COUNT_BLIT);
+            self.broke(Broke::Blit);
             self.kind = ENC_BLIT;
         }
         self.encoder.as_ref().map_or(null_mut(), Mtl::id)
@@ -6481,6 +7429,8 @@ impl Exec {
             self.end_encoder();
             let commands = self.commands();
             self.encoder = Mtl::retain(msg!(commands, "computeCommandEncoder"));
+            count(COUNT_COMPUTE);
+            self.broke(Broke::Compute);
             self.kind = ENC_COMPUTE;
             *self.bound = Bound::default();
         }
@@ -6494,7 +7444,9 @@ impl Exec {
         }
         let clears = std::mem::take(&mut self.clears);
         self.end_encoder();
+        self.broke(Broke::Clear);
         for clear in &clears {
+            self.wrote(&clear.view.resource);
             let mut key = PassKey {
                 colors: [None; RT_SLOTS],
                 depth: None,
@@ -6563,8 +7515,19 @@ impl Exec {
         self.flush_clears();
         for view in state.rtvs.iter().flatten().chain(state.dsv.iter()) {
             self.mark(&view.resource);
+            self.wrote(&view.resource);
         }
-        self.begin_pass(key, &mine);
+        if self.last_targets.as_ref() == Some(&key) {
+            FRAME_AGAIN[0].fetch_add(1, Relaxed);
+            for (i, counter) in FRAME_AGAIN[1..].iter().enumerate() {
+                if self.broke & (1 << i) != 0 {
+                    counter.fetch_add(1, Relaxed);
+                }
+            }
+        }
+        self.begin_pass(key.clone(), &mine);
+        self.last_targets = Some(key);
+        self.broke = 0;
         self.encoder.as_ref().map_or(null_mut(), Mtl::id)
     }
 
@@ -6653,6 +7616,7 @@ impl Exec {
         msg!(desc, "setVisibilityResultBuffer:", self.gpu.visibility.id() => Id; ());
         self.encoder =
             Mtl::retain(msg!(commands, "renderCommandEncoderWithDescriptor:", desc => Id));
+        count(COUNT_RENDER);
         self.kind = ENC_RENDER;
         self.pass = Some(key);
         *self.bound = Bound::default();
@@ -6761,7 +7725,8 @@ impl Exec {
             .iter()
             .find(|(b, _)| *b == slot)
             .map_or(0, |(_, size)| *size as usize);
-        let length = msg!(buffer, "length"; usize);
+        // Its Metal buffer is as long as it, or 16 bytes if that's more.
+        let length = (cb.desc.width as usize).max(16);
         if needed <= length {
             return Some((buffer, None));
         }
@@ -6875,7 +7840,7 @@ impl Exec {
             };
             self.set_buffer(encoder, stage, buffer, offset, index as usize);
         }
-        let mut textures: Vec<(u32, TexKind)> = uses.textures.clone();
+        let mut unscanned = Vec::new();
         if !scanned {
             let srvs = s
                 .srvs
@@ -6888,7 +7853,7 @@ impl Exec {
                 .enumerate()
                 .filter(|(_, v)| v.is_some())
                 .map(|(i, _)| UAVS + i as u32);
-            textures = srvs
+            unscanned = srvs
                 .chain(uav_slots)
                 .map(|i| {
                     (
@@ -6901,7 +7866,8 @@ impl Exec {
                 })
                 .collect();
         }
-        for (index, kind) in textures {
+        let textures = if scanned { &uses.textures } else { &unscanned };
+        for &(index, kind) in textures {
             let view = if index >= UAVS {
                 uavs.get((index - UAVS) as usize)
             } else {
@@ -6965,7 +7931,14 @@ impl Exec {
                 strides[slot as usize] = state.vbs[slot as usize].stride;
             }
         }
-        let blend = state.blend.as_ref().map_or(DEFAULT_BLEND, |b| *b.blend());
+        let blend = state.blend.as_ref().map_or(&DEFAULT_BLEND, |b| b.blend());
+        let blend_hash = match &state.blend {
+            Some(b) => b.hash,
+            None => {
+                static DEFAULT: OnceLock<u64> = OnceLock::new();
+                *DEFAULT.get_or_init(|| hash_of(DEFAULT_BLEND))
+            }
+        };
         let key = PipeKey {
             mode,
             vs: vs.key,
@@ -6973,7 +7946,7 @@ impl Exec {
             ps: ps.map_or(0, |ps| ps.key),
             layout: layout.map_or(0, |l| l.hash),
             strides,
-            blend: hash_of(blend),
+            blend: blend_hash,
             colors: pass.colors.map(|c| c.map_or(0, |c| c.pixel)),
             depth: pass.depth.map_or(0, |d| d.pixel),
             samples: pass
@@ -6995,16 +7968,21 @@ impl Exec {
             Some(pipe) => pipe,
             None => {
                 let tessellation = hs.and_then(|hs| hs.shader.tessellation.as_ref());
-                let pipe = make_pipeline(
-                    &self.gpu,
-                    &key,
-                    vs,
-                    tessellation,
-                    ps,
-                    layout.map(|l| &**l),
-                    &blend,
-                )
+                let pipe = compile_wait(|| {
+                    make_pipeline(
+                        &self.gpu,
+                        &key,
+                        vs,
+                        tessellation,
+                        ps,
+                        layout.map(|l| &l.elements[..]),
+                        blend,
+                    )
+                })
                 .map(Arc::new);
+                if pipe.is_some() {
+                    note_pipeline(&key, layout.map(|l| &l.elements[..]), blend);
+                }
                 lock(&self.gpu.pipelines).insert(key.clone(), pipe.clone());
                 pipe
             }
@@ -7020,8 +7998,23 @@ impl Exec {
             return false;
         };
         let read_only = state.dsv.as_ref().map_or(0, |d| d.read_only);
-        let depth = state.depth.as_ref().map_or(&DEFAULT_DEPTH, |d| d.depth());
-        let depth_state = self.gpu.depth_state(depth, read_only);
+        // Without a depth buffer, Direct3D tests neither depth nor stencil.
+        // Metal doesn't promise that, and Apple's GPUs may still test depth.
+        let depth_state = match (&pass.depth, &state.depth) {
+            (None, _) => self.gpu.depth_state(&NO_DEPTH, read_only),
+            (Some(_), Some(depth)) => {
+                let cached = &depth.metal_depth[read_only as usize & 3];
+                match cached.load(Relaxed) {
+                    0 => {
+                        let made = self.gpu.depth_state(depth.depth(), read_only);
+                        cached.store(made as usize, Relaxed);
+                        made
+                    }
+                    made => made as Id,
+                }
+            }
+            (Some(_), None) => self.gpu.depth_state(&DEFAULT_DEPTH, read_only),
+        };
         if self.bound.depth != depth_state as usize {
             self.bound.depth = depth_state as usize;
             msg!(encoder, "setDepthStencilState:", depth_state => Id; ());
@@ -7119,6 +8112,7 @@ impl Exec {
     }
 
     unsafe fn draw(&mut self, state: &State, draw: Draw, indirect: Option<&Ref<Resource>>) {
+        FRAME_DRAWS.fetch_add(1, Relaxed);
         let Some(vs) = state.stages[VS].shader.as_ref().and_then(|s| s.code()) else {
             return;
         };
@@ -7228,14 +8222,15 @@ impl Exec {
     }
 
     unsafe fn set_counter(&mut self, view: &View, count: u32) {
-        let (Some(counter), Some(value)) =
-            (view.counter(), self.gpu.buffer_with(&count.to_le_bytes()))
-        else {
+        let Some(counter) = view.counter() else {
+            return;
+        };
+        let Some(value) = self.upload_bytes(&count.to_le_bytes()) else {
             return;
         };
         let blit = self.blit();
         msg!(blit, "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:",
-            value.id() => Id, 0usize => usize, counter => Id, 0usize => usize, 4usize => usize; ());
+            value.buffer => Id, value.offset => usize, counter => Id, 0usize => usize, 4usize => usize; ());
     }
 
     unsafe fn set_pipeline(&mut self, encoder: Id, pipe: &Pipe) {
@@ -7335,6 +8330,7 @@ impl Exec {
         if count == 0 || instances == 0 {
             return;
         }
+        self::count(COUNT_STAGED);
         let tessellate = hs.is_some() || ds.is_some();
         let (Some(hs), Some(ds)) = (hs, ds) else {
             if tessellate {
@@ -7371,23 +8367,26 @@ impl Exec {
         if patches == 0 {
             return;
         }
-        let Some(staged) = self.run_vertices(
-            state,
-            (count, start, base, instances, first_instance, indexed),
-            vs,
-        ) else {
+        let early = self.can_go_early(state, HS);
+        let staged = self.on_side(early, SIDE_VERTICES, |ex| {
+            ex.run_vertices(
+                state,
+                (count, start, base, instances, first_instance, indexed),
+                vs,
+            )
+        });
+        let Some(staged) = staged else {
             return;
         };
         let output_points = tess.output_points.max(1);
-        let gpu = self.gpu.clone();
         let total = patches as usize * instances as usize;
         let factor_size = if tess.domain == 2 { 8 } else { 12 };
         let (Some(control), Some(constants), Some(factors)) = (
-            gpu.scratch(
+            self.scratch(
                 total * output_points as usize * hs.shader.output_registers.max(1) as usize * 16,
             ),
-            gpu.scratch(total * tess.patch_registers.max(1) as usize * 16),
-            gpu.scratch(total * factor_size),
+            self.scratch(total * tess.patch_registers.max(1) as usize * 16),
+            self.scratch(total * factor_size),
         ) else {
             return;
         };
@@ -7395,20 +8394,23 @@ impl Exec {
         params.count = patches;
         params.patch_stride = tess.patch_registers;
         let buffers = [
-            (Buffer::StageIn, staged.vertices.id()),
-            (Buffer::StageOut, control.id()),
-            (Buffer::Patches, constants.id()),
-            (Buffer::TessFactors, factors.id()),
+            (Buffer::StageIn, staged.vertices),
+            (Buffer::StageOut, control),
+            (Buffer::Patches, constants),
+            (Buffer::TessFactors, factors),
         ];
-        if !self.run_kernel(
-            state,
-            HS,
-            &hs,
-            &params,
-            staged.indices,
-            &buffers,
-            [patches, instances],
-        ) {
+        let ran = self.on_side(early, SIDE_KERNELS, |ex| {
+            ex.run_kernel(
+                state,
+                HS,
+                &hs,
+                &params,
+                staged.indices,
+                &buffers,
+                [patches, instances],
+            )
+        });
+        if !ran {
             return;
         }
         let encoder = self.render(state);
@@ -7434,13 +8436,10 @@ impl Exec {
             &ds,
             &params,
             None,
-            &[
-                (Buffer::StageIn, control.id()),
-                (Buffer::Patches, constants.id()),
-            ],
+            &[(Buffer::StageIn, control), (Buffer::Patches, constants)],
         );
         msg!(encoder, "setTessellationFactorBuffer:offset:instanceStride:",
-            factors.id() => Id, 0usize => usize, patches as usize * factor_size => usize; ());
+            factors.0 => Id, factors.1 => usize, patches as usize * factor_size => usize; ());
         msg!(encoder, "drawPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:instanceCount:baseInstance:",
             output_points as usize => usize, 0usize => usize, patches as usize => usize, null_mut::<c_void>() => Id, 0usize => usize,
             instances as usize => usize, 0usize => usize; ());
@@ -7482,14 +8481,15 @@ impl Exec {
         if threads == 0 {
             return;
         }
-        let Some(staged) = self.run_vertices(state, draw, vs) else {
+        let early = self.can_go_early(state, GS);
+        let staged = self.on_side(early, SIDE_VERTICES, |ex| ex.run_vertices(state, draw, vs));
+        let Some(staged) = staged else {
             return;
         };
-        let gpu = self.gpu.clone();
         let vertices = threads * geometry.vertices.max(1) as usize;
         let (Some(out), Some(counts)) = (
-            gpu.scratch(vertices * gs.shader.output_registers.max(1) as usize * 16),
-            gpu.scratch(threads * 4),
+            self.scratch(vertices * gs.shader.output_registers.max(1) as usize * 16),
+            self.scratch(threads * 4),
         ) else {
             return;
         };
@@ -7497,12 +8497,15 @@ impl Exec {
         params.count = primitives;
         params.strip = strip as u32;
         let buffers = [
-            (Buffer::StageIn, staged.vertices.id()),
-            (Buffer::StageOut, out.id()),
-            (Buffer::Counts, counts.id()),
+            (Buffer::StageIn, staged.vertices),
+            (Buffer::StageOut, out),
+            (Buffer::Counts, counts),
         ];
         let grid = [primitives, instances * geometry.instances.max(1)];
-        if !self.run_kernel(state, GS, gs, &params, staged.indices, &buffers, grid) {
+        let ran = self.on_side(early, SIDE_KERNELS, |ex| {
+            ex.run_kernel(state, GS, gs, &params, staged.indices, &buffers, grid)
+        });
+        if !ran {
             return;
         }
         let Some(primitive) = (match geometry.output_primitive {
@@ -7527,13 +8530,24 @@ impl Exec {
         if let Some(ps) = &ps {
             self.bind(encoder, 1, ps, &state.stages[PS], &state.ps_uavs);
         }
-        for (kind, buffer) in [(Buffer::StageOut, out.id()), (Buffer::Counts, counts.id())] {
+        for (kind, (buffer, offset)) in [(Buffer::StageOut, out), (Buffer::Counts, counts)] {
             if let Some(at) = slot_of(gs, kind) {
-                self.set_buffer(encoder, 0, buffer, 0, at);
+                self.set_buffer(encoder, 0, buffer, offset, at);
             }
         }
         msg!(encoder, "drawPrimitives:vertexStart:vertexCount:",
             primitive => u64, 0usize => usize, vertices => usize; ());
+    }
+
+    /// Runs `work` on side command buffer `i` if `side`, otherwise as usual.
+    unsafe fn on_side<R>(&mut self, side: bool, i: usize, work: impl FnOnce(&mut Self) -> R) -> R {
+        if !side {
+            return work(self);
+        }
+        self.swap_side(i);
+        let result = work(self);
+        self.swap_side(i);
+        result
     }
 
     /// Runs the vertex shader's `buffer_entry`, which writes each vertex to
@@ -7593,9 +8607,7 @@ impl Exec {
             }
         };
         let registers = vs.shader.output_registers.max(1) as usize;
-        let out = self
-            .gpu
-            .scratch(vertices * instances as usize * registers * 16)?;
+        let out = self.scratch(vertices * instances as usize * registers * 16)?;
         let params = StageParams {
             input_stride: vs.shader.output_registers,
             index_size: ib.map_or(0, |(_, size)| size as u32),
@@ -7607,39 +8619,30 @@ impl Exec {
             patch_stride: 0,
             strip: 0,
         };
-        // A render pass without attachments, as nothing is drawn.
-        self.flush_clears();
-        self.end_encoder();
-        self.begin_pass(
-            PassKey {
-                colors: [None; RT_SLOTS],
-                depth: None,
-                width: 1,
-                height: 1,
-            },
-            &[],
-        );
+        // A render pass without attachments, as nothing is drawn. Draws
+        // like this one after another share it.
+        let key = PassKey {
+            colors: [None; RT_SLOTS],
+            depth: None,
+            width: 1,
+            height: 1,
+        };
+        if self.kind != ENC_RENDER || self.pass.as_ref() != Some(&key) {
+            self.flush_clears();
+            self.end_encoder();
+            self.broke(Broke::Other);
+            self.begin_pass(key, &[]);
+        }
         let encoder = self.encoder.as_ref().map_or(null_mut(), Mtl::id);
         if encoder.is_null() {
             return None;
         }
-        let pipe = self.pipeline(state, PIPE_TO_BUFFER, vs, None, None);
-        let Some(pipe) = pipe else {
-            self.end_encoder();
-            return None;
-        };
+        let pipe = self.pipeline(state, PIPE_TO_BUFFER, vs, None, None)?;
         self.set_pipeline(encoder, &pipe);
         self.bind_vertices(encoder, state, &pipe);
         let no_uavs: [Option<Ref<View>>; UAV_SLOTS] = nones();
         self.bind(encoder, 0, vs, &state.stages[VS], &no_uavs);
-        self.set_stage_buffers(
-            encoder,
-            0,
-            vs,
-            &params,
-            None,
-            &[(Buffer::StageOut, out.id())],
-        );
+        self.set_stage_buffers(encoder, 0, vs, &params, None, &[(Buffer::StageOut, out)]);
         match ib {
             Some((buffer, size)) => {
                 let ty = if size == 4 { 1u64 } else { 0 };
@@ -7653,7 +8656,6 @@ impl Exec {
                     0u64 => u64, start as usize => usize, count as usize => usize, instances as usize => usize, first_instance as usize => usize; ());
             }
         }
-        self.end_encoder();
         let indices = ib.map(|(buffer, _)| (buffer, state.ib_offset as usize));
         Some(Staged {
             vertices: out,
@@ -7670,7 +8672,7 @@ impl Exec {
         code: &Compiled,
         params: &StageParams,
         indices: Option<(Id, usize)>,
-        buffers: &[(Buffer, Id)],
+        buffers: &[(Buffer, (Id, usize))],
     ) {
         if let Some(at) = slot_of(code, Buffer::Params) {
             let bytes = std::slice::from_raw_parts(
@@ -7683,9 +8685,9 @@ impl Exec {
             let (buffer, offset) = indices.unwrap_or((self.gpu.zeros.id(), 0));
             self.set_buffer(encoder, stage, buffer, offset, at);
         }
-        for &(kind, buffer) in buffers {
+        for &(kind, (buffer, offset)) in buffers {
             if let Some(at) = slot_of(code, kind) {
-                self.set_buffer(encoder, stage, buffer, 0, at);
+                self.set_buffer(encoder, stage, buffer, offset, at);
             }
         }
     }
@@ -7699,7 +8701,7 @@ impl Exec {
         code: &Arc<Compiled>,
         params: &StageParams,
         indices: Option<(Id, usize)>,
-        buffers: &[(Buffer, Id)],
+        buffers: &[(Buffer, (Id, usize))],
         grid: [u32; 2],
     ) -> bool {
         let Some(pipeline) = compute_pipeline(&self.gpu, code) else {
@@ -7734,6 +8736,7 @@ impl Exec {
         groups: [u32; 3],
         indirect: Option<(&Ref<Resource>, u32)>,
     ) {
+        FRAME_DRAWS.fetch_add(1, Relaxed);
         let Some(cs) = state.stages[CS].shader.as_ref().and_then(|s| s.code()) else {
             return;
         };
@@ -7776,7 +8779,7 @@ impl Exec {
 
 /// What a vertex shader wrote for a hull or geometry shader.
 struct Staged {
-    vertices: Mtl,
+    vertices: (Id, usize),
     params: StageParams,
     /// The draw's index buffer and where its indices start.
     indices: Option<(Id, usize)>,
@@ -7797,7 +8800,7 @@ unsafe fn make_pipeline(
     vs: &Compiled,
     tessellation: Option<&Tessellation>,
     ps: Option<&Arc<Compiled>>,
-    layout: Option<&InputLayout>,
+    layout: Option<&[Element]>,
     blend: &BlendDesc,
 ) -> Option<Pipe> {
     autoreleasepool(|| {
@@ -7828,7 +8831,7 @@ unsafe fn make_pipeline(
             // Each attribute the function reads, with the layout's element
             // for it. Direct3D matches them by semantic, even ones named like
             // system values, such as an "SV_Position" that isn't one.
-            let elements = layout.map_or(&[][..], |l| &l.elements[..]);
+            let elements = layout.unwrap_or(&[]);
             let reads: Vec<(u32, u8, Option<&Element>)> = vs
                 .uses
                 .attributes
@@ -8053,14 +9056,14 @@ unsafe fn make_pipeline(
 
 unsafe fn compute_pipeline(gpu: &Gpu, cs: &Compiled) -> Option<Id> {
     let mut pipelines = lock(&gpu.compute_pipelines);
-    let pipeline = pipelines.entry(cs.key).or_insert_with(|| {
+    let pipeline = pipelines.entry(cs.key).or_insert_with(|| compile_wait(|| {
         let mut error: Id = null_mut();
         let state = msg!(gpu.device, "newComputePipelineStateWithFunction:error:", cs.function.id() => Id, &mut error => *mut Id);
         if state.is_null() {
             crate::log!("d3d11: Metal can't make a compute pipeline: {}\n{}", autoreleasepool(|| error_text(error)), cs.shader.msl);
         }
         Mtl::owned(state)
-    });
+    }));
     pipeline.as_ref().map(Mtl::id)
 }
 
@@ -8144,10 +9147,10 @@ impl Exec {
             bottom: layout.height,
             back: layout.depth,
         };
-        let blit = self.blit();
+        let blit = self.upload_blit(r);
         upload_texture(
             blit,
-            &self.gpu,
+            &mut |size| self.upload(size),
             r,
             sub,
             region,
@@ -8169,19 +9172,22 @@ impl Exec {
         }
         let completed = self.gpu.completed.load(Relaxed);
         let mut m = lock(memory);
-        let fresh = match m.spare.iter().position(|(_, serial)| *serial <= completed) {
-            Some(i) => m.spare.swap_remove(i).0,
-            None => match self.gpu.new_buffer(r.desc.width as usize) {
+        let fresh = match m.spare.front() {
+            Some((_, serial)) if *serial <= completed => m.spare.pop_front().unwrap().0,
+            _ => match (self.gpu.reuse_buffer(r.desc.width as usize))
+                .or_else(|| self.gpu.new_buffer(r.desc.width as usize))
+            {
                 Some(buffer) => buffer,
                 None => return,
             },
         };
         m.data = buffer_contents(fresh.id());
         let old = std::mem::replace(&mut m.current, fresh);
-        m.spare.push((old, used));
+        m.spare.push_back((old, used));
         r.used.store(0, Relaxed);
         // Nothing has written the new memory but the CPU.
         r.written.store(0, Relaxed);
+        r.main_written.store(0, Relaxed);
     }
 
     /// Writes a deferred context's mapped memory into a resource.
@@ -8243,15 +9249,15 @@ impl Exec {
                     ptr::copy_nonoverlapping(data, m.data.add(start), end - start);
                 } else {
                     let bytes = std::slice::from_raw_parts(data, end - start);
-                    let Some(temporary) = self.gpu.buffer_with(bytes) else {
+                    let Some(temporary) = self.upload_bytes(bytes) else {
                         return;
                     };
                     let target = lock(memory).current.id();
-                    let blit = self.blit();
+                    let blit = self.upload_blit(r);
                     msg!(blit, "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:",
-                        temporary.id() => Id, 0usize => usize, target => Id, start => usize, end - start => usize; ());
+                        temporary.buffer => Id, temporary.offset => usize, target => Id, start => usize, end - start => usize; ());
                     // The CPU's copy is behind until the GPU runs this.
-                    self.mark_written(r);
+                    self.mark_uploaded(r);
                 }
             }
             Kind::Texture(_) => {
@@ -8262,8 +9268,17 @@ impl Exec {
                 let Some(region) = clip_box(region.unwrap_or(whole_box(size)), size) else {
                     return;
                 };
-                let blit = self.blit();
-                upload_texture(blit, &self.gpu, r, sub, region, data, row, slice);
+                let blit = self.upload_blit(r);
+                upload_texture(
+                    blit,
+                    &mut |size| self.upload(size),
+                    r,
+                    sub,
+                    region,
+                    data,
+                    row,
+                    slice,
+                );
                 self.mark(r);
             }
             Kind::Staging(staging) => {
@@ -8396,6 +9411,7 @@ impl Exec {
                 }
                 self.mark(src);
                 self.mark(dst);
+                self.wrote(dst);
             }
             (Kind::Staging(to), Kind::Texture(from)) => {
                 let Some((origin, size, src_mip, src_slice)) = copy_region(src, src_sub, region)
@@ -8479,7 +9495,7 @@ impl Exec {
                 let blit = self.blit();
                 upload_texture(
                     blit,
-                    &self.gpu,
+                    &mut |size| self.upload(size),
                     dst,
                     dst_sub,
                     place,
@@ -8488,6 +9504,7 @@ impl Exec {
                     layout.slice,
                 );
                 self.mark(dst);
+                self.wrote(dst);
             }
             (Kind::Staging(to), Kind::Staging(from)) => {
                 let (Some(from_layout), Some(to_layout)) = (
@@ -8676,13 +9693,13 @@ impl Exec {
             if bytes.is_empty() {
                 return;
             }
-            let Some(temporary) = self.gpu.buffer_with(&bytes) else {
+            let Some(temporary) = self.upload_bytes(&bytes) else {
                 return;
             };
             let target = lock(memory).current.id();
             let blit = self.blit();
             msg!(blit, "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:",
-                temporary.id() => Id, 0usize => usize, target => Id, view.first_byte => usize, bytes.len() => usize; ());
+                temporary.buffer => Id, temporary.offset => usize, target => Id, view.first_byte => usize, bytes.len() => usize; ());
             self.mark_written(r);
             return;
         }
@@ -8703,7 +9720,7 @@ impl Exec {
         };
         let layout = sub_layout(info, width, height, depth);
         let bytes: Vec<u8> = pixel.iter().copied().cycle().take(layout.size()).collect();
-        let Some(temporary) = self.gpu.buffer_with(&bytes) else {
+        let Some(temporary) = self.upload_bytes(&bytes) else {
             return;
         };
         let blit = self.blit();
@@ -8719,7 +9736,7 @@ impl Exec {
         };
         for slice in view.first_slice..view.first_slice + view.slices {
             msg!(blit, "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:",
-                temporary.id() => Id, 0usize => usize, layout.row => usize, image => usize, size => MTLSize,
+                temporary.buffer => Id, temporary.offset => usize, layout.row => usize, image => usize, size => MTLSize,
                 texture.mtl.id() => Id, slice as usize => usize, mip.min(texture.levels - 1) as usize => usize, MTLOrigin::default() => MTLOrigin; ());
         }
         self.mark_written(r);
@@ -8749,6 +9766,7 @@ impl Exec {
         let blit = self.blit();
         msg!(blit, "generateMipmapsForTexture:", part.id() => Id; ());
         self.mark(&view.resource);
+        self.wrote(&view.resource);
     }
 
     unsafe fn resolve(
@@ -8801,8 +9819,10 @@ impl Exec {
         msg!(attachment, "setResolveSlice:", dst_slice as usize => usize; ());
         let encoder = msg!(commands, "renderCommandEncoderWithDescriptor:", desc => Id);
         msg!(encoder, "endEncoding"; ());
+        self.broke(Broke::Other);
         self.mark(src);
         self.mark(dst);
+        self.wrote(dst);
     }
 
     unsafe fn begin_query(&mut self, query: &Ref<Query>) {
@@ -8909,33 +9929,57 @@ impl Exec {
     }
 
     /// Draws a back buffer into a window's next drawable and shows it.
-    unsafe fn present(&mut self, back: &Resource, layer: Option<Id>, sync: u32, latency: u32) {
+    unsafe fn present(
+        &mut self,
+        back: &Resource,
+        layer: Option<Id>,
+        scaling: &Mutex<Upscaling>,
+        sync: u32,
+        latency: u32,
+    ) {
         self.flush_clears();
         self.end_encoder();
         if let (Some(layer), Some(texture)) = (layer, back.texture()) {
             msg!(layer, "setDisplaySyncEnabled:", sync > 0 => bool; ());
             let drawable = Mtl::retain(msg!(layer, "nextDrawable"));
             let pixel = msg!(layer, "pixelFormat"; u64);
-            if let (Some(drawable), Some(pipeline)) = (drawable, self.gpu.present_pipeline(pixel)) {
+            if let Some(drawable) = drawable {
                 let commands = self.commands();
                 let target = msg!(drawable.id(), "texture");
-                let desc = msg!(class!("MTLRenderPassDescriptor"), "renderPassDescriptor");
-                let attachment = msg!(msg!(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0usize => usize);
-                msg!(attachment, "setTexture:", target => Id; ());
-                msg!(attachment, "setLoadAction:", MTL_DONT_CARE => u64; ());
-                msg!(attachment, "setStoreAction:", MTL_STORE => u64; ());
-                let encoder = msg!(commands, "renderCommandEncoderWithDescriptor:", desc => Id);
-                msg!(encoder, "setRenderPipelineState:", pipeline => Id; ());
-                msg!(encoder, "setFragmentTexture:atIndex:", texture.mtl.id() => Id, 0usize => usize; ());
-                msg!(encoder, "setFragmentSamplerState:atIndex:", self.gpu.present_sampler.id() => Id, 0usize => usize; ());
-                msg!(encoder, "drawPrimitives:vertexStart:vertexCount:", 3u64 => u64, 0usize => usize, 3usize => usize; ());
-                msg!(encoder, "endEncoding"; ());
-                msg!(commands, "presentDrawable:", drawable.id() => Id; ());
-                self.mark(back);
+                let size = (
+                    msg!(target, "width"; usize) as u32,
+                    msg!(target, "height"; usize) as u32,
+                );
+                let upscaled = self.upscale(&mut lock(scaling), back, texture, size);
+                let image = upscaled.unwrap_or(texture.mtl.id());
+                // MetalFX's spatial scaler leaves the picture soft.
+                let sharpness = upscaled.map(|_| sharpness());
+                let pipeline = self.gpu.present_pipeline(pixel, sharpness.is_some());
+                if let Some(pipeline) = pipeline {
+                    let desc = msg!(class!("MTLRenderPassDescriptor"), "renderPassDescriptor");
+                    let attachment = msg!(msg!(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0usize => usize);
+                    msg!(attachment, "setTexture:", target => Id; ());
+                    msg!(attachment, "setLoadAction:", MTL_DONT_CARE => u64; ());
+                    msg!(attachment, "setStoreAction:", MTL_STORE => u64; ());
+                    let encoder = msg!(commands, "renderCommandEncoderWithDescriptor:", desc => Id);
+                    msg!(encoder, "setRenderPipelineState:", pipeline => Id; ());
+                    msg!(encoder, "setFragmentTexture:atIndex:", image => Id, 0usize => usize; ());
+                    msg!(encoder, "setFragmentSamplerState:atIndex:", self.gpu.present_sampler.id() => Id, 0usize => usize; ());
+                    if let Some(sharpness) = sharpness {
+                        msg!(encoder, "setFragmentBytes:length:atIndex:", (&raw const sharpness).cast::<c_void>() => *const c_void, 4usize => usize, 0usize => usize; ());
+                    }
+                    msg!(encoder, "drawPrimitives:vertexStart:vertexCount:", 3u64 => u64, 0usize => usize, 3usize => usize; ());
+                    msg!(encoder, "endEncoding"; ());
+                    msg!(commands, "presentDrawable:", drawable.id() => Id; ());
+                    self.mark(back);
+                }
             }
         }
         self.commands();
         let frame = self.serial;
+        if let Some(times) = &mut self.gpu_times {
+            times.frame_ends(frame);
+        }
         self.flush();
         // Don't let the CPU get more than a few frames ahead of the GPU.
         self.frames.push_back(frame);
@@ -8944,6 +9988,102 @@ impl Exec {
             self.wait(oldest);
         }
     }
+
+    /// Scales a back buffer up to `size` with MetalFX, if it's smaller.
+    /// Gives the texture it's scaled into.
+    unsafe fn upscale(
+        &mut self,
+        scaling: &mut Upscaling,
+        back: &Resource,
+        texture: &Texture,
+        size: (u32, u32),
+    ) -> Option<Id> {
+        let (width, height) = (back.desc.width, back.desc.height);
+        if !needs_upscale((width, height), size) || back.desc.samples > 1 {
+            return None;
+        }
+        let device = self.gpu.device;
+        if !can_upscale(device) {
+            return None;
+        }
+        let key = (width, height, size.0, size.1, texture.pixel);
+        if scaling.key != Some(key) {
+            *scaling = Upscaling {
+                key: Some(key),
+                ..Upscaling::default()
+            };
+        }
+        scaling.steady = scaling.steady.saturating_add(1);
+        if scaling.made.is_none() && !scaling.tried && scaling.steady >= STEADY_PRESENTS {
+            scaling.tried = true;
+            scaling.made = new_scaler(device, (width, height), size, texture.pixel);
+            match scaling.made {
+                Some(_) => crate::log!(
+                    "d3d11: MetalFX scales the picture from {width} by {height} to {} by {}",
+                    size.0,
+                    size.1
+                ),
+                None => crate::log!(
+                    "d3d11: MetalFX can't scale the picture from {width} by {height} to {} by {}",
+                    size.0,
+                    size.1
+                ),
+            }
+        }
+        let (scaler, output) = scaling.made.as_ref()?;
+        let commands = self.commands();
+        let scaler = scaler.id();
+        msg!(scaler, "setColorTexture:", texture.mtl.id() => Id; ());
+        msg!(scaler, "setOutputTexture:", output.id() => Id; ());
+        msg!(scaler, "setInputContentWidth:", width as usize => usize; ());
+        msg!(scaler, "setInputContentHeight:", height as usize => usize; ());
+        msg!(scaler, "encodeToCommandBuffer:", commands => Id; ());
+        Some(output.id())
+    }
+}
+
+/// Whether a back buffer of size `back` is scaled up to a drawable of size
+/// `size`: if it's larger one way or both, and smaller neither way.
+pub fn needs_upscale(back: (u32, u32), size: (u32, u32)) -> bool {
+    size.0 >= back.0 && size.1 >= back.1 && size != back
+}
+
+/// Makes MetalFX's spatial scaler for these sizes and Metal pixel format,
+/// and the texture it draws into.
+unsafe fn new_scaler(
+    device: Id,
+    (width, height): (u32, u32),
+    size: (u32, u32),
+    pixel: u64,
+) -> Option<(Mtl, Mtl)> {
+    let desc = Mtl::owned(msg!(
+        msg!(class!("MTLFXSpatialScalerDescriptor"), "alloc"),
+        "init"
+    ))?;
+    let d = desc.id();
+    msg!(d, "setInputWidth:", width as usize => usize; ());
+    msg!(d, "setInputHeight:", height as usize => usize; ());
+    msg!(d, "setOutputWidth:", size.0 as usize => usize; ());
+    msg!(d, "setOutputHeight:", size.1 as usize => usize; ());
+    msg!(d, "setColorTextureFormat:", pixel => u64; ());
+    msg!(d, "setOutputTextureFormat:", pixel => u64; ());
+    msg!(d, "setColorProcessingMode:", color_processing(pixel) => isize; ());
+    let scaler = Mtl::owned(msg!(d, "newSpatialScalerWithDevice:", device => Id))?;
+    let usage = msg!(scaler.id(), "outputTextureUsage"; u64) | MTL_USAGE_SHADER_READ;
+    let tex = msg!(class!("MTLTextureDescriptor"), "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
+        pixel => u64, size.0 as usize => usize, size.1 as usize => usize, false => bool);
+    msg!(tex, "setStorageMode:", MTL_STORAGE_PRIVATE => u64; ());
+    msg!(tex, "setUsage:", usage => u64; ());
+    let output = Mtl::owned(msg!(device, "newTextureWithDescriptor:", tex => Id))?;
+    Some((scaler, output))
+}
+
+/// MetalFX's color processing mode for a back buffer of this Metal pixel
+/// format: linear (1) for floats, whose values are linear and as the
+/// drawable clips them at 1, and perceptual (0) for colors as they're
+/// shown. MetalFX takes nothing else for sRGB textures.
+pub fn color_processing(pixel: u64) -> isize {
+    if pixel == MTL_PIXEL_RGBA16F { 1 } else { 0 }
 }
 
 /// Where a copy reads from a texture: origin, size, mip and slice.
@@ -9191,7 +10331,7 @@ impl Context {
     /// Runs a call now, and records it too if this context is deferred.
     /// Deferred contexts have no Metal link, so only their bindings change.
     fn run(&self, call: impl Fn(&mut Imm) + Send + Sync + 'static) {
-        autoreleasepool(|| call(&mut lock(&self.imm)));
+        call(&mut lock(&self.imm));
         if self.deferred {
             lock(&self.commands).push(Box::new(call));
         }
@@ -9249,6 +10389,34 @@ unsafe fn set_counters(context: &Context, views: &[Option<Ref<View>>], counts: *
     }
 }
 
+/// The `i`th of a list the game passed, which may be null.
+unsafe fn item<T>(list: *const *mut T, i: usize) -> Option<Ref<T>> {
+    if list.is_null() {
+        None
+    } else {
+        Ref::from_raw(*list.add(i))
+    }
+}
+
+/// Sets slots on the immediate context straight away, which the game calls
+/// thousands of times a frame, so without making a list.
+unsafe fn set_now<T>(
+    context: &Context,
+    start: u32,
+    count: u32,
+    list: *const *mut T,
+    mut set: impl FnMut(&mut Imm, usize, Option<Ref<T>>),
+) -> bool {
+    if context.deferred {
+        return false;
+    }
+    let mut imm = lock(&context.imm);
+    for i in 0..count as usize {
+        set(&mut imm, start as usize + i, item(list, i));
+    }
+    true
+}
+
 unsafe fn set_slots<T>(slots: &mut [Option<Ref<T>>], start: u32, list: &[Option<Ref<T>>]) {
     for (i, item) in list.iter().enumerate() {
         if let Some(slot) = slots.get_mut(start as usize + i) {
@@ -9275,6 +10443,14 @@ unsafe extern "win64" fn set_cbs<const S: usize>(
     count: u32,
     list: *const *mut Resource,
 ) {
+    let set = |imm: &mut Imm, slot: usize, cb| {
+        if let Some(slot) = imm.st.stages[S].cbs.get_mut(slot) {
+            *slot = cb;
+        }
+    };
+    if set_now(&*this, start, count, list, set) {
+        return;
+    }
     let list = refs(list, count);
     (*this).run(move |imm| set_slots(&mut imm.st.stages[S].cbs, start, &list));
 }
@@ -9285,6 +10461,15 @@ unsafe extern "win64" fn set_srvs<const S: usize>(
     count: u32,
     list: *const *mut View,
 ) {
+    let set = |imm: &mut Imm, slot: usize, view: Option<Ref<View>>| {
+        let view = view.filter(|view| !imm.st.writing(view));
+        if let Some(slot) = imm.st.stages[S].srvs.get_mut(slot) {
+            *slot = view;
+        }
+    };
+    if set_now(&*this, start, count, list, set) {
+        return;
+    }
     let list = refs(list, count);
     (*this).run(move |imm| {
         let list: Vec<_> = list
@@ -9301,6 +10486,14 @@ unsafe extern "win64" fn set_samplers<const S: usize>(
     count: u32,
     list: *const *mut StateObject,
 ) {
+    let set = |imm: &mut Imm, slot: usize, sampler| {
+        if let Some(slot) = imm.st.stages[S].samplers.get_mut(slot) {
+            *slot = sampler;
+        }
+    };
+    if set_now(&*this, start, count, list, set) {
+        return;
+    }
     let list = refs(list, count);
     (*this).run(move |imm| set_slots(&mut imm.st.stages[S].samplers, start, &list));
 }
@@ -9585,6 +10778,20 @@ unsafe extern "win64" fn ctx_ia_set_vertex_buffers(
     strides: *const u32,
     offsets: *const u32,
 ) {
+    let number = |list: *const u32, i: usize| if list.is_null() { 0 } else { *list.add(i) };
+    let set = |imm: &mut Imm, slot: usize, buffer| {
+        if let Some(vb) = imm.st.vbs.get_mut(slot) {
+            let i = slot - start as usize;
+            *vb = VertexBuffer {
+                buffer,
+                stride: number(strides, i),
+                offset: number(offsets, i),
+            };
+        }
+    };
+    if set_now(&*this, start, count, list, set) {
+        return;
+    }
     let buffers = refs(list, count);
     let strides: Vec<u32> = (0..count as usize)
         .map(|i| {
@@ -10417,6 +11624,7 @@ pub struct SwapChain {
     frame_rate: Mutex<FrameRate>,
     /// The layer we set up, and how: (layer, pixel format, width, height).
     layer: Mutex<(usize, u64, u32, u32)>,
+    upscaling: Mutex<Upscaling>,
 }
 
 static SWAP_CHAIN_IIDS: [Guid; 3] = [
@@ -10545,6 +11753,7 @@ unsafe fn new_swap_chain(
         presents: AtomicU32::new(0),
         frame_rate: Mutex::new(FrameRate::default()),
         layer: Mutex::new((0, 0, 0, 0)),
+        upscaling: Mutex::default(),
     }))
 }
 
@@ -10568,19 +11777,39 @@ unsafe extern "win64" fn swap_chain_get_device(
 unsafe fn setup_layer(chain: &SwapChain, desc: &SwapChainDesc) -> Option<Id> {
     let layer = window_layer(desc.OutputWindow)?;
     let pixel = layer_pixel(desc.BufferDesc.Format);
-    let (width, height) = (desc.BufferDesc.Width, desc.BufferDesc.Height);
+    let back = (desc.BufferDesc.Width, desc.BufferDesc.Height);
+    // In full screen, a back buffer smaller than the layer is shown at the
+    // layer's size, which MetalFX scales it up to. A window's is scaled by
+    // Core Animation, which costs nothing.
+    let upscale = desc.SampleCount <= 1
+        && is_full_screen(desc.OutputWindow)
+        && can_upscale(chain.device.gpu.device);
+    let (width, height) = drawable_size(back, layer_size(layer).filter(|_| upscale));
     let mut setup = lock(&chain.layer);
     if setup.0 != layer as usize {
         msg!(layer, "setDevice:", chain.device.gpu.device => Id; ());
         msg!(layer, "setFramebufferOnly:", true => bool; ());
     }
     if *setup != (layer as usize, pixel, width, height) {
-        crate::log!("d3d11: the swap chain shows {width} by {height}");
+        crate::log!(
+            "d3d11: the swap chain shows {} by {} at {width} by {height}",
+            back.0,
+            back.1
+        );
         msg!(layer, "setPixelFormat:", pixel => u64; ());
         msg!(layer, "setDrawableSize:", CGSize { width: width as f64, height: height as f64 } => CGSize; ());
         *setup = (layer as usize, pixel, width, height);
     }
     Some(layer)
+}
+
+/// The size of a swap chain's drawables: its back buffer's, or the
+/// layer's size in pixels if [`needs_upscale`] scales it up to that.
+pub fn drawable_size(back: (u32, u32), layer: Option<(u32, u32)>) -> (u32, u32) {
+    match layer {
+        Some(layer) if needs_upscale(back, layer) => layer,
+        _ => back,
+    }
 }
 
 unsafe extern "win64" fn swap_chain_present(this: *mut SwapChain, sync: u32, flags: u32) -> i32 {
@@ -10594,15 +11823,35 @@ unsafe extern "win64" fn swap_chain_present(this: *mut SwapChain, sync: u32, fla
     };
     let desc = *lock(&chain.desc);
     let latency = chain.device.latency.load(Relaxed);
+    let start = Instant::now();
     autoreleasepool(|| {
         let layer = setup_layer(chain, &desc);
-        lock(&chain.device.context().imm).exec(|ex, _| ex.present(&buffer, layer, sync, latency));
+        lock(&chain.device.context().imm)
+            .exec(|ex, _| ex.present(&buffer, layer, &chain.upscaling, sync, latency));
     });
     chain.presents.fetch_add(1, Relaxed);
+    let draws = FRAME_DRAWS.swap(0, Relaxed);
+    let wait_ns = FRAME_WAIT_NS.swap(0, Relaxed);
+    let encoders = FRAME_ENCODERS.each_ref().map(|c| c.swap(0, Relaxed));
+    let again = FRAME_AGAIN.each_ref().map(|c| c.swap(0, Relaxed));
+    if let Some(log) = frame_log() {
+        let now = Instant::now();
+        let present_ms = now.saturating_duration_since(start).as_secs_f64() * 1000.0;
+        let all = encoders[COUNT_RENDER] + encoders[COUNT_BLIT] + encoders[COUNT_COMPUTE];
+        lock(log).present(now, present_ms, draws, wait_ns as f64 / 1e6, all);
+    }
     if super::loader::logging()
         && let Some(rate) = lock(&chain.frame_rate).present(Instant::now())
     {
-        crate::log!("d3d11: {rate:.1} frames a second");
+        let [render, blit, compute, staged] = encoders;
+        let [again, blits, computes, clears, others, flushes] = again;
+        crate::log!(
+            "d3d11: {rate:.1} frames a second; the last had {draws} draws, {render} render \
+             passes, {blit} blits, {compute} compute passes and {staged} staged draws. \
+             {again} passes went on with the last one's targets, after {blits} blits, \
+             {computes} compute passes, {clears} clears, {others} other passes and \
+             {flushes} flushes"
+        );
     }
     S_OK
 }

@@ -5,6 +5,7 @@
 //! updates the Windows version, and sets the game's launch option so that
 //! Steam's Play button starts it with justOnMac.
 
+pub mod frames;
 pub mod launcher;
 pub mod mac;
 pub mod objc;

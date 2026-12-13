@@ -1053,10 +1053,14 @@ pub mod handles {
     use std::cell::{RefCell, UnsafeCell};
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
+    use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, RwLock, RwLockWriteGuard};
     use std::time::{Duration, Instant};
 
     use super::{lock, thread_key};
+
+    fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+        lock.write().unwrap_or_else(|e| e.into_inner())
+    }
 
     /// `GetCurrentProcess()`, which is also `INVALID_HANDLE_VALUE`.
     pub const CURRENT_PROCESS: usize = usize::MAX;
@@ -1077,7 +1081,7 @@ pub mod handles {
         }
     }
 
-    static OBJECTS: LazyLock<Mutex<HashMap<usize, Arc<dyn Object>>>> =
+    static OBJECTS: LazyLock<RwLock<HashMap<usize, Arc<dyn Object>>>> =
         LazyLock::new(Default::default);
     /// Windows handles are multiples of 4 and never 0.
     static NEXT: AtomicUsize = AtomicUsize::new(0x100);
@@ -1085,7 +1089,7 @@ pub mod handles {
     /// Makes a handle for `object`.
     pub fn insert(object: Arc<dyn Object>) -> usize {
         let handle = NEXT.fetch_add(4, Ordering::Relaxed);
-        lock(&OBJECTS).insert(handle, object);
+        write(&OBJECTS).insert(handle, object);
         handle
     }
 
@@ -1095,7 +1099,11 @@ pub mod handles {
         match handle {
             CURRENT_PROCESS => Some(super::current_process()),
             CURRENT_THREAD => Some(super::current_thread()),
-            _ => lock(&OBJECTS).get(&handle).cloned(),
+            _ => OBJECTS
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&handle)
+                .cloned(),
         }
     }
 
@@ -1109,7 +1117,7 @@ pub mod handles {
     pub fn close(handle: usize) -> bool {
         match handle {
             CURRENT_PROCESS | CURRENT_THREAD => true,
-            _ => lock(&OBJECTS).remove(&handle).is_some(),
+            _ => write(&OBJECTS).remove(&handle).is_some(),
         }
     }
 
@@ -1401,25 +1409,26 @@ pub mod handles {
             return false;
         }
         let now = Instant::now();
-        let waiters = waitable.waiters(&locked, |waiters| waiters.clone());
-        for waiter in waiters {
-            // Taking an auto-reset event resets it, so nobody after gets it.
-            let ended = waiter.wait(&locked, |wait| match wait {
+        let mut waiters = waitable.waiters(&locked, |waiters| waiters.clone());
+        // Taking an auto-reset event resets it, so nobody after gets it.
+        waiters.retain(|waiter| {
+            waiter.wait(&locked, |wait| match wait {
                 Some(wait) if wait.done.is_none() => {
                     wait.done = complete(&locked, &wait.objects, wait.all, waiter.key, now);
                     wait.done.is_some()
                 }
                 _ => false,
-            });
-            if ended {
-                waiter.wake.notify_one();
-            }
-        }
+            })
+        });
         waitable.with(&locked, |signal| {
             if let Signal::Event { set, .. } = signal {
                 *set = false;
             }
         });
+        drop(locked);
+        for waiter in waiters {
+            waiter.wake.notify_one();
+        }
         true
     }
 
@@ -1498,16 +1507,37 @@ pub mod handles {
             work(unsafe { &mut *self.waiters.get() })
         }
 
-        /// Changes the signal, then wakes the threads waiting for it so they
-        /// look again.
+        /// Changes the signal, then ends the waits it lets end, in the order
+        /// they started, and wakes only those threads. Waking every waiter
+        /// to look again would wake all of a job system's threads for each
+        /// job, and they'd queue for `SIGNALS`. They wake once it's
+        /// unlocked, so they don't wake only to wait for it.
         pub fn change<R>(&self, work: impl FnOnce(&mut Signal) -> R) -> R {
             let locked = lock(&SIGNALS);
             let result = self.with(&locked, work);
+            let now = Instant::now();
+            // A timer that will go off later wakes its waiters, so they
+            // sleep until then.
+            let timed = self.with(&locked, |signal| signal.due().is_some());
+            let mut wake = Vec::new();
             self.waiters(&locked, |waiters| {
                 for waiter in waiters.iter() {
-                    waiter.wake.notify_one();
+                    let ended = waiter.wait(&locked, |wait| match wait {
+                        Some(wait) if wait.done.is_none() => {
+                            wait.done = complete(&locked, &wait.objects, wait.all, waiter.key, now);
+                            wait.done.is_some()
+                        }
+                        _ => false,
+                    });
+                    if ended || timed {
+                        wake.push(waiter.clone());
+                    }
                 }
             });
+            drop(locked);
+            for waiter in wake {
+                waiter.wake.notify_one();
+            }
             result
         }
 
