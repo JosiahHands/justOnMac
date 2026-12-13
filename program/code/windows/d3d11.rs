@@ -567,8 +567,21 @@ enum Broke {
 /// since the last Present, in nanoseconds.
 static FRAME_WAIT_NS: AtomicU64 = AtomicU64::new(0);
 
+/// Time the GPU was busy with command buffers that finished since the last
+/// Present, in nanoseconds. Command buffers that overlap count once.
+static FRAME_GPU_NS: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// Whether this is a background compile thread, whose waits don't
+    /// hold up a frame.
+    static COMPILE_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Runs `work`, counting its time as waiting for a compile.
 fn compile_wait<T>(work: impl FnOnce() -> T) -> T {
+    if COMPILE_THREAD.get() {
+        return work();
+    }
     let start = Instant::now();
     let result = work();
     FRAME_WAIT_NS.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
@@ -1621,7 +1634,11 @@ struct Gpu {
     /// Every shader the game made, by a hash of its bytecode, compiled or
     /// compiling.
     libraries: Mutex<HashMap<u64, Arc<Pending>>>,
-    pipelines: Mutex<HashMap<PipeKey, Option<Arc<Pipe>>>>,
+    pipelines: Mutex<HashMap<PipeKey, Arc<PipeSlot>>>,
+    /// How often Metal failed to make each pipeline.
+    pipe_failures: Mutex<HashMap<PipeKey, u32>>,
+    /// Which pipelines from the cache file this device queued to make.
+    prebuilds: Mutex<HashSet<usize>>,
     compute_pipelines: Mutex<HashMap<u64, Option<Mtl>>>,
     depth_states: Mutex<HashMap<(u64, u32), Mtl>>,
     /// A depth state that tests and writes nothing.
@@ -1687,6 +1704,8 @@ impl Gpu {
             next_visibility: AtomicU32::new(0),
             libraries: Mutex::default(),
             pipelines: Mutex::default(),
+            pipe_failures: Mutex::default(),
+            prebuilds: Mutex::default(),
             compute_pipelines: Mutex::default(),
             depth_states: Mutex::default(),
             no_depth,
@@ -1701,6 +1720,28 @@ impl Gpu {
 
     /// Shared memory of `size` bytes that a released buffer had, if the GPU
     /// is done with it. It holds what that buffer last had.
+    /// The place for a pipeline, made or not.
+    fn pipe_slot(&self, key: &PipeKey) -> Arc<PipeSlot> {
+        lock(&self.pipelines)
+            .entry(key.clone())
+            .or_default()
+            .clone()
+    }
+
+    /// Metal couldn't make a pipeline. The next draw tries again, a few
+    /// times, as some errors pass.
+    fn pipe_failed(&self, key: &PipeKey, slot: &Arc<PipeSlot>) {
+        let mut failures = lock(&self.pipe_failures);
+        let tries = failures.entry(key.clone()).or_default();
+        *tries += 1;
+        if *tries < PIPE_TRIES {
+            let mut pipelines = lock(&self.pipelines);
+            if pipelines.get(key).is_some_and(|s| Arc::ptr_eq(s, slot)) {
+                pipelines.remove(key);
+            }
+        }
+    }
+
     fn reuse_buffer(&self, size: usize) -> Option<Mtl> {
         let completed = self.completed.load(Relaxed);
         lock(&self.buffer_pool).take(size, completed)
@@ -2282,6 +2323,7 @@ fn compile_later(pending: Arc<Pending>) {
 }
 
 fn compile_thread() {
+    COMPILE_THREAD.set(true);
     loop {
         let (shader, pipeline) = {
             let mut queue = lock(&COMPILE_QUEUE);
@@ -2408,6 +2450,16 @@ unsafe fn build(device: Id, key: u64, shader: Translated) -> Option<Arc<Compiled
 
 const PIPE_MAGIC: &[u8; 8] = b"JOMPIP01";
 
+/// A pipeline, made once by whichever thread gets to it first while
+/// others wait, or None if Metal couldn't make it.
+#[derive(Default)]
+struct PipeSlot {
+    made: OnceLock<Option<Arc<Pipe>>>,
+}
+
+/// How many times to try making a pipeline that Metal fails to make.
+const PIPE_TRIES: u32 = 3;
+
 /// What a pipeline is made from.
 struct Prebuild {
     gpu: Arc<Gpu>,
@@ -2418,8 +2470,9 @@ struct Prebuild {
 
 #[derive(Default)]
 struct PipeCache {
-    /// Pipelines from the file not made yet: key, layout and blend.
-    waiting: Vec<Option<(PipeKey, Option<Vec<Element>>, BlendDesc)>>,
+    /// Pipelines from the file: key, layout and blend. Each device makes
+    /// the ones it can (see `Gpu::prebuilds`).
+    waiting: Vec<(PipeKey, Option<Vec<Element>>, BlendDesc)>,
     /// Which of those use each shader.
     by_shader: HashMap<u64, Vec<usize>>,
     /// Every pipeline in the file.
@@ -2457,14 +2510,14 @@ fn read_pipe_cache() -> Option<PipeCache> {
             for shader in [key.vs, key.hs, key.ps].into_iter().filter(|&k| k != 0) {
                 cache.by_shader.entry(shader).or_default().push(at);
             }
-            cache.waiting.push(Some((key, elements, blend)));
+            cache.waiting.push((key, elements, blend));
         }
     }
     // Start again if it's from another version, and drop a damaged end.
+    // Appending keeps two starts at once from writing over each other.
     let mut file = fs::OpenOptions::new()
         .create(true)
-        .write(true)
-        .truncate(false)
+        .append(true)
         .open(&path)
         .ok()?;
     if good == 0 {
@@ -2473,8 +2526,6 @@ fn read_pipe_cache() -> Option<PipeCache> {
     } else if good < data.len() {
         file.set_len(good as u64).ok()?;
     }
-    use std::io::Seek;
-    file.seek(std::io::SeekFrom::End(0)).ok()?;
     cache.file = Some(file);
     crate::log!(
         "d3d11: {} pipelines from earlier starts to make again",
@@ -2483,20 +2534,33 @@ fn read_pipe_cache() -> Option<PipeCache> {
     Some(cache)
 }
 
-/// Notes a pipeline a draw made, for later starts.
+/// Notes a pipeline a draw made, for later starts. A thread of its own
+/// writes the file, so the draw doesn't wait for the disk.
 fn note_pipeline(key: &PipeKey, elements: Option<&[Element]>, blend: &BlendDesc) {
     use std::io::Write;
-    let mut cache = lock(pipe_cache());
-    if !cache.known.insert(key.clone()) {
+    static WRITER: OnceLock<Option<std::sync::mpsc::Sender<Vec<u8>>>> = OnceLock::new();
+    if !lock(pipe_cache()).known.insert(key.clone()) {
         return;
     }
-    let mut data = Vec::new();
-    encode_pipeline(&mut data, key, elements, blend);
-    if let Some(file) = &mut cache.file
-        && file.write_all(&data).is_err()
-    {
-        log_once("can't write the pipeline cache");
-        cache.file = None;
+    let writer = WRITER.get_or_init(|| {
+        let mut file = lock(pipe_cache()).file.take()?;
+        let (send, records) = std::sync::mpsc::channel::<Vec<u8>>();
+        let spawned = std::thread::Builder::new()
+            .name("d3d11 pipeline notes".into())
+            .spawn(move || {
+                for record in records {
+                    if file.write_all(&record).is_err() {
+                        log_once("can't write the pipeline cache");
+                        return;
+                    }
+                }
+            });
+        spawned.is_ok().then_some(send)
+    });
+    if let Some(writer) = writer {
+        let mut data = Vec::new();
+        encode_pipeline(&mut data, key, elements, blend);
+        let _ = writer.send(data);
     }
 }
 
@@ -2506,30 +2570,30 @@ fn queue_prebuilds(gpu: &Arc<Gpu>, shader: u64) {
     if compile_threads() == 0 {
         return;
     }
-    let mut cache = lock(pipe_cache());
-    let Some(list) = cache.by_shader.get(&shader).cloned() else {
+    let cache = lock(pipe_cache());
+    let Some(list) = cache.by_shader.get(&shader) else {
         return;
     };
     let libraries = lock(&gpu.libraries);
+    let mut queued = lock(&gpu.prebuilds);
     let mut ready = Vec::new();
-    for at in list {
-        let Some(Some((key, ..))) = cache.waiting.get(at) else {
+    for &at in list {
+        let Some((key, elements, blend)) = cache.waiting.get(at) else {
             continue;
         };
         let made = [key.vs, key.hs, key.ps]
             .iter()
             .all(|k| *k == 0 || libraries.contains_key(k));
-        if made && let Some((key, elements, blend)) = cache.waiting[at].take() {
+        if made && queued.insert(at) {
             ready.push(Prebuild {
                 gpu: gpu.clone(),
-                key,
-                elements,
-                blend,
+                key: key.clone(),
+                elements: elements.clone(),
+                blend: *blend,
             });
         }
     }
-    drop(libraries);
-    drop(cache);
+    drop((queued, libraries, cache));
     if !ready.is_empty() {
         lock(&COMPILE_QUEUE).1.extend(ready);
         COMPILE_READY.notify_all();
@@ -2544,7 +2608,10 @@ unsafe fn prebuild(work: Prebuild) {
         elements,
         blend,
     } = work;
-    if lock(&gpu.pipelines).contains_key(&key) {
+    if lock(&gpu.pipelines)
+        .get(&key)
+        .is_some_and(|slot| slot.made.get().is_some())
+    {
         return;
     }
     let shader = |k: u64| -> Option<Option<Arc<Compiled>>> {
@@ -2559,17 +2626,22 @@ unsafe fn prebuild(work: Prebuild) {
         return;
     };
     let tessellation = hs.as_ref().and_then(|hs| hs.shader.tessellation.as_ref());
-    let pipe = make_pipeline(
-        &gpu,
-        &key,
-        &vs,
-        tessellation,
-        ps.as_ref(),
-        elements.as_deref(),
-        &blend,
-    )
-    .map(Arc::new);
-    lock(&gpu.pipelines).entry(key).or_insert(pipe);
+    let slot = gpu.pipe_slot(&key);
+    let made = slot.made.get_or_init(|| {
+        make_pipeline(
+            &gpu,
+            &key,
+            &vs,
+            tessellation,
+            ps.as_ref(),
+            elements.as_deref(),
+            &blend,
+        )
+        .map(Arc::new)
+    });
+    if made.is_none() {
+        gpu.pipe_failed(&key, &slot);
+    }
 }
 
 fn encode_pipeline(
@@ -4464,7 +4536,7 @@ impl Drop for Resource {
 #[derive(Default)]
 struct BufferPool {
     /// Each size's memories, with the last command buffer that used each,
-    /// oldest first.
+    /// in the order they came back.
     sizes: HashMap<usize, VecDeque<(Mtl, u64)>>,
     bytes: usize,
 }
@@ -4489,13 +4561,11 @@ impl BufferPool {
 
     fn take(&mut self, size: usize, completed: u64) -> Option<Mtl> {
         let list = self.sizes.get_mut(&size)?;
-        match list.front() {
-            Some((_, used)) if *used <= completed => {
-                self.bytes -= size;
-                list.pop_front().map(|(buffer, _)| buffer)
-            }
-            _ => None,
-        }
+        // Buffers come back in the order the game lets them go, not the
+        // order the GPU last used them.
+        let i = list.iter().position(|(_, used)| *used <= completed)?;
+        self.bytes -= size;
+        list.remove(i).map(|(buffer, _)| buffer)
     }
 }
 
@@ -6778,6 +6848,9 @@ struct Exec {
     /// Buffers to keep until the command buffer is sent, which then keeps
     /// them itself.
     keep: Vec<Mtl>,
+    /// When the last command buffer seen finished on the GPU, in seconds,
+    /// to count busy time once where command buffers overlap.
+    gpu_busy_until: f64,
     /// A command buffer sent just before `commands`, and its blit encoder,
     /// for uploads to resources that `commands` doesn't use yet. Doing them
     /// there doesn't end the render pass.
@@ -6843,6 +6916,9 @@ struct Ring {
     /// Buffers handed out, with the last command buffer that uses each,
     /// oldest first.
     full: VecDeque<(Mtl, u64)>,
+    /// Buffers past the ones kept. What was handed out of them may not be
+    /// bound yet, so they last until the command buffer is sent.
+    retired: Vec<Mtl>,
 }
 
 const RING_CHUNK: usize = 4 << 20;
@@ -6855,6 +6931,7 @@ impl Ring {
             options,
             current: None,
             full: VecDeque::new(),
+            retired: Vec::new(),
         }
     }
 
@@ -6877,10 +6954,12 @@ impl Ring {
         completed: u64,
     ) -> Option<(Id, usize)> {
         if self.needs_buffer(size) {
-            if let Some((buffer, _)) = self.current.take()
-                && self.full.len() < RING_KEEP
-            {
-                self.full.push_back((buffer, serial));
+            if let Some((buffer, _)) = self.current.take() {
+                if self.full.len() < RING_KEEP {
+                    self.full.push_back((buffer, serial));
+                } else {
+                    self.retired.push(buffer);
+                }
             }
             let buffer = match self.full.front() {
                 Some((_, last)) if *last <= completed => self.full.pop_front().map(|(b, _)| b),
@@ -6987,6 +7066,7 @@ impl Exec {
             uploads: Ring::new(MTL_RESOURCE_SHARED),
             scratch: Ring::new(MTL_RESOURCE_PRIVATE),
             keep: Vec::new(),
+            gpu_busy_until: 0.0,
             early: None,
             sides: Default::default(),
             last_targets: None,
@@ -7186,6 +7266,8 @@ impl Exec {
             self.serial += 1;
         }
         self.keep.clear();
+        self.uploads.retired.clear();
+        self.scratch.retired.clear();
         self.poll();
     }
 
@@ -7200,6 +7282,15 @@ impl Exec {
                 let error = autoreleasepool(|| error_text(msg!(commands.id(), "error")));
                 crate::log!("d3d11: the GPU failed a command buffer: {error}");
             }
+            let (began, ended): (f64, f64) = (
+                msg!(commands.id(), "GPUStartTime"; f64),
+                msg!(commands.id(), "GPUEndTime"; f64),
+            );
+            let busy = ended - began.max(self.gpu_busy_until);
+            if busy > 0.0 {
+                FRAME_GPU_NS.fetch_add((busy * 1e9) as u64, Relaxed);
+            }
+            self.gpu_busy_until = self.gpu_busy_until.max(ended);
             let serial = *serial;
             self.inflight.pop_front();
             // A serial's early and side command buffers come before its
@@ -7809,30 +7900,29 @@ impl Exec {
         {
             return Some(pipe.clone());
         }
-        let cached = lock(&self.gpu.pipelines).get(&key).cloned();
-        let pipe = match cached {
-            Some(pipe) => pipe,
-            None => {
-                let tessellation = hs.and_then(|hs| hs.shader.tessellation.as_ref());
-                let pipe = compile_wait(|| {
-                    make_pipeline(
-                        &self.gpu,
-                        &key,
-                        vs,
-                        tessellation,
-                        ps,
-                        layout.map(|l| &l.elements[..]),
-                        blend,
-                    )
-                })
-                .map(Arc::new);
-                if pipe.is_some() {
-                    note_pipeline(&key, layout.map(|l| &l.elements[..]), blend);
-                }
-                lock(&self.gpu.pipelines).insert(key.clone(), pipe.clone());
-                pipe
-            }
-        }?;
+        let slot = self.gpu.pipe_slot(&key);
+        let pipe = match slot.made.get() {
+            Some(pipe) => pipe.clone(),
+            // Waits if a background thread is making it.
+            None => compile_wait(|| {
+                slot.made
+                    .get_or_init(|| {
+                        let tessellation = hs.and_then(|hs| hs.shader.tessellation.as_ref());
+                        let elements = layout.map(|l| &l.elements[..]);
+                        let pipe =
+                            make_pipeline(&self.gpu, &key, vs, tessellation, ps, elements, blend);
+                        if pipe.is_some() {
+                            note_pipeline(&key, elements, blend);
+                        }
+                        pipe.map(Arc::new)
+                    })
+                    .clone()
+            }),
+        };
+        let Some(pipe) = pipe else {
+            self.gpu.pipe_failed(&key, &slot);
+            return None;
+        };
         self.last_pipe = Some((key, pipe.clone()));
         Some(pipe)
     }
@@ -9676,6 +9766,7 @@ impl Exec {
         msg!(attachment, "setResolveSlice:", dst_slice as usize => usize; ());
         let encoder = msg!(commands, "renderCommandEncoderWithDescriptor:", desc => Id);
         msg!(encoder, "endEncoding"; ());
+        count(COUNT_RENDER);
         self.broke(Broke::Other);
         self.mark(src);
         self.mark(dst);
@@ -9807,6 +9898,7 @@ impl Exec {
                 msg!(encoder, "setFragmentSamplerState:atIndex:", self.gpu.present_sampler.id() => Id, 0usize => usize; ());
                 msg!(encoder, "drawPrimitives:vertexStart:vertexCount:", 3u64 => u64, 0usize => usize, 3usize => usize; ());
                 msg!(encoder, "endEncoding"; ());
+                count(COUNT_RENDER);
                 msg!(commands, "presentDrawable:", drawable.id() => Id; ());
                 self.mark(back);
             }
@@ -11817,17 +11909,41 @@ unsafe extern "win64" fn swap_chain_present(this: *mut SwapChain, sync: u32, fla
     S_OK
 }
 
+/// The swap chain whose frames the counts and the frame log follow, so a
+/// second one doesn't mix its frames in. 0 until one presents.
+static FRAME_CHAIN: AtomicUsize = AtomicUsize::new(0);
+
+impl Drop for SwapChain {
+    fn drop(&mut self) {
+        let me = self as *const SwapChain as usize;
+        let _ = FRAME_CHAIN.compare_exchange(me, 0, Relaxed, Relaxed);
+    }
+}
+
 /// Logs a frame that was just shown, which took from `start`.
 fn frame_done(chain: &SwapChain, start: Instant) {
+    let me = chain as *const SwapChain as usize;
+    if let Err(followed) = FRAME_CHAIN.compare_exchange(0, me, Relaxed, Relaxed)
+        && followed != me
+    {
+        return;
+    }
     let draws = FRAME_DRAWS.swap(0, Relaxed);
     let wait_ns = FRAME_WAIT_NS.swap(0, Relaxed);
+    let gpu_ns = FRAME_GPU_NS.swap(0, Relaxed);
     let encoders = FRAME_ENCODERS.each_ref().map(|c| c.swap(0, Relaxed));
     let again = FRAME_AGAIN.each_ref().map(|c| c.swap(0, Relaxed));
     if let Some(log) = frame_log() {
         let now = Instant::now();
-        let present_ms = now.saturating_duration_since(start).as_secs_f64() * 1000.0;
-        let all = encoders[COUNT_RENDER] + encoders[COUNT_BLIT] + encoders[COUNT_COMPUTE];
-        lock(log).present(now, present_ms, draws, wait_ns as f64 / 1e6, all);
+        let counts = crate::frames::Frame {
+            present_ms: now.saturating_duration_since(start).as_secs_f64() * 1000.0,
+            draws,
+            wait_ms: wait_ns as f64 / 1e6,
+            encoders: encoders[COUNT_RENDER] + encoders[COUNT_BLIT] + encoders[COUNT_COMPUTE],
+            gpu_ms: gpu_ns as f64 / 1e6,
+            ..Default::default()
+        };
+        lock(log).present(now, counts);
     }
     let syncs = FRAME_SYNCS.swap(0, Relaxed);
     if super::loader::logging()
@@ -11835,12 +11951,14 @@ fn frame_done(chain: &SwapChain, start: Instant) {
     {
         let [render, blit, compute, staged] = encoders;
         let [again, blits, computes, clears, others, flushes] = again;
+        let gpu_ms = gpu_ns as f64 / 1e6;
         crate::log!(
             "d3d11: {rate:.1} frames a second; the last had {draws} draws, {render} render \
-             passes, {blit} blits, {compute} compute passes and {staged} staged draws. \
-             {again} passes went on with the last one's targets, after {blits} blits, \
-             {computes} compute passes, {clears} clears, {others} other passes and \
-             {flushes} flushes. The game waited for the encoding thread {syncs} times"
+             passes, {blit} blits, {compute} compute passes and {staged} staged draws, and \
+             kept the GPU busy for {gpu_ms:.2} ms. {again} passes went on with the last \
+             one's targets, after {blits} blits, {computes} compute passes, {clears} clears, \
+             {others} other passes and {flushes} flushes. The game waited for the encoding \
+             thread {syncs} times"
         );
     }
 }

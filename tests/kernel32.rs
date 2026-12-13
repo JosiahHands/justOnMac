@@ -920,6 +920,31 @@ fn a_pulse_only_ends_waits_for_all_whose_other_objects_are_ready() {
 }
 
 #[test]
+fn a_semaphore_goes_to_its_waiters_in_the_order_they_started() {
+    let semaphore = CreateSemaphoreA(0, 0, 3, ptr::null());
+    let (done, finished) = std::sync::mpsc::channel();
+    let waiters: Vec<_> = (0..3)
+        .map(|i| {
+            let done = done.clone();
+            let waiter = thread::spawn(move || {
+                assert_eq!(WaitForSingleObject(semaphore, 5000), 0);
+                done.send(i).unwrap();
+            });
+            thread::sleep(Duration::from_millis(100));
+            waiter
+        })
+        .collect();
+    for i in 0..3 {
+        assert_eq!(ReleaseSemaphore(semaphore, 1, ptr::null_mut()), 1);
+        assert_eq!(finished.recv_timeout(Duration::from_secs(5)), Ok(i));
+    }
+    for waiter in waiters {
+        waiter.join().unwrap();
+    }
+    CloseHandle(semaphore);
+}
+
+#[test]
 fn a_mutex_whose_owner_ended_is_abandoned() {
     const WAIT_ABANDONED: u32 = 0x80;
     let mutex = CreateMutexW(0, 0, ptr::null());

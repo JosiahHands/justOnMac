@@ -1119,10 +1119,18 @@ fn logs_frames_and_their_rates() {
         // 99 frames of 5 ms and one of 50 ms, after the first, which only
         // starts the clock.
         let mut now = start;
-        log.present(now, 0.0, 0, 0.0, 0);
+        log.present(now, frames::Frame::default());
         for i in 0..100 {
             now += Duration::from_millis(if i == 50 { 50 } else { 5 });
-            log.present(now, 1.0, 10, if i == 50 { 40.0 } else { 0.0 }, 3);
+            let counts = frames::Frame {
+                present_ms: 1.0,
+                draws: 10,
+                wait_ms: if i == 50 { 40.0 } else { 0.0 },
+                encoders: 3,
+                gpu_ms: 4.0,
+                ..Default::default()
+            };
+            log.present(now, counts);
         }
     }
     let text = fs::read_to_string(&file).unwrap();
@@ -1143,6 +1151,7 @@ fn logs_frames_and_their_rates() {
     assert_eq!(stats.average_draws, 10.0);
     assert_eq!(stats.average_encoders, 3.0);
     assert_eq!(stats.wait_ms, 40.0);
+    assert_eq!(stats.average_gpu_ms, 4.0);
 
     // Skipping the start leaves out the slow frame.
     let later = frames::stats(&frames, 0.31, None).unwrap();

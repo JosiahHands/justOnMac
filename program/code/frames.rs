@@ -7,7 +7,7 @@
 //! The file is text, one frame a line, after a header line:
 //!
 //! ```text
-//! seconds,frame_ms,present_ms,draws,wait_ms,encoders
+//! seconds,frame_ms,present_ms,draws,wait_ms,encoders,gpu_ms
 //! ```
 //!
 //! - `seconds`: when the game presented it, since the first frame.
@@ -18,13 +18,16 @@
 //!   compile.
 //! - `encoders`: Metal render, compute and blit passes in the frame. Each
 //!   costs the CPU and the GPU much more than a draw.
+//! - `gpu_ms`: how long the GPU was busy with command buffers that
+//!   finished since the frame before. Near `frame_ms`, the GPU holds the
+//!   frame rate back.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-pub const HEADER: &str = "seconds,frame_ms,present_ms,draws,wait_ms,encoders";
+pub const HEADER: &str = "seconds,frame_ms,present_ms,draws,wait_ms,encoders,gpu_ms";
 
 /// One frame's line in the log.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -35,13 +38,20 @@ pub struct Frame {
     pub draws: u32,
     pub wait_ms: f64,
     pub encoders: u32,
+    pub gpu_ms: f64,
 }
 
 impl Frame {
     pub fn line(&self) -> String {
         format!(
-            "{:.4},{:.3},{:.3},{},{:.3},{}",
-            self.seconds, self.frame_ms, self.present_ms, self.draws, self.wait_ms, self.encoders
+            "{:.4},{:.3},{:.3},{},{:.3},{},{:.3}",
+            self.seconds,
+            self.frame_ms,
+            self.present_ms,
+            self.draws,
+            self.wait_ms,
+            self.encoders,
+            self.gpu_ms
         )
     }
 
@@ -55,6 +65,7 @@ impl Frame {
             draws: number().unwrap_or(0.0) as u32,
             wait_ms: number().unwrap_or(0.0),
             encoders: number().unwrap_or(0.0) as u32,
+            gpu_ms: number().unwrap_or(0.0),
         })
     }
 }
@@ -80,15 +91,9 @@ impl FrameLog {
         })
     }
 
-    /// Logs a frame presented at `now`. The first one only starts the clock.
-    pub fn present(
-        &mut self,
-        now: Instant,
-        present_ms: f64,
-        draws: u32,
-        wait_ms: f64,
-        encoders: u32,
-    ) {
+    /// Logs a frame presented at `now`, from its counts in `counts`. The
+    /// first one only starts the clock.
+    pub fn present(&mut self, now: Instant, counts: Frame) {
         let start = *self.start.get_or_insert(now);
         let Some(last) = self.last.replace(now) else {
             return;
@@ -96,16 +101,13 @@ impl FrameLog {
         let frame = Frame {
             seconds: now.saturating_duration_since(start).as_secs_f64(),
             frame_ms: now.saturating_duration_since(last).as_secs_f64() * 1000.0,
-            present_ms,
-            draws,
-            wait_ms,
-            encoders,
+            ..counts
         };
         let _ = writeln!(self.out, "{}", frame.line());
-        // Flush about once a second, so the file is useful while it runs
-        // and if the game is killed.
+        // Flush often, so what reads it while it runs, such as tools/fps.sh,
+        // is up to date, and little is lost if the game is killed.
         let flushed = *self.flushed.get_or_insert(now);
-        if now.saturating_duration_since(flushed).as_secs() >= 1 {
+        if now.saturating_duration_since(flushed) >= Duration::from_millis(100) {
             let _ = self.out.flush();
             self.flushed = Some(now);
         }
@@ -143,6 +145,7 @@ pub struct Stats {
     pub average_draws: f64,
     pub average_encoders: f64,
     pub wait_ms: f64,
+    pub average_gpu_ms: f64,
 }
 
 /// The stats of frames from `skip` seconds in, for `length` seconds.
@@ -178,6 +181,7 @@ pub fn stats(frames: &[Frame], skip: f64, length: Option<f64>) -> Option<Stats> 
         average_draws: frames.iter().map(|f| f.draws as f64).sum::<f64>() / count as f64,
         average_encoders: frames.iter().map(|f| f.encoders as f64).sum::<f64>() / count as f64,
         wait_ms: frames.iter().map(|f| f.wait_ms).sum(),
+        average_gpu_ms: frames.iter().map(|f| f.gpu_ms).sum::<f64>() / count as f64,
     })
 }
 
@@ -197,6 +201,7 @@ impl std::fmt::Display for Stats {
         writeln!(f, "average Present: {:.2} ms", self.average_present_ms)?;
         writeln!(f, "draws a frame:   {:.0}", self.average_draws)?;
         writeln!(f, "passes a frame:  {:.0}", self.average_encoders)?;
+        writeln!(f, "GPU busy:        {:.2} ms a frame", self.average_gpu_ms)?;
         write!(f, "compile waits:   {:.1} ms", self.wait_ms)
     }
 }

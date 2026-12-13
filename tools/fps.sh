@@ -41,6 +41,9 @@ out="$ROOT/run/fps/$name"
 
 [[ -x "$bin" ]] || { echo "no program at $bin; build it first" >&2; exit 1; }
 [[ -d "$drive_c" ]] || { echo "no C: drive at $drive_c" >&2; exit 1; }
+# Full paths, as it runs the game from the game's folder.
+bin="$(cd "$(dirname "$bin")" && pwd)/$(basename "$bin")"
+drive_c="$(cd "$drive_c" && pwd)"
 mkdir -p "$out"
 frames="$out/frames.csv"
 
@@ -111,8 +114,10 @@ screencapture -x "$out/menu.png"
 press 36 # Return chooses CONTINUE.
 echo "loading the save"
 sleep "$load"
-start="$(log_time)"
+# The screenshot first, as taking one can hold a frame up. The log is a
+# fraction of a second behind, so this starts measuring a little early.
 screencapture -x "$out/start.png"
+start="$(log_time)"
 echo "measuring for $seconds seconds"
 if [[ "$turn" != 0 ]]; then
   turn_camera "$turn" "$seconds"
@@ -120,6 +125,8 @@ else
   sleep "$seconds"
 fi
 screencapture -x "$out/end.png"
+# Gives the game time to write the last frames before it's stopped.
+sleep 2
 kill "$pid" 2> /dev/null || true
 wait "$pid" 2> /dev/null || true
 pid=""

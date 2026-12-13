@@ -1300,8 +1300,22 @@ pub mod handles {
     struct Wait {
         objects: Vec<Arc<dyn Object>>,
         all: bool,
+        /// When it times out. Past then, its thread is about to give up,
+        /// so nothing ends the wait for it.
+        deadline: Option<Instant>,
         /// How it ended, if another thread ended it.
         done: Option<Done>,
+    }
+
+    impl Wait {
+        /// Ends the wait if it can end now, and says whether it did.
+        fn end(&mut self, locked: &MutexGuard<()>, me: u32, now: Instant) -> bool {
+            if self.done.is_some() || self.deadline.is_some_and(|deadline| now >= deadline) {
+                return false;
+            }
+            self.done = complete(locked, &self.objects, self.all, me, now);
+            self.done.is_some()
+        }
     }
 
     /// What a wait returns, and which of its objects are mutexes that its
@@ -1412,12 +1426,9 @@ pub mod handles {
         let mut waiters = waitable.waiters(&locked, |waiters| waiters.clone());
         // Taking an auto-reset event resets it, so nobody after gets it.
         waiters.retain(|waiter| {
-            waiter.wait(&locked, |wait| match wait {
-                Some(wait) if wait.done.is_none() => {
-                    wait.done = complete(&locked, &wait.objects, wait.all, waiter.key, now);
-                    wait.done.is_some()
-                }
-                _ => false,
+            waiter.wait(&locked, |wait| {
+                wait.as_mut()
+                    .is_some_and(|wait| wait.end(&locked, waiter.key, now))
             })
         });
         waitable.with(&locked, |signal| {
@@ -1522,12 +1533,9 @@ pub mod handles {
             let mut wake = Vec::new();
             self.waiters(&locked, |waiters| {
                 for waiter in waiters.iter() {
-                    let ended = waiter.wait(&locked, |wait| match wait {
-                        Some(wait) if wait.done.is_none() => {
-                            wait.done = complete(&locked, &wait.objects, wait.all, waiter.key, now);
-                            wait.done.is_some()
-                        }
-                        _ => false,
+                    let ended = waiter.wait(&locked, |wait| {
+                        wait.as_mut()
+                            .is_some_and(|wait| wait.end(&locked, waiter.key, now))
                     });
                     if ended || timed {
                         wake.push(waiter.clone());
@@ -1576,6 +1584,7 @@ pub mod handles {
                     *wait = Some(Wait {
                         objects: objects.to_vec(),
                         all,
+                        deadline,
                         done: None,
                     })
                 });
@@ -1606,8 +1615,9 @@ pub mod handles {
             waiter.wait(&locked, |wait| *wait = None);
             for waitable in waitables.iter().flatten() {
                 waitable.waiters(&locked, |waiters| {
+                    // In order, so the waits that started first stay first.
                     if let Some(i) = waiters.iter().position(|w| Arc::ptr_eq(w, &waiter)) {
-                        waiters.swap_remove(i);
+                        waiters.remove(i);
                     }
                 });
             }
