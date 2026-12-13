@@ -2505,11 +2505,21 @@ mod tests {
         let full = unsafe { style(hwnd, -16) } as u32;
         assert_eq!(full & WS_CAPTION, 0);
         assert_ne!(full & WS_POPUP, 0);
+        // Only once it's shown.
+        assert!(!user32::is_full_screen(hwnd));
+        let show = win!("user32.dll", "ShowWindow", fn(usize, i32) -> i32);
+        // SW_SHOWNOACTIVATE.
+        unsafe { show(hwnd, 4) };
+        assert!(user32::is_full_screen(hwnd));
         // Leaving full screen puts the window back.
         set_swap_chain_target(hwnd, WindowTarget::Windowed);
+        assert!(!user32::is_full_screen(hwnd));
         assert_eq!(window_rect(hwnd), before);
         assert_eq!(unsafe { style(hwnd, -16) } as u32 & WS_CAPTION, WS_CAPTION);
+        set_swap_chain_target(hwnd, WindowTarget::FullScreen(None));
+        assert!(user32::is_full_screen(hwnd));
         destroy_window(hwnd);
+        assert!(!user32::is_full_screen(hwnd), "a window that's gone");
     }
 
     fn dxgi_full_screen_keeps_the_mode_unless_asked() {
@@ -2704,8 +2714,7 @@ mod tests {
             mode((1512, 982), (3024, 1964), 59.94, true),
         ];
         assert_eq!(native_size(&modes), Some((3024, 1964)));
-        // The Retina mode at the display's own resolution, no slower than
-        // the display is now, and then the fastest.
+        // A mode at the display's own resolution, the fastest, then Retina.
         assert_eq!(full_screen_mode(&modes, 120.0), Some(2));
         assert_eq!(full_screen_mode(&modes, 60.0), Some(2));
         assert_eq!(full_screen_mode(&modes[..2], 60.0), Some(1));
@@ -2714,6 +2723,10 @@ mod tests {
         assert_eq!(full_screen_mode(&sixty, 59.94), Some(1));
         assert_eq!(full_screen_mode(&[modes[6]], 60.0), Some(0), "the only one");
         assert_eq!(full_screen_mode(&modes[..1], 120.0), None, "no native mode");
+        // Every pixel at 120 Hz beats Retina at 60, and nothing is slower
+        // than the display is now.
+        assert_eq!(full_screen_mode(&[modes[1], modes[3]], 60.0), Some(1));
+        assert_eq!(full_screen_mode(&[modes[1], modes[6]], 120.0), None);
         // The game can choose the display's sizes up to its own resolution,
         // in pixels and in points, and the desktop's.
         let sizes = mode_sizes(&modes, (1352, 878));

@@ -17,8 +17,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{env, fs, process};
 
 use just_on_mac::launcher::{
-    Request, app_id, bring_old_saves, check_program, date_and_time, first_settings, game_data,
-    lock_game, request, steam_library, windows_drive_c,
+    LOCK_HOLDER, Request, app_id, bring_old_saves, check_program, date_and_time, first_settings,
+    game_data, lock_file, lock_game, parent_holds_lock, request, steam_library, windows_drive_c,
 };
 
 fn env(items: &[(&str, &str)]) -> BTreeMap<OsString, OsString> {
@@ -152,6 +152,35 @@ fn finds_the_game_from_its_steam_manifest() {
 }
 
 #[test]
+fn dot_dots_in_the_path_dont_hide_the_game() {
+    let (folder, game, _) = library();
+    // Through a folder that isn't there, so only the path can say.
+    let roundabout = folder
+        .0
+        .join("steamapps/common/Spacewar/Missing/../../Just Cause 3/JustCause3.exe");
+    assert_eq!(app_id(&roundabout, &env(&[])), Some("225540".into()));
+    let stale = env(&[("SteamAppId", "480")]);
+    assert_eq!(app_id(&game, &stale), Some("225540".into()));
+}
+
+#[test]
+fn just_cause_3_needs_no_manifest() {
+    let folder = Folder::new();
+    let common = folder.0.join("steamapps/common");
+    let game = common.join("Just Cause 3/JustCause3.exe");
+    put(&game, "");
+    assert_eq!(app_id(&game, &env(&[])), Some("225540".into()));
+    // Only the game itself.
+    let other = common.join("Just Cause 3/Tools/JustCause3.exe");
+    assert_eq!(app_id(&other, &env(&[])), None);
+    assert_eq!(
+        app_id(&common.join("Other/JustCause3.exe"), &env(&[])),
+        None
+    );
+    assert_eq!(app_id(&common.join("Just Cause 3/x.exe"), &env(&[])), None);
+}
+
+#[test]
 fn starting_the_game_directly_uses_the_play_buttons_c_drive() {
     // So it finds the same saves as when Steam starts it.
     let (folder, game, _) = library();
@@ -189,6 +218,32 @@ fn only_one_copy_of_the_game_uses_a_c_drive() {
 }
 
 #[test]
+fn every_c_drive_has_its_own_lock() {
+    let folder = Folder::new();
+    let (one, two) = (folder.0.join("one"), folder.0.join("two"));
+    fs::create_dir_all(&one).unwrap();
+    fs::create_dir_all(&two).unwrap();
+    assert_ne!(lock_file(&one), lock_file(&two));
+    assert_eq!(
+        lock_file(&folder.0.join("justonmac/drive_c")),
+        folder.0.join("justonmac/running.lock")
+    );
+    let _one = lock_game(&one).unwrap();
+    let _two = lock_game(&two).unwrap();
+    assert!(lock_game(&one).is_err());
+}
+
+#[test]
+fn a_start_skips_the_lock_only_when_its_parent_holds_it() {
+    let holder = env(&[(LOCK_HOLDER, "4242")]);
+    assert!(parent_holds_lock(&holder, 4242));
+    // Left over from a start further up, or from nothing.
+    assert!(!parent_holds_lock(&holder, 4243));
+    assert!(!parent_holds_lock(&env(&[]), 4242));
+    assert!(!parent_holds_lock(&env(&[(LOCK_HOLDER, "x")]), 4242));
+}
+
+#[test]
 fn checks_that_the_program_is_a_64_bit_windows_program() {
     let folder = Folder::new();
     let missing = folder.0.join("missing.exe");
@@ -208,6 +263,19 @@ fn checks_that_the_program_is_a_64_bit_windows_program() {
     // A 32-bit one isn't.
     headers[0x84..0x86].copy_from_slice(&[0x4c, 0x01]);
     fs::write(&program, &headers).unwrap();
+    assert!(check_program(&program).is_err());
+    // The PE header can be anywhere the DOS header says, such as after a
+    // long DOS stub.
+    let mut far = vec![0u8; 0x3000];
+    far[..2].copy_from_slice(b"MZ");
+    far[0x3c..0x40].copy_from_slice(&0x2000u32.to_le_bytes());
+    far[0x2000..0x2006].copy_from_slice(b"PE\0\0\x64\x86");
+    far[0x2018..0x201a].copy_from_slice(&[0x0b, 0x02]);
+    fs::write(&program, &far).unwrap();
+    assert!(check_program(&program).is_ok());
+    // One that says past the end isn't a program.
+    far[0x3c..0x40].copy_from_slice(&0x4000u32.to_le_bytes());
+    fs::write(&program, &far).unwrap();
     assert!(check_program(&program).is_err());
 }
 
@@ -288,6 +356,23 @@ fn stops_if_bridgeplays_saves_cant_be_read() {
         std::io::ErrorKind::PermissionDenied
     );
     assert!(!new.join(SAVES).exists());
+}
+
+#[test]
+fn files_in_the_saves_folders_dont_stop_the_start() {
+    let home = Folder::new();
+    let (old, new) = (home.0.join("pfx/drive_c"), home.0.join("justonmac/drive_c"));
+    let (old_saves, new_saves) = (old.join(SAVES), new.join(SAVES));
+    put(&old_saves.join("765/player_save_data"), "progress");
+    put(&old_saves.join(".DS_Store"), "finder");
+    put(&old_saves.join("notes.txt"), "a file");
+    put(&new_saves.join(".DS_Store"), "finder");
+    put(&new_saves.join("765"), "a file where a profile goes");
+    assert_eq!(
+        bring_old_saves(&old, &new, SystemTime::now()).unwrap(),
+        ["765"]
+    );
+    assert_eq!(read(&new_saves.join("765/player_save_data")), "progress");
 }
 
 #[test]
@@ -437,6 +522,7 @@ mod loader {
     use std::path::{Path, PathBuf};
     use std::process::{Command, Output};
     use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::{env, fs, mem};
 
     use just_on_mac::windows::{Drives, loader};
@@ -542,12 +628,16 @@ mod loader {
 
     /// Runs a test program with the loader, with `mode` as its argument.
     fn run(program: &str, mode: &str) -> Output {
+        // Each run has its own C: drive, as a drive is locked while in use.
+        static RUNS: AtomicU32 = AtomicU32::new(0);
         let folder = programs();
+        let drive = folder.join(format!("c{}", RUNS.fetch_add(1, Ordering::Relaxed)));
+        fs::create_dir_all(&drive).unwrap();
         Command::new(env!("CARGO_BIN_EXE_just-on-mac"))
             .arg("--windows")
             .arg(folder.join(program))
             .arg(mode)
-            .env("JUSTONMAC_DRIVE_C", folder.join("c"))
+            .env("JUSTONMAC_DRIVE_C", drive)
             .env_remove("JUSTONMAC_LOG")
             .output()
             .unwrap()

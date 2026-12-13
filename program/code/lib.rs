@@ -422,7 +422,7 @@ fn install_rosetta(paths: &Paths) -> Result<()> {
 // ---- Finding the game ----
 
 /// Just Cause 3's app ID on Steam.
-const GAME_ID: &str = "225540";
+pub const GAME_ID: &str = "225540";
 
 // Flags in the manifest's "StateFlags". Valve doesn't document these.
 const FULLY_INSTALLED: u32 = 4;

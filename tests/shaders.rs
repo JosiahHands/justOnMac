@@ -954,9 +954,9 @@ fn nan_and_infinity_follow_direct3d() {
     let infinity = f32::INFINITY.to_bits();
     let program = vec![
         ins(157, &[vec![UAV << 12 | 1 << 20, 0]]), // dcl_uav_raw u0
-        vec![104 | 2 << 24, 6],                    // dcl_temps 6
+        vec![104 | 2 << 24, 7],                    // dcl_temps 7
         vec![155 | 4 << 24, 1, 1, 1],              // dcl_thread_group 1, 1, 1
-        // r0 = NaN, infinity, 1, 0 and r3 = -infinity, infinity, 0, 0.
+        // r0 = NaN, infinity, 1, 0 and r3 = -infinity, infinity, -2^-31, 0.
         ins(165, &[dst(TEMP, 0, "xyzw"), imm(0), src(UAV, 0, "xyzw")]),
         ins(165, &[dst(TEMP, 3, "xyzw"), imm(16), src(UAV, 0, "xyzw")]),
         ins(
@@ -1037,12 +1037,22 @@ fn nan_and_infinity_follow_direct3d() {
         ins(166, &[dst(UAV, 0, "xyzw"), imm(48), src(TEMP, 2, "xyzw")]),
         ins(166, &[dst(UAV, 0, "xyzw"), imm(64), src(TEMP, 4, "xyzw")]),
         ins(166, &[dst(UAV, 0, "xyzw"), imm(80), src(TEMP, 5, "xyzw")]),
+        ins(26, &[dst(TEMP, 6, "x"), one(TEMP, 3, "z")]), // frc
+        ins(
+            14,
+            &[dst(TEMP, 6, "y"), one(TEMP, 0, "x"), one(TEMP, 0, "x")],
+        ), // div NaN / NaN
+        ins(
+            14,
+            &[dst(TEMP, 6, "z"), one(TEMP, 0, "z"), one(TEMP, 0, "z")],
+        ), // div 1 / 1
+        ins(166, &[dst(UAV, 0, "xyz"), imm(96), src(TEMP, 6, "xyzw")]),
         ins(62, &[]),
     ];
     let one = 1.0f32.to_bits();
     let mut sizes = vec![0; 256];
-    sizes[128] = 96;
-    let mut start = vec![0; 24];
+    sizes[128] = 108;
+    let mut start = vec![0; 27];
     start[..8].copy_from_slice(&[
         0x7fc0_0000,
         infinity,
@@ -1050,7 +1060,7 @@ fn nan_and_infinity_follow_direct3d() {
         0,
         f32::NEG_INFINITY.to_bits(),
         infinity,
-        0,
+        (-2.0f32.powi(-31)).to_bits(),
         0,
     ]);
     let buffers = [(Buffer::Uav(0), start), (Buffer::Sizes, sizes)];
@@ -1074,16 +1084,21 @@ fn nan_and_infinity_follow_direct3d() {
     assert!(nan(21), "frc(-infinity)");
     assert_eq!(result[22], 0, "NaN >= NaN");
     assert_eq!(result[23], 0, "ftou(NaN)");
+    // x - floor(x) rounds to 1 here, which frc never gives.
+    assert_eq!(result[24], 0x3f7f_ffff, "frc(-2^-31)");
+    assert!(nan(25), "NaN / NaN");
+    assert_eq!(result[26], one, "1 / 1");
 }
 
 /// A `precise` mad is a multiply and then an add, each rounded, whatever
-/// Metal would fuse. Here that gives 0, and a fused one doesn't.
+/// Metal would fuse. Here that gives 0, and a fused one doesn't. So do
+/// precise dot products, which are multiplies and adds too.
 #[test]
 fn precise_mads_are_not_fused() {
     const PRECISE: u32 = 1 << 19;
     let program = vec![
         ins(157, &[vec![UAV << 12 | 1 << 20, 0]]), // dcl_uav_raw u0
-        vec![104 | 2 << 24, 2],                    // dcl_temps 2
+        vec![104 | 2 << 24, 4],                    // dcl_temps 4
         vec![155 | 4 << 24, 1, 1, 1],              // dcl_thread_group 1, 1, 1
         ins(165, &[dst(TEMP, 0, "xyzw"), imm(0), src(UAV, 0, "xyzw")]),
         ins(
@@ -1115,12 +1130,40 @@ fn precise_mads_are_not_fused() {
             &[dst(TEMP, 1, "z"), one(TEMP, 1, "z"), one(TEMP, 0, "z")],
         ),
         ins(166, &[dst(UAV, 0, "xyz"), imm(16), src(TEMP, 1, "xyzw")]),
+        // r2 = (x, -x, 0, 0), so each dot product with y is x y - x y.
+        ins(54, &[dst(TEMP, 2, "xy"), src(TEMP, 0, "xwxx")]),
+        ins(54, &[dst(TEMP, 2, "zw"), imm4([0; 4])]),
+        ins(
+            15 | PRECISE,
+            &[
+                dst(TEMP, 3, "x"),
+                src(TEMP, 2, "xyxx"),
+                src(TEMP, 0, "yyyy"),
+            ],
+        ),
+        ins(
+            16 | PRECISE,
+            &[
+                dst(TEMP, 3, "y"),
+                src(TEMP, 2, "xyzx"),
+                src(TEMP, 0, "yyyy"),
+            ],
+        ),
+        ins(
+            17 | PRECISE,
+            &[
+                dst(TEMP, 3, "z"),
+                src(TEMP, 2, "xyzw"),
+                src(TEMP, 0, "yyyy"),
+            ],
+        ),
+        ins(166, &[dst(UAV, 0, "xyz"), imm(32), src(TEMP, 3, "xyzw")]),
         ins(62, &[]),
     ];
     let mut sizes = vec![0; 256];
-    sizes[128] = 32;
-    let mut start = vec![0; 8];
-    start[..3].copy_from_slice(&[0x3f80_0001, 0x3f7f_ffff, 0xbf80_0000]);
+    sizes[128] = 48;
+    let mut start = vec![0; 12];
+    start[..4].copy_from_slice(&[0x3f80_0001, 0x3f7f_ffff, 0xbf80_0000, 0xbf80_0001]);
     let buffers = [(Buffer::Uav(0), start), (Buffer::Sizes, sizes)];
     let dxbc = container(5, &program);
     // Also with safe math, which would fuse them.
@@ -1133,6 +1176,11 @@ fn precise_mads_are_not_fused() {
         assert_eq!(result[4], 0, "precise mad, safe math {safe}");
         assert_eq!(result[5], 0x337f_fffe, "mad, which may be fused");
         assert_eq!(result[6], 0, "precise mul and add, safe math {safe}");
+        assert_eq!(
+            result[8..11],
+            [0; 3],
+            "precise dp2, dp3, dp4, safe math {safe}"
+        );
     }
 }
 

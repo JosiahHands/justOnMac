@@ -51,7 +51,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use std::{mem, ptr, slice};
@@ -745,24 +745,25 @@ pub fn first_size(modes: &[RealMode]) -> Option<(u32, u32)> {
 }
 
 /// The real mode to show a full-screen game in: one with the display's own
-/// resolution, so each of the game's pixels is one of the display's. A
-/// Retina one keeps the cursor its usual size. Then one at least as fast as
-/// `refresh`, the display's rate now, preferring a whole number of hertz,
-/// such as 60 over 59.94, and then the fastest.
+/// resolution, so each of the game's pixels is one of the display's, and
+/// never slower than `refresh`, the display's rate now. The fastest of
+/// those, then a Retina one, which keeps the cursor its usual size, then a
+/// whole number of hertz, such as 60 over 59.94. None if none is that fast.
 pub fn full_screen_mode(modes: &[RealMode], refresh: f64) -> Option<usize> {
     let native = native_size(modes)?;
+    // 59.94 and 60 are the same rate to a player.
+    let hertz = |rate: f64| rate.round() as u32;
     (0..modes.len())
-        .filter(|&index| modes[index].pixels == native)
-        .max_by(|&a, &b| {
-            let rank = |mode: RealMode| {
-                (
-                    mode.points.0 * 2 == mode.pixels.0,
-                    mode.refresh >= refresh - 0.01,
-                    mode.refresh.fract() == 0.0,
-                )
-            };
-            let (a, b) = (modes[a], modes[b]);
-            rank(a).cmp(&rank(b)).then(a.refresh.total_cmp(&b.refresh))
+        .filter(|&index| {
+            modes[index].pixels == native && hertz(modes[index].refresh) >= hertz(refresh)
+        })
+        .max_by_key(|&index| {
+            let mode = modes[index];
+            (
+                hertz(mode.refresh),
+                mode.points.0 * 2 == mode.pixels.0,
+                mode.refresh.fract() == 0.0,
+            )
         })
 }
 
@@ -862,6 +863,9 @@ pub fn allow_real_mode_switch(allow: bool) {
 
 /// The player's mode, kept while full screen has switched the display.
 struct SavedMode {
+    /// The display it's for, which needn't be the main one by the time it
+    /// goes back.
+    display: u32,
     /// A CGDisplayMode.
     mode: Id,
     points: (u32, u32),
@@ -939,6 +943,7 @@ fn switch_real_mode(full_screen: bool) {
                     screen.bounds.size.height.round() as u32,
                 );
                 *lock_saved_mode() = Some(SavedMode {
+                    display,
                     mode: player,
                     points,
                 });
@@ -953,7 +958,7 @@ fn switch_real_mode(full_screen: bool) {
             let Some(saved) = lock_saved_mode().take() else {
                 return;
             };
-            let back = configure_display(display, saved.mode);
+            let back = configure_display(saved.display, saved.mode);
             CGDisplayModeRelease(saved.mode.cast());
             log!(
                 "user32: the display has the player's mode again{}",
@@ -966,8 +971,10 @@ fn switch_real_mode(full_screen: bool) {
         return;
     }
     forget_screen();
-    // A new mode loses the game's gamma ramp.
-    gamma_activated(state().app_active);
+    // A new mode loses the game's gamma ramp. STATE is let go first, as
+    // SetDeviceGammaRamp takes GAMMA and then STATE.
+    let active = state().app_active;
+    gamma_activated(active);
     // The game's windows keep their size in Windows pixels, so they cover the
     // same part of the screen.
     let windows: Vec<usize> = state().z.clone();
@@ -1474,12 +1481,23 @@ unsafe fn class_name(name: *const c_void, wide: bool) -> Option<ClassName> {
     Some(ClassName::Name(name.to_lowercase()))
 }
 
-/// Whether a window covers the screen, with no title bar.
+/// The window shown covering the screen, with no title bar, as AppKit
+/// last showed it, or 0. Swap chains ask on every present, so it's not in
+/// STATE.
+static FULL_SCREEN_WINDOW: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether a window is shown covering the screen, with no title bar.
 pub fn is_full_screen(hwnd: usize) -> bool {
-    state()
-        .windows
-        .get(&hwnd)
-        .is_some_and(|window| window.visible() && window.full_screen())
+    hwnd != 0 && FULL_SCREEN_WINDOW.load(Ordering::Relaxed) == hwnd
+}
+
+/// Notes whether `hwnd` is shown full screen now.
+fn note_full_screen(hwnd: usize, full_screen: bool) {
+    if full_screen {
+        FULL_SCREEN_WINDOW.store(hwnd, Ordering::Relaxed);
+    } else {
+        let _ = FULL_SCREEN_WINDOW.compare_exchange(hwnd, 0, Ordering::Relaxed, Ordering::Relaxed);
+    }
 }
 
 pub fn is_window(hwnd: usize) -> bool {
@@ -1921,6 +1939,7 @@ fn destroy(hwnd: usize) {
         let Some(window) = state.windows.remove(&hwnd) else {
             return;
         };
+        note_full_screen(hwnd, false);
         state.z.retain(|&other| other != hwnd);
         state.by_ns_window.remove(&window.ns_window);
         let state = &mut *state;
@@ -3807,6 +3826,7 @@ fn sync_now(hwnd: usize) {
             state.active == hwnd,
         )
     };
+    note_full_screen(hwnd, visible && full_screen);
     if !visible && ns_window == 0 {
         return;
     }
@@ -6888,9 +6908,11 @@ unsafe extern "win64" fn SetDeviceGammaRamp(_dc: usize, ramp: *const [u16; 768])
     let Some(ramp) = (unsafe { ramp.as_ref() }) else {
         return 0;
     };
+    // Before GAMMA, which other callers take while not holding STATE.
+    let active = state().app_active;
     let mut gamma = GAMMA.lock().unwrap_or_else(PoisonError::into_inner);
     *gamma = Some(Box::new(*ramp));
-    if state().app_active {
+    if active {
         apply_gamma(gamma.as_deref());
     }
     1
