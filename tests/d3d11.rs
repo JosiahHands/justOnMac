@@ -3550,3 +3550,12 @@ fn vertex_buffers_move_out_of_the_way_of_shader_buffers() {
     let drawn = draw_quad(&gfx, &code, [c"POSITION", c"COLOR"], &color_shader());
     assert_eq!(drawn, GREEN);
 }
+
+#[test]
+fn notes_the_pipelines_it_makes_for_later_starts() {
+    // Draws with pipelines, which go in the cache's file of pipelines.
+    draws_with_constant_buffers_discarded_between_draws();
+    let file = std::fs::read(test_cache().join("pipelines")).unwrap();
+    assert!(file.starts_with(b"JOMPIP01"));
+    assert!(file.len() > 8, "no pipeline was noted");
+}

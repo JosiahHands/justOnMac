@@ -1791,7 +1791,7 @@ impl Gpu {
     /// Starts compiling a shader on a background thread, once per shader.
     /// Metal takes about a tenth of a second for each of the game's, and it
     /// makes over a thousand while it loads, so its thread mustn't wait.
-    fn compile(&self, bytecode: &[u8], want: Stage) -> Arc<Pending> {
+    fn compile(self: &Arc<Self>, bytecode: &[u8], want: Stage) -> Arc<Pending> {
         let key = hash_of(bytecode);
         let mut libraries = lock(&self.libraries);
         if let Some(pending) = libraries.get(&key) {
@@ -1807,6 +1807,7 @@ impl Gpu {
         libraries.insert(key, pending.clone());
         drop(libraries);
         compile_later(pending.clone());
+        queue_prebuilds(self, key);
         pending
     }
 
@@ -2214,14 +2215,16 @@ impl Pending {
     }
 }
 
-/// Shaders waiting for a background thread.
-static COMPILE_QUEUE: Mutex<VecDeque<Arc<Pending>>> = Mutex::new(VecDeque::new());
+/// Work waiting for a background thread: shaders, then pipelines that
+/// earlier starts made (see `prebuild`), which wait for shaders.
+static COMPILE_QUEUE: Mutex<(VecDeque<Arc<Pending>>, VecDeque<Prebuild>)> =
+    Mutex::new((VecDeque::new(), VecDeque::new()));
 static COMPILE_READY: Condvar = Condvar::new();
 
-/// Hands a shader to the background threads, starting them the first time.
-fn compile_later(pending: Arc<Pending>) {
+/// Starts the background threads the first time. Returns how many there are.
+fn compile_threads() -> usize {
     static THREADS: OnceLock<usize> = OnceLock::new();
-    let threads = *THREADS.get_or_init(|| {
+    *THREADS.get_or_init(|| {
         // Metal compiles in its own process, and these threads mostly wait
         // for it, so leave a core or two for the game.
         let wanted = std::thread::available_parallelism()
@@ -2236,29 +2239,43 @@ fn compile_later(pending: Arc<Pending>) {
                     .is_ok()
             })
             .count()
-    });
-    if threads == 0 {
+    })
+}
+
+/// Hands a shader to the background threads, starting them the first time.
+fn compile_later(pending: Arc<Pending>) {
+    if compile_threads() == 0 {
         pending.start();
         return;
     }
-    lock(&COMPILE_QUEUE).push_back(pending);
+    lock(&COMPILE_QUEUE).0.push_back(pending);
     COMPILE_READY.notify_one();
 }
 
 fn compile_thread() {
     loop {
-        let next = {
+        let (shader, pipeline) = {
             let mut queue = lock(&COMPILE_QUEUE);
             loop {
-                if let Some(next) = queue.pop_front() {
-                    break next;
+                if let Some(next) = queue.0.pop_front() {
+                    break (Some(next), None);
+                }
+                if let Some(next) = queue.1.pop_front() {
+                    break (None, Some(next));
                 }
                 queue = COMPILE_READY
                     .wait(queue)
                     .unwrap_or_else(PoisonError::into_inner);
             }
         };
-        next.start();
+        if let Some(shader) = shader {
+            shader.start();
+        }
+        if let Some(pipeline) = pipeline {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                autoreleasepool(|| prebuild(pipeline))
+            }));
+        }
     }
 }
 
@@ -2348,6 +2365,289 @@ unsafe fn build(device: Id, key: u64, shader: Translated) -> Option<Arc<Compiled
         uses,
         shader,
     }))
+}
+
+// ---- The disk cache of pipelines ----
+//
+// Metal makes a pipeline for each mix of shaders and states the game draws
+// with, and the draw that needs a new one waits for it, which can drop a
+// frame. So each pipeline made is noted in a file next to the translations,
+// in Direct3D's terms, and on later starts a background thread makes it
+// again as soon as the game has made its shaders, before a draw needs it.
+// Metal keeps what it compiled, so that's quick.
+
+const PIPE_MAGIC: &[u8; 8] = b"JOMPIP01";
+
+/// What a pipeline is made from.
+struct Prebuild {
+    gpu: Arc<Gpu>,
+    key: PipeKey,
+    elements: Option<Vec<Element>>,
+    blend: BlendDesc,
+}
+
+#[derive(Default)]
+struct PipeCache {
+    /// Pipelines from the file not made yet: key, layout and blend.
+    waiting: Vec<Option<(PipeKey, Option<Vec<Element>>, BlendDesc)>>,
+    /// Which of those use each shader.
+    by_shader: HashMap<u64, Vec<usize>>,
+    /// Every pipeline in the file.
+    known: HashSet<PipeKey>,
+    file: Option<fs::File>,
+}
+
+/// The pipeline cache, read from its file the first time.
+fn pipe_cache() -> &'static Mutex<PipeCache> {
+    static CACHE: OnceLock<Mutex<PipeCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(read_pipe_cache().unwrap_or_default()))
+}
+
+fn read_pipe_cache() -> Option<PipeCache> {
+    use std::io::Write;
+    let base = shader_cache()?;
+    fs::create_dir_all(&base).ok()?;
+    let path = base.join("pipelines");
+    let data = fs::read(&path).unwrap_or_default();
+    let mut cache = PipeCache::default();
+    let mut good = 0;
+    if let Some(records) = data.strip_prefix(PIPE_MAGIC) {
+        let mut reader = Reader(records);
+        good = PIPE_MAGIC.len();
+        while !reader.0.is_empty() {
+            let before = reader.0.len();
+            let Some((key, elements, blend)) = decode_pipeline(&mut reader) else {
+                break;
+            };
+            good += before - reader.0.len();
+            if !cache.known.insert(key.clone()) {
+                continue;
+            }
+            let at = cache.waiting.len();
+            for shader in [key.vs, key.hs, key.ps].into_iter().filter(|&k| k != 0) {
+                cache.by_shader.entry(shader).or_default().push(at);
+            }
+            cache.waiting.push(Some((key, elements, blend)));
+        }
+    }
+    // Start again if it's from another version, and drop a damaged end.
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .ok()?;
+    if good == 0 {
+        file.set_len(0).ok()?;
+        file.write_all(PIPE_MAGIC).ok()?;
+    } else if good < data.len() {
+        file.set_len(good as u64).ok()?;
+    }
+    use std::io::Seek;
+    file.seek(std::io::SeekFrom::End(0)).ok()?;
+    cache.file = Some(file);
+    crate::log!(
+        "d3d11: {} pipelines from earlier starts to make again",
+        cache.waiting.len()
+    );
+    Some(cache)
+}
+
+/// Notes a pipeline a draw made, for later starts.
+fn note_pipeline(key: &PipeKey, elements: Option<&[Element]>, blend: &BlendDesc) {
+    use std::io::Write;
+    let mut cache = lock(pipe_cache());
+    if !cache.known.insert(key.clone()) {
+        return;
+    }
+    let mut data = Vec::new();
+    encode_pipeline(&mut data, key, elements, blend);
+    if let Some(file) = &mut cache.file
+        && file.write_all(&data).is_err()
+    {
+        log_once("can't write the pipeline cache");
+        cache.file = None;
+    }
+}
+
+/// Queues the cached pipelines that `shader` lets the background threads
+/// make now that the game has made it, as the others they need exist.
+fn queue_prebuilds(gpu: &Arc<Gpu>, shader: u64) {
+    if compile_threads() == 0 {
+        return;
+    }
+    let mut cache = lock(pipe_cache());
+    let Some(list) = cache.by_shader.get(&shader).cloned() else {
+        return;
+    };
+    let libraries = lock(&gpu.libraries);
+    let mut ready = Vec::new();
+    for at in list {
+        let Some(Some((key, ..))) = cache.waiting.get(at) else {
+            continue;
+        };
+        let made = [key.vs, key.hs, key.ps]
+            .iter()
+            .all(|k| *k == 0 || libraries.contains_key(k));
+        if made && let Some((key, elements, blend)) = cache.waiting[at].take() {
+            ready.push(Prebuild {
+                gpu: gpu.clone(),
+                key,
+                elements,
+                blend,
+            });
+        }
+    }
+    drop(libraries);
+    drop(cache);
+    if !ready.is_empty() {
+        lock(&COMPILE_QUEUE).1.extend(ready);
+        COMPILE_READY.notify_all();
+    }
+}
+
+/// Makes a pipeline from the cache, unless a draw already has.
+unsafe fn prebuild(work: Prebuild) {
+    let Prebuild {
+        gpu,
+        key,
+        elements,
+        blend,
+    } = work;
+    if lock(&gpu.pipelines).contains_key(&key) {
+        return;
+    }
+    let shader = |k: u64| -> Option<Option<Arc<Compiled>>> {
+        if k == 0 {
+            return Some(None);
+        }
+        let pending = lock(&gpu.libraries).get(&k).cloned()?;
+        pending.get().map(Some)
+    };
+    let (Some(Some(vs)), Some(hs), Some(ps)) = (shader(key.vs), shader(key.hs), shader(key.ps))
+    else {
+        return;
+    };
+    let tessellation = hs.as_ref().and_then(|hs| hs.shader.tessellation.as_ref());
+    let pipe = make_pipeline(
+        &gpu,
+        &key,
+        &vs,
+        tessellation,
+        ps.as_ref(),
+        elements.as_deref(),
+        &blend,
+    )
+    .map(Arc::new);
+    lock(&gpu.pipelines).entry(key).or_insert(pipe);
+}
+
+fn encode_pipeline(
+    out: &mut Vec<u8>,
+    key: &PipeKey,
+    elements: Option<&[Element]>,
+    blend: &BlendDesc,
+) {
+    out.push(key.mode);
+    for value in [key.vs, key.hs, key.ps, key.layout, key.blend, key.depth] {
+        out.extend(value.to_le_bytes());
+    }
+    for &stride in &key.strides {
+        put_u32(out, stride);
+    }
+    for &color in &key.colors {
+        out.extend(color.to_le_bytes());
+    }
+    put_u32(out, key.samples);
+    out.push(key.topology_class);
+    put_option(out, elements.as_ref(), |out, elements| {
+        put_u32(out, elements.len() as u32);
+        for e in *elements {
+            put_str(out, &e.semantic);
+            for value in [e.index, e.format, e.slot, e.offset, e.step] {
+                put_u32(out, value);
+            }
+            out.push(e.per_instance as u8);
+        }
+    });
+    put_u32(out, blend.AlphaToCoverageEnable as u32);
+    put_u32(out, blend.IndependentBlendEnable as u32);
+    for rt in &blend.RenderTarget {
+        for value in [
+            rt.BlendEnable as u32,
+            rt.SrcBlend,
+            rt.DestBlend,
+            rt.BlendOp,
+            rt.SrcBlendAlpha,
+            rt.DestBlendAlpha,
+            rt.BlendOpAlpha,
+        ] {
+            put_u32(out, value);
+        }
+        out.push(rt.RenderTargetWriteMask);
+    }
+}
+
+fn decode_pipeline(r: &mut Reader) -> Option<(PipeKey, Option<Vec<Element>>, BlendDesc)> {
+    let mode = r.u8()?;
+    let [vs, hs, ps, layout, blend_hash, depth] = [(); 6].map(|_| r.u64());
+    let mut strides = [0; VB_SLOTS];
+    for stride in &mut strides {
+        *stride = r.u32()?;
+    }
+    let mut colors = [0; RT_SLOTS];
+    for color in &mut colors {
+        *color = r.u64()?;
+    }
+    let samples = r.u32()?;
+    let topology_class = r.u8()?;
+    let elements = r.option(|r| {
+        r.list(|r| {
+            let semantic = r.string()?;
+            let [index, format, slot, offset, step] = [(); 5].map(|_| r.u32());
+            Some(Element {
+                semantic,
+                index: index?,
+                format: format?,
+                slot: slot?,
+                offset: offset?,
+                per_instance: r.u8()? != 0,
+                step: step?,
+            })
+        })
+    })?;
+    let mut blend = DEFAULT_BLEND;
+    blend.AlphaToCoverageEnable = r.u32()? as i32;
+    blend.IndependentBlendEnable = r.u32()? as i32;
+    for rt in &mut blend.RenderTarget {
+        let [enable, src, dest, op, src_alpha, dest_alpha, op_alpha] = [(); 7].map(|_| r.u32());
+        *rt = RenderTargetBlendDesc {
+            BlendEnable: enable? as i32,
+            SrcBlend: src?,
+            DestBlend: dest?,
+            BlendOp: op?,
+            SrcBlendAlpha: src_alpha?,
+            DestBlendAlpha: dest_alpha?,
+            BlendOpAlpha: op_alpha?,
+            RenderTargetWriteMask: r.u8()?,
+        };
+    }
+    let key = PipeKey {
+        mode,
+        vs: vs?,
+        hs: hs?,
+        ps: ps?,
+        layout: layout?,
+        strides,
+        blend: blend_hash?,
+        colors,
+        depth: depth?,
+        samples,
+        topology_class,
+    };
+    // A key that doesn't match what it's made from would never be found.
+    let layout_hash = elements.as_ref().map_or(0, hash_of);
+    (key.blend == hash_of(blend) && key.layout == layout_hash).then_some((key, elements, blend))
 }
 
 // ---- The disk cache of translations ----
@@ -7342,11 +7642,14 @@ impl Exec {
                         vs,
                         tessellation,
                         ps,
-                        layout.map(|l| &**l),
+                        layout.map(|l| &l.elements[..]),
                         blend,
                     )
                 })
                 .map(Arc::new);
+                if pipe.is_some() {
+                    note_pipeline(&key, layout.map(|l| &l.elements[..]), blend);
+                }
                 lock(&self.gpu.pipelines).insert(key.clone(), pipe.clone());
                 pipe
             }
@@ -8141,7 +8444,7 @@ unsafe fn make_pipeline(
     vs: &Compiled,
     tessellation: Option<&Tessellation>,
     ps: Option<&Arc<Compiled>>,
-    layout: Option<&InputLayout>,
+    layout: Option<&[Element]>,
     blend: &BlendDesc,
 ) -> Option<Pipe> {
     autoreleasepool(|| {
@@ -8172,7 +8475,7 @@ unsafe fn make_pipeline(
             // Each attribute the function reads, with the layout's element
             // for it. Direct3D matches them by semantic, even ones named like
             // system values, such as an "SV_Position" that isn't one.
-            let elements = layout.map_or(&[][..], |l| &l.elements[..]);
+            let elements = layout.unwrap_or(&[]);
             let reads: Vec<(u32, u8, Option<&Element>)> = vs
                 .uses
                 .attributes
