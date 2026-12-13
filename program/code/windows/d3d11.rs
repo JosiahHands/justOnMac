@@ -1624,6 +1624,12 @@ struct Gpu {
     queue: Mtl,
     /// The newest command buffer the GPU has finished.
     completed: AtomicU64,
+    /// The newest command buffer sent to the GPU.
+    sent: AtomicU64,
+    /// Command buffers sent and not seen finished, oldest first. Any thread
+    /// can look, so the game can see the GPU finish while the encoding
+    /// thread is busy.
+    inflight: Mutex<Inflight>,
     /// Zeros, for anything a shader reads that the game didn't bind.
     zeros: Mtl,
     /// Where shaders write the counters of UAVs the game didn't bind.
@@ -1698,6 +1704,8 @@ impl Gpu {
             device,
             queue,
             completed: AtomicU64::new(0),
+            sent: AtomicU64::new(0),
+            inflight: Mutex::default(),
             zeros,
             trash,
             visibility,
@@ -1720,6 +1728,61 @@ impl Gpu {
 
     /// Shared memory of `size` bytes that a released buffer had, if the GPU
     /// is done with it. It holds what that buffer last had.
+    /// Notes which command buffers the GPU has finished, and returns the
+    /// newest.
+    unsafe fn poll(&self) -> u64 {
+        let mut inflight = lock(&self.inflight);
+        let Inflight { list, busy_until } = &mut *inflight;
+        while let Some((serial, commands)) = list.front() {
+            let status = msg!(commands.id(), "status"; u64);
+            if status < MTL_CB_COMPLETED {
+                break;
+            }
+            if status == MTL_CB_ERROR {
+                let error = autoreleasepool(|| error_text(msg!(commands.id(), "error")));
+                crate::log!("d3d11: the GPU failed a command buffer: {error}");
+            }
+            let (began, ended): (f64, f64) = (
+                msg!(commands.id(), "GPUStartTime"; f64),
+                msg!(commands.id(), "GPUEndTime"; f64),
+            );
+            let busy = ended - began.max(*busy_until);
+            if busy > 0.0 {
+                FRAME_GPU_NS.fetch_add((busy * 1e9) as u64, Relaxed);
+            }
+            *busy_until = busy_until.max(ended);
+            let serial = *serial;
+            list.pop_front();
+            // A serial's early and side command buffers come before its
+            // main one, which finishes it.
+            if list.front().is_none_or(|(next, _)| *next != serial) {
+                self.completed.store(serial, Release);
+            }
+        }
+        self.completed.load(Acquire)
+    }
+
+    /// Waits for the GPU to finish command buffer `serial`, which was sent.
+    unsafe fn wait_sent(&self, serial: u64) {
+        let last = {
+            let inflight = lock(&self.inflight);
+            let list = &inflight.list;
+            list.iter()
+                .rev()
+                .find(|(s, _)| *s <= serial)
+                .map(|(_, commands)| commands.clone())
+        };
+        if let Some(commands) = last {
+            msg!(commands.id(), "waitUntilCompleted"; ());
+        }
+        self.poll();
+    }
+
+    /// Whether the GPU has finished command buffer `serial`.
+    unsafe fn done(&self, serial: u64) -> bool {
+        serial <= self.completed.load(Acquire) || serial <= self.poll()
+    }
+
     /// The place for a pipeline, made or not.
     fn pipe_slot(&self, key: &PipeKey) -> Arc<PipeSlot> {
         lock(&self.pipelines)
@@ -2449,6 +2512,14 @@ unsafe fn build(device: Id, key: u64, shader: Translated) -> Option<Arc<Compiled
 // Metal keeps what it compiled, so that's quick.
 
 const PIPE_MAGIC: &[u8; 8] = b"JOMPIP01";
+
+#[derive(Default)]
+struct Inflight {
+    list: VecDeque<(u64, Mtl)>,
+    /// When the last command buffer seen finished on the GPU, in seconds,
+    /// to count busy time once where command buffers overlap.
+    busy_until: f64,
+}
 
 /// A pipeline, made once by whichever thread gets to it first while
 /// others wait, or None if Metal couldn't make it.
@@ -4363,6 +4434,9 @@ pub struct Resource {
     /// The newest command buffer whose main part writes it, after its early
     /// uploads. Work moved before that part can read it if this is older.
     main_written: AtomicU64,
+    /// Calls the encoding thread hasn't run yet that use it, counted for
+    /// staging resources only (see `QueuedUse`).
+    queued: AtomicU32,
     eviction: AtomicU32,
     min_lod: AtomicU32,
     kind: Kind,
@@ -4706,6 +4780,7 @@ unsafe fn new_buffer_resource(
         gpu_written: AtomicBool::new(gpu_writes),
         written: AtomicU64::new(0),
         main_written: AtomicU64::new(0),
+        queued: AtomicU32::new(0),
         eviction: AtomicU32::new(0),
         min_lod: AtomicU32::new(0),
         kind: Kind::Buffer(Mutex::new(BufferMemory {
@@ -4859,6 +4934,7 @@ unsafe fn new_texture_resource(
         gpu_written: AtomicBool::new(false),
         written: AtomicU64::new(0),
         main_written: AtomicU64::new(0),
+        queued: AtomicU32::new(0),
         eviction: AtomicU32::new(0),
         min_lod: AtomicU32::new(0),
         kind,
@@ -6464,6 +6540,8 @@ pub struct Query {
     ty: u32,
     misc: u32,
     state: Mutex<QueryState>,
+    /// Its Begin and End calls the encoding thread hasn't run yet.
+    pending: AtomicU32,
 }
 
 static QUERY_IIDS: [Guid; 3] = [
@@ -6527,6 +6605,7 @@ unsafe fn finish_query(
         ty,
         misc,
         state: Mutex::default(),
+        pending: AtomicU32::new(0),
     })
     .into_raw();
     S_OK
@@ -6832,7 +6911,6 @@ struct Exec {
     commands: Option<Mtl>,
     /// The number of the command buffer being recorded.
     serial: u64,
-    inflight: VecDeque<(u64, Mtl)>,
     encoder: Option<Mtl>,
     kind: u8,
     pass: Option<PassKey>,
@@ -6848,9 +6926,6 @@ struct Exec {
     /// Buffers to keep until the command buffer is sent, which then keeps
     /// them itself.
     keep: Vec<Mtl>,
-    /// When the last command buffer seen finished on the GPU, in seconds,
-    /// to count busy time once where command buffers overlap.
-    gpu_busy_until: f64,
     /// A command buffer sent just before `commands`, and its blit encoder,
     /// for uploads to resources that `commands` doesn't use yet. Doing them
     /// there doesn't end the render pass.
@@ -7054,7 +7129,6 @@ impl Exec {
             gpu,
             commands: None,
             serial: 1,
-            inflight: VecDeque::new(),
             encoder: None,
             kind: ENC_NONE,
             pass: None,
@@ -7066,7 +7140,6 @@ impl Exec {
             uploads: Ring::new(MTL_RESOURCE_SHARED),
             scratch: Ring::new(MTL_RESOURCE_PRIVATE),
             keep: Vec::new(),
-            gpu_busy_until: 0.0,
             early: None,
             sides: Default::default(),
             last_targets: None,
@@ -7242,11 +7315,12 @@ impl Exec {
         self.flush_clears();
         self.end_encoder();
         self.broke(Broke::Flush);
+        let mut sent = Vec::new();
         if let Some((commands, blit)) = self.early.take() {
             msg!(blit.id(), "endEncoding"; ());
             msg!(commands.id(), "commit"; ());
             // It counts as part of the next, which waits for it.
-            self.inflight.push_back((self.serial, commands));
+            sent.push(commands);
             self.commands();
         }
         for i in 0..self.sides.len() {
@@ -7256,13 +7330,22 @@ impl Exec {
             self.swap_side(i);
             if let Some(commands) = commands {
                 msg!(commands.id(), "commit"; ());
-                self.inflight.push_back((self.serial, commands));
+                sent.push(commands);
                 self.commands();
             }
         }
         if let Some(commands) = self.commands.take() {
             msg!(commands.id(), "commit"; ());
-            self.inflight.push_back((self.serial, commands));
+            sent.push(commands);
+        }
+        if !sent.is_empty() {
+            // All at once, so nobody sees a serial's early command buffer
+            // finish before its main one is in the list.
+            let serial = self.serial;
+            lock(&self.gpu.inflight)
+                .list
+                .extend(sent.into_iter().map(|commands| (serial, commands)));
+            self.gpu.sent.store(serial, Release);
             self.serial += 1;
         }
         self.keep.clear();
@@ -7273,41 +7356,11 @@ impl Exec {
 
     /// Notes which command buffers the GPU has finished.
     unsafe fn poll(&mut self) -> u64 {
-        while let Some((serial, commands)) = self.inflight.front() {
-            let status = msg!(commands.id(), "status"; u64);
-            if status < MTL_CB_COMPLETED {
-                break;
-            }
-            if status == MTL_CB_ERROR {
-                let error = autoreleasepool(|| error_text(msg!(commands.id(), "error")));
-                crate::log!("d3d11: the GPU failed a command buffer: {error}");
-            }
-            let (began, ended): (f64, f64) = (
-                msg!(commands.id(), "GPUStartTime"; f64),
-                msg!(commands.id(), "GPUEndTime"; f64),
-            );
-            let busy = ended - began.max(self.gpu_busy_until);
-            if busy > 0.0 {
-                FRAME_GPU_NS.fetch_add((busy * 1e9) as u64, Relaxed);
-            }
-            self.gpu_busy_until = self.gpu_busy_until.max(ended);
-            let serial = *serial;
-            self.inflight.pop_front();
-            // A serial's early and side command buffers come before its
-            // main one, which finishes it.
-            if self
-                .inflight
-                .front()
-                .is_none_or(|(next, _)| *next != serial)
-            {
-                self.gpu.completed.store(serial, Relaxed);
-            }
-        }
-        self.gpu.completed.load(Relaxed)
+        self.gpu.poll()
     }
 
     unsafe fn done(&mut self, serial: u64) -> bool {
-        serial <= self.gpu.completed.load(Relaxed) || serial <= self.poll()
+        self.gpu.done(serial)
     }
 
     /// Waits for the GPU to finish the command buffer `serial`.
@@ -7318,13 +7371,16 @@ impl Exec {
         if serial >= self.serial {
             self.flush();
         }
-        if let Some((_, commands)) = self
-            .inflight
-            .iter()
-            .rev()
-            .find(|(s, _)| *s <= serial)
-            .or(self.inflight.front())
-        {
+        let last = {
+            let inflight = lock(&self.gpu.inflight);
+            let list = &inflight.list;
+            list.iter()
+                .rev()
+                .find(|(s, _)| *s <= serial)
+                .or(list.front())
+                .map(|(_, commands)| commands.clone())
+        };
+        if let Some(commands) = last {
             msg!(commands.id(), "waitUntilCompleted"; ());
         }
         self.poll();
@@ -9033,22 +9089,13 @@ impl Exec {
                 })
             }
             Kind::Staging(staging) => {
-                let Some(layout) = staging.subs.get(sub as usize).copied() else {
+                if staging.subs.get(sub as usize).is_none() {
                     return Err(E_INVALIDARG);
-                };
+                }
                 if !self.wait_for(r, wait) {
                     return Err(DXGI_ERROR_WAS_STILL_DRAWING);
                 }
-                let data = staging.data.add(layout.offset);
-                let mut floats = lock(&staging.depth_floats);
-                if std::mem::take(&mut floats[sub as usize]) {
-                    depth_floats_to_d3d(r.fmt, data, layout);
-                }
-                Ok(MappedSubresource {
-                    pData: data.cast(),
-                    RowPitch: layout.row as u32,
-                    DepthPitch: layout.slice as u32,
-                })
+                staging_memory(r, sub)
             }
             Kind::Texture(texture) => {
                 if r.desc.usage != USAGE_DYNAMIC || sub >= r.subresources() {
@@ -9809,9 +9856,9 @@ impl Exec {
         size: u32,
         flags: u32,
     ) -> i32 {
-        let (serial, ended, slots, time) = {
+        let (serial, ended) = {
             let state = lock(&query.state);
-            (state.serial, state.ended, state.slots.clone(), state.time)
+            (state.serial, state.ended)
         };
         if !ended && query.ty != QUERY_TIMESTAMP_DISJOINT {
             return DXGI_ERROR_INVALID_CALL;
@@ -9824,30 +9871,7 @@ impl Exec {
                 return S_FALSE;
             }
         }
-        if data.is_null() || size == 0 {
-            return S_OK;
-        }
-        let mut answer = [0u8; 88];
-        match query.ty {
-            QUERY_EVENT => answer[..4].copy_from_slice(&1u32.to_le_bytes()),
-            QUERY_OCCLUSION | QUERY_OCCLUSION_PREDICATE => {
-                let counts = buffer_contents(self.gpu.visibility.id()).cast::<u64>();
-                let samples: u64 = slots.iter().map(|&slot| *counts.add(slot as usize)).sum();
-                if query.ty == QUERY_OCCLUSION {
-                    answer[..8].copy_from_slice(&samples.to_le_bytes());
-                } else {
-                    answer[..4].copy_from_slice(&((samples > 0) as u32).to_le_bytes());
-                }
-            }
-            QUERY_TIMESTAMP => answer[..8].copy_from_slice(&time.to_le_bytes()),
-            QUERY_TIMESTAMP_DISJOINT => {
-                answer[..8].copy_from_slice(&1_000_000_000u64.to_le_bytes())
-            }
-            _ => {}
-        }
-        let size = (size as usize).min(query_size(query.ty) as usize);
-        ptr::copy_nonoverlapping(answer.as_ptr(), data.cast::<u8>(), size);
-        S_OK
+        query_answer(&self.gpu, query, data, size)
     }
 
     /// Whether `SetPredication` turns off a draw, dispatch, clear or copy
@@ -10232,6 +10256,10 @@ pub struct Context {
     imm: Arc<Mutex<Imm>>,
     /// For the immediate context, the thread that runs its calls.
     worker: Option<Arc<Worker>>,
+    /// Whether a flush the game asked for waits for the encoding thread.
+    flush_asked: Arc<AtomicBool>,
+    /// Command lists the encoding thread hasn't run yet.
+    lists_queued: Arc<AtomicU32>,
     commands: Mutex<Vec<Command>>,
     maps: Mutex<HashMap<(usize, u32), DeferredMap>>,
 }
@@ -10254,6 +10282,8 @@ fn new_context(device: Ref<Device>, deferred: bool, flags: u32) -> Ref<Context> 
         flags,
         imm,
         worker,
+        flush_asked: Arc::default(),
+        lists_queued: Arc::default(),
         commands: Mutex::default(),
         maps: Mutex::default(),
     })
@@ -10343,6 +10373,19 @@ impl Context {
             Some(worker) => worker.push(Box::new(call)),
             None => call(&mut lock(&self.imm)),
         }
+    }
+
+    /// Has the encoding thread send what it has to the GPU, once however
+    /// often the game asks before it gets there.
+    fn ask_flush(&self) {
+        if self.flush_asked.swap(true, Relaxed) {
+            return;
+        }
+        let asked = self.flush_asked.clone();
+        self.run_once(move |imm| {
+            asked.store(false, Relaxed);
+            imm.exec(|ex, _| unsafe { ex.flush() });
+        });
     }
 
     /// The bindings and Metal link, once the encoding thread has run every
@@ -10770,6 +10813,98 @@ unsafe fn map_now(
     }
 }
 
+/// A staging resource's memory for subresource `sub`, once the GPU is done
+/// with it.
+unsafe fn staging_memory(r: &Resource, sub: u32) -> Result<MappedSubresource, i32> {
+    match &r.kind {
+        Kind::Staging(staging) => {
+            let Some(layout) = staging.subs.get(sub as usize).copied() else {
+                return Err(E_INVALIDARG);
+            };
+            let data = staging.data.add(layout.offset);
+            let mut floats = lock(&staging.depth_floats);
+            if std::mem::take(&mut floats[sub as usize]) {
+                depth_floats_to_d3d(r.fmt, data, layout);
+            }
+            Ok(MappedSubresource {
+                pData: data.cast(),
+                RowPitch: layout.row as u32,
+                DepthPitch: layout.slice as u32,
+            })
+        }
+        Kind::Buffer(memory) => Ok(MappedSubresource {
+            pData: lock(memory).data.cast(),
+            RowPitch: r.desc.width,
+            DepthPitch: r.desc.width,
+        }),
+        Kind::Texture(_) => Err(E_INVALIDARG),
+    }
+}
+
+/// A queued call's use of a staging resource. While there are any, a Map
+/// of it waits for the encoding thread.
+struct QueuedUse(Ref<Resource>);
+
+impl QueuedUse {
+    fn new(context: &Context, r: &Ref<Resource>) -> Option<QueuedUse> {
+        if context.worker.is_none() || r.desc.usage != USAGE_STAGING {
+            return None;
+        }
+        r.queued.fetch_add(1, Relaxed);
+        Some(QueuedUse(r.clone()))
+    }
+}
+
+impl Drop for QueuedUse {
+    fn drop(&mut self) {
+        self.0.queued.fetch_sub(1, Release);
+    }
+}
+
+/// Maps a staging resource for the immediate context without waiting for
+/// its encoding thread, if no queued call uses it: then only the GPU can
+/// still be using it. Returns None to wait for the thread after all.
+unsafe fn map_staging_now(
+    context: &Context,
+    r: &Resource,
+    sub: u32,
+    ty: u32,
+    flags: u32,
+) -> Option<Result<MappedSubresource, i32>> {
+    context.worker.as_ref()?;
+    if r.desc.usage != USAGE_STAGING
+        || !matches!(ty, MAP_READ | MAP_WRITE | MAP_READ_WRITE)
+        || matches!(r.kind, Kind::Texture(_))
+    {
+        return None;
+    }
+    let wait = flags & MAP_FLAG_DO_NOT_WAIT == 0;
+    if r.queued.load(Acquire) > 0 || context.lists_queued.load(Acquire) > 0 {
+        if wait {
+            return None;
+        }
+        context.ask_flush();
+        return Some(Err(DXGI_ERROR_WAS_STILL_DRAWING));
+    }
+    let gpu = &context.device.gpu;
+    let used = r.used.load(Acquire);
+    if !gpu.done(used) {
+        // Not sent yet: the encoding thread has to send it.
+        if used > gpu.sent.load(Acquire) {
+            if wait {
+                return None;
+            }
+            context.ask_flush();
+            return Some(Err(DXGI_ERROR_WAS_STILL_DRAWING));
+        }
+        if !wait {
+            return Some(Err(DXGI_ERROR_WAS_STILL_DRAWING));
+        }
+        gpu.wait_sent(used);
+    }
+    Some(staging_memory(r, sub))
+}
+
 unsafe extern "win64" fn ctx_map(
     this: *mut Context,
     resource: *mut Resource,
@@ -10808,6 +10943,8 @@ unsafe extern "win64" fn ctx_map(
             })
         }
     } else if let Some(mapped) = map_now(context, r, sub, ty) {
+        mapped
+    } else if let Some(mapped) = map_staging_now(context, r, sub, ty, flags) {
         mapped
     } else {
         let mut imm = context.locked();
@@ -10937,14 +11074,52 @@ unsafe extern "win64" fn ctx_begin(this: *mut Context, query: *mut Query) {
     let Some(query) = Ref::from_raw(query) else {
         return;
     };
-    (*this).exec(move |ex, _| ex.begin_query(&query));
+    query.pending.fetch_add(1, Relaxed);
+    (*this).exec(move |ex, _| {
+        ex.begin_query(&query);
+        query.pending.fetch_sub(1, Release);
+    });
 }
 
 unsafe extern "win64" fn ctx_end(this: *mut Context, query: *mut Query) {
     let Some(query) = Ref::from_raw(query) else {
         return;
     };
-    (*this).exec(move |ex, _| ex.end_query(&query));
+    query.pending.fetch_add(1, Relaxed);
+    (*this).exec(move |ex, _| {
+        ex.end_query(&query);
+        query.pending.fetch_sub(1, Release);
+    });
+}
+
+/// A finished query's answer, written to `data`.
+unsafe fn query_answer(gpu: &Gpu, query: &Query, data: *mut c_void, size: u32) -> i32 {
+    if data.is_null() || size == 0 {
+        return S_OK;
+    }
+    let (slots, time) = {
+        let state = lock(&query.state);
+        (state.slots.clone(), state.time)
+    };
+    let mut answer = [0u8; 88];
+    match query.ty {
+        QUERY_EVENT => answer[..4].copy_from_slice(&1u32.to_le_bytes()),
+        QUERY_OCCLUSION | QUERY_OCCLUSION_PREDICATE => {
+            let counts = buffer_contents(gpu.visibility.id()).cast::<u64>();
+            let samples: u64 = slots.iter().map(|&slot| *counts.add(slot as usize)).sum();
+            if query.ty == QUERY_OCCLUSION {
+                answer[..8].copy_from_slice(&samples.to_le_bytes());
+            } else {
+                answer[..4].copy_from_slice(&((samples > 0) as u32).to_le_bytes());
+            }
+        }
+        QUERY_TIMESTAMP => answer[..8].copy_from_slice(&time.to_le_bytes()),
+        QUERY_TIMESTAMP_DISJOINT => answer[..8].copy_from_slice(&1_000_000_000u64.to_le_bytes()),
+        _ => {}
+    }
+    let size = (size as usize).min(query_size(query.ty) as usize);
+    ptr::copy_nonoverlapping(answer.as_ptr(), data.cast::<u8>(), size);
+    S_OK
 }
 
 unsafe extern "win64" fn ctx_get_data(
@@ -10958,9 +11133,36 @@ unsafe extern "win64" fn ctx_get_data(
     if query.is_null() || context.deferred {
         return DXGI_ERROR_INVALID_CALL;
     }
-    let mut imm = context.locked();
-    let ex = imm.ex.as_mut().expect("the immediate context has Metal");
-    autoreleasepool(|| ex.query_data(&*query, data, size, flags))
+    let query = &*query;
+    if context.worker.is_none() {
+        let mut imm = lock(&context.imm);
+        let ex = imm.ex.as_mut().expect("the immediate context has Metal");
+        return autoreleasepool(|| ex.query_data(query, data, size, flags));
+    }
+    // Without waiting for the encoding thread: the answer isn't ready until
+    // it has run the query's calls and the GPU has finished them.
+    const DONOTFLUSH: u32 = 1;
+    let gpu = &context.device.gpu;
+    if query.pending.load(Acquire) > 0 {
+        if flags & DONOTFLUSH == 0 {
+            context.ask_flush();
+        }
+        return S_FALSE;
+    }
+    let (serial, ended) = {
+        let state = lock(&query.state);
+        (state.serial, state.ended)
+    };
+    if !ended && query.ty != QUERY_TIMESTAMP_DISJOINT {
+        return DXGI_ERROR_INVALID_CALL;
+    }
+    if ended && !gpu.done(serial) {
+        if flags & DONOTFLUSH == 0 && serial > gpu.sent.load(Acquire) {
+            context.ask_flush();
+        }
+        return S_FALSE;
+    }
+    query_answer(gpu, query, data, size)
 }
 
 unsafe extern "win64" fn ctx_set_predication(
@@ -11127,7 +11329,11 @@ unsafe extern "win64" fn ctx_copy_subresource_region(
         return;
     };
     let region = region.as_ref().copied();
-    (*this).exec_predicated(move |ex, _| ex.copy(&dst, dst_sub, [x, y, z], &src, src_sub, region));
+    let uses = (QueuedUse::new(&*this, &dst), QueuedUse::new(&*this, &src));
+    (*this).exec_predicated(move |ex, _| {
+        let _ = &uses;
+        ex.copy(&dst, dst_sub, [x, y, z], &src, src_sub, region)
+    });
 }
 
 unsafe extern "win64" fn ctx_copy_resource(
@@ -11138,7 +11344,9 @@ unsafe extern "win64" fn ctx_copy_resource(
     let (Some(dst), Some(src)) = (Ref::from_raw(dst), Ref::from_raw(src)) else {
         return;
     };
+    let uses = (QueuedUse::new(&*this, &dst), QueuedUse::new(&*this, &src));
     (*this).exec_predicated(move |ex, _| {
+        let _ = &uses;
         for sub in 0..src.subresources().min(dst.subresources()) {
             ex.copy(&dst, sub, [0; 3], &src, sub, None);
         }
@@ -11191,8 +11399,11 @@ unsafe extern "win64" fn ctx_update_subresource(
             return;
         }
         let bytes = std::slice::from_raw_parts(data.cast::<u8>(), size).to_vec();
-        context
-            .exec_predicated(move |ex, _| ex.update(&dst, sub, region, bytes.as_ptr(), row, slice));
+        let used = QueuedUse::new(context, &dst);
+        context.exec_predicated(move |ex, _| {
+            let _ = &used;
+            ex.update(&dst, sub, region, bytes.as_ptr(), row, slice)
+        });
     } else {
         lock(&context.imm)
             .exec_predicated(|ex, _| ex.update(&dst, sub, region, data.cast(), row, slice));
@@ -11208,7 +11419,9 @@ unsafe extern "win64" fn ctx_copy_structure_count(
     let (Some(dst), Some(uav)) = (Ref::from_raw(dst), Ref::from_raw(uav)) else {
         return;
     };
+    let used = QueuedUse::new(&*this, &dst);
     (*this).exec_predicated(move |ex, _| {
+        let _ = &used;
         let (Some(counter), Some(target)) = (uav.counter(), dst.buffer()) else { return };
         if offset as usize + 4 > dst.desc.width as usize {
             return;
@@ -11326,7 +11539,15 @@ unsafe extern "win64" fn ctx_execute_command_list(
     let Some(list) = Ref::from_raw(list) else {
         return;
     };
-    (*this).run(move |imm| imm.execute(&list, restore != 0));
+    // What the list copies into isn't counted, so staging maps wait for
+    // the encoding thread until it has run the list.
+    let context = &*this;
+    context.lists_queued.fetch_add(1, Relaxed);
+    let queued = context.lists_queued.clone();
+    context.run(move |imm| {
+        imm.execute(&list, restore != 0);
+        queued.fetch_sub(1, Release);
+    });
 }
 
 unsafe extern "win64" fn ctx_cs_set_uavs(

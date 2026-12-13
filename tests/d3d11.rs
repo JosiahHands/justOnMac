@@ -1236,6 +1236,52 @@ fn draws_from_a_dynamic_buffer_filled_between_draws() {
 }
 
 #[test]
+fn polled_readbacks_see_the_newest_copy() {
+    const DO_NOT_WAIT: u32 = 0x100000;
+    const WAS_STILL_DRAWING: i32 = 0x887A000A_u32 as i32;
+    let gfx = Gfx::new();
+    unsafe {
+        let (texture, view) = gfx.target(8, 8, RGBA8);
+        let staging = gfx.texture(tex_desc(8, 8, RGBA8, 0, USAGE_STAGING, CPU_READ), &[]);
+        // Each copy, then maps that don't wait until one works, which must
+        // see that copy and not the one before.
+        for (i, color) in [
+            [1.0f32, 0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0, 1.0],
+        ]
+        .iter()
+        .enumerate()
+        {
+            call!(gfx.context, CTX_CLEAR_RENDER_TARGET_VIEW, view => P, color => *const [f32; 4]; ());
+            call!(gfx.context, CTX_COPY_RESOURCE, staging => P, texture => P; ());
+            let mut mapped = MappedSubresource {
+                pData: null_mut(),
+                RowPitch: 0,
+                DepthPitch: 0,
+            };
+            let flags = if i == 2 { 0 } else { DO_NOT_WAIT };
+            let start = std::time::Instant::now();
+            loop {
+                let result = call!(gfx.context, CTX_MAP, staging => P, 0u32 => u32, MAP_READ => u32, flags => u32, &mut mapped => *mut MappedSubresource; i32);
+                if result == 0 {
+                    break;
+                }
+                assert_eq!(result, WAS_STILL_DRAWING);
+                assert!(start.elapsed().as_secs() < 5, "the copy never finished");
+            }
+            let first = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), 4);
+            let want: Vec<u8> = color.iter().map(|c| (c * 255.0) as u8).collect();
+            assert_eq!(first, &want[..], "copy {i}");
+            call!(gfx.context, CTX_UNMAP, staging => P, 0u32 => u32; ());
+        }
+        for object in [staging, view, texture] {
+            release(object);
+        }
+    }
+}
+
+#[test]
 fn indexed_draws_depth_test_blend_and_scissor() {
     let gfx = Gfx::new();
     unsafe {
