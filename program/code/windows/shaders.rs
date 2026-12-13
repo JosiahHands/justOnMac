@@ -459,6 +459,14 @@ struct Operand {
     values: [u32; 4],
 }
 
+impl Instruction {
+    /// Whether any component is `precise`, which mustn't be fused or
+    /// approximated.
+    fn precise(&self) -> bool {
+        (self.controls >> 8) & 0xf != 0
+    }
+}
+
 impl Operand {
     fn index(&self, which: usize) -> u32 {
         self.indices.get(which).map_or(0, |index| index.value)
@@ -2837,8 +2845,17 @@ impl Generator<'_> {
         match ins.opcode {
             ADD => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("{} + {}", s[0], s[1])),
             MUL => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("{} * {}", s[0], s[1])),
-            DIV => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("{} / {}", s[0], s[1])),
-            MAD => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("{} * {} + {}", s[0], s[1], s[2])),
+            // Shaders compile with Metal's safe math, for Direct3D's NaNs,
+            // so the speed it would give up is asked for here: Direct3D
+            // lets `div` be approximate and `mad` be fused, unless it's
+            // `precise`.
+            DIV => self.each(ins, Ty::F, Ty::F, |s, _, _| {
+                format!("fast::divide({}, {})", s[0], s[1])
+            }),
+            MAD if ins.precise() => {
+                self.each(ins, Ty::F, Ty::F, |s, _, _| format!("{} * {} + {}", s[0], s[1], s[2]))
+            }
+            MAD => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("fma({}, {}, {})", s[0], s[1], s[2])),
             MIN => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("fmin({}, {})", s[0], s[1])),
             MAX => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("fmax({}, {})", s[0], s[1])),
             FRC => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("fract({})", s[0])),
@@ -2850,7 +2867,9 @@ impl Generator<'_> {
             LOG => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("log2({})", s[0])),
             SQRT => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("sqrt({})", s[0])),
             RSQ => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("rsqrt({})", s[0])),
-            RCP => self.each(ins, Ty::F, Ty::F, |s, t, _| format!("{t}(1.0f) / {}", s[0])),
+            RCP => self.each(ins, Ty::F, Ty::F, |s, t, _| {
+                format!("fast::divide({t}(1.0f), {})", s[0])
+            }),
             // Metal's derivatives are fine ones, a value for each row or
             // column of the quad. Coarse ones have one for the whole quad.
             DERIV_RTX_FINE => self.each(ins, Ty::F, Ty::F, |s, _, _| format!("dfdx({})", s[0])),

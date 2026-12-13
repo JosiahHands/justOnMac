@@ -1904,6 +1904,73 @@ fn deferred_updates_read_from_the_source_given() {
     }
 }
 
+/// Direct3D's floats keep NaN and infinity, and HLSL relies on it: `isnan(x)`
+/// is `x != x`, `max` and `min` with a NaN give the other value, and
+/// `saturate` of a NaN is 0. Metal's fast math drops all of these.
+#[test]
+fn shaders_keep_direct3d_nan_rules() {
+    let gfx = Gfx::new();
+    unsafe {
+        let out = gfx.buffer_desc(
+            BufferDesc {
+                ByteWidth: 32,
+                Usage: USAGE_DEFAULT,
+                BindFlags: BIND_UNORDERED_ACCESS,
+                CPUAccessFlags: 0,
+                MiscFlags: MISC_BUFFER_STRUCTURED,
+                StructureByteStride: 4,
+            },
+            &[0; 32],
+        );
+        let uav_desc: [u32; 5] = [0, 1, 0, 8, 0];
+        let mut uav = null_mut();
+        assert_eq!(
+            call!(gfx.device, DEV_CREATE_UAV, out => P, &uav_desc => *const [u32; 5], &mut uav => *mut P; i32),
+            0
+        );
+        // A NaN, infinity and 1, from memory so Metal can't fold them.
+        let values = gfx.buffer(
+            bytes_of(&[0x7fc0_0000u32, 0x7f80_0000, 1.0f32.to_bits(), 0]),
+            BIND_CONSTANT_BUFFER,
+            USAGE_DEFAULT,
+            0,
+        );
+        // Written as shaders.rs writes these instructions.
+        let code = "compute cs_main 1 1 1\nbuffer Uav 0 29\ncb 0 16\n---\n\
+            #include <metal_stdlib>\nusing namespace metal;\n\
+            kernel void cs_main(device uint* u0 [[buffer(29)]], constant uint4* cb0 [[buffer(0)]]) {\n\
+                float nan = as_type<float>(cb0[0].x), inf = as_type<float>(cb0[0].y), one = as_type<float>(cb0[0].z);\n\
+                float made = inf - inf;\n\
+                u0[0] = as_type<uint>(fmax(nan, one));\n\
+                u0[1] = as_type<uint>(fmin(nan, one));\n\
+                u0[2] = as_type<uint>(saturate(nan));\n\
+                u0[3] = select(uint(0u), uint(0xffffffffu), nan != nan);\n\
+                u0[4] = select(uint(0u), uint(0xffffffffu), made != made);\n\
+                u0[5] = select(uint(0u), uint(0xffffffffu), nan < one);\n\
+                u0[6] = as_type<uint>(one / (inf - inf + inf));\n\
+                u0[7] = as_type<uint>(inf);\n\
+            }\n";
+        let cs = gfx.shader(DEV_CREATE_COMPUTE_SHADER, code.as_bytes());
+        call!(gfx.context, CTX_CS_SET_SHADER, cs => P, null::<P>() => *const P, 0u32 => u32; ());
+        call!(gfx.context, CTX_CS_SET_CONSTANT_BUFFERS, 0u32 => u32, 1u32 => u32, &values => *const P; ());
+        call!(gfx.context, CTX_CS_SET_UAVS, 0u32 => u32, 1u32 => u32, &uav => *const P, null::<u32>() => *const u32; ());
+        call!(gfx.context, CTX_DISPATCH, 1u32 => u32, 1u32 => u32, 1u32 => u32; ());
+        let got = gfx.read_buffer(out, 32);
+        let one = 1.0f32.to_bits();
+        assert_eq!(got[0], one, "max(NaN, 1)");
+        assert_eq!(got[1], one, "min(NaN, 1)");
+        assert_eq!(got[2], 0, "saturate(NaN)");
+        assert_eq!(got[3], u32::MAX, "NaN != NaN");
+        assert_eq!(got[4], u32::MAX, "inf - inf is NaN");
+        assert_eq!(got[5], 0, "NaN < 1");
+        assert!(f32::from_bits(got[6]).is_nan(), "1 / NaN");
+        assert_eq!(got[7], 0x7f80_0000, "infinity");
+        for object in [cs, values, uav, out] {
+            release(object);
+        }
+    }
+}
+
 #[test]
 fn compute_shaders_write_and_clear_uavs() {
     let gfx = Gfx::new();

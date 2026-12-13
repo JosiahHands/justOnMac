@@ -18,6 +18,7 @@ use std::{env, fs, thread};
 
 use just_on_mac::objc::{self, Id, autoreleasepool, class, error_text};
 use just_on_mac::send;
+use just_on_mac::windows::d3d11;
 use just_on_mac::windows::shaders::{self, Buffer, Stage, StageParams, Translated};
 
 #[link(name = "Metal", kind = "framework")]
@@ -41,7 +42,7 @@ fn device() -> Device {
 /// Returns the library, which the caller releases.
 fn compile(device: &Device, translated: &Translated) -> Result<Id, String> {
     autoreleasepool(|| unsafe {
-        let options = send!(class("MTLCompileOptions"), "new");
+        let options = d3d11::compile_options();
         let mut error: Id = null_mut();
         let library = send!(device.0, "newLibraryWithSource:options:error:",
             objc::string(&translated.msl) => Id, options => Id, &mut error => *mut Id);
@@ -370,7 +371,7 @@ fn render_pipeline(
                     msl += &format!("    {ty} f_{name} [[user({name})]];\n");
                 }
                 msl += "};\nvertex VertexOut d3d_main() { return VertexOut{}; }\n";
-                let options = send!(class("MTLCompileOptions"), "new");
+                let options = d3d11::compile_options();
                 let mut error: Id = null_mut();
                 let library = send!(device.0, "newLibraryWithSource:options:error:",
                     objc::string(&msl) => Id, options => Id, &mut error => *mut Id);
@@ -885,6 +886,80 @@ fn instructions_compute_what_direct3d_does() {
     for (row, (what, values)) in expected.iter().enumerate() {
         assert_eq!(&result[row * 4..row * 4 + 4], values, "{what}");
     }
+}
+
+/// Direct3D keeps NaN and infinity, which HLSL relies on: `isnan(x)` is
+/// `ne x, x`, `max` with a NaN gives the other value, and saturating a NaN
+/// gives 0. The values come from memory so Metal can't work them out early.
+#[test]
+fn nan_and_infinity_follow_direct3d() {
+    let program = vec![
+        ins(157, &[vec![UAV << 12 | 1 << 20, 0]]), // dcl_uav_raw u0
+        vec![104 | 2 << 24, 3],                    // dcl_temps 3
+        vec![155 | 4 << 24, 1, 1, 1],              // dcl_thread_group 1, 1, 1
+        // r0 = the NaN, infinity, 1 and 0 at the start of u0.
+        ins(165, &[dst(TEMP, 0, "xyzw"), imm(0), src(UAV, 0, "xyzw")]),
+        ins(
+            57,
+            &[dst(TEMP, 1, "x"), one(TEMP, 0, "x"), one(TEMP, 0, "x")],
+        ), // ne
+        ins(
+            52,
+            &[dst(TEMP, 1, "y"), one(TEMP, 0, "x"), one(TEMP, 0, "z")],
+        ), // max
+        ins(
+            51,
+            &[dst(TEMP, 1, "z"), one(TEMP, 0, "z"), one(TEMP, 0, "x")],
+        ), // min
+        ins(54 | 1 << 13, &[dst(TEMP, 1, "w"), one(TEMP, 0, "x")]), // mov_sat
+        ins(
+            14,
+            &[dst(TEMP, 2, "x"), one(TEMP, 0, "z"), one(TEMP, 0, "w")],
+        ), // div 1 / 0
+        // add r2.y, r0.y, -r0.y
+        ins(
+            0,
+            &[
+                dst(TEMP, 2, "y"),
+                one(TEMP, 0, "y"),
+                vec![one(TEMP, 0, "y")[0] | 1 << 31, 1 | 1 << 6, 0],
+            ],
+        ),
+        ins(
+            49,
+            &[dst(TEMP, 2, "z"), one(TEMP, 0, "x"), one(TEMP, 0, "z")],
+        ), // lt
+        ins(
+            50,
+            &[
+                dst(TEMP, 2, "w"),
+                one(TEMP, 0, "z"),
+                one(TEMP, 0, "z"),
+                one(TEMP, 0, "z"),
+            ],
+        ), // mad
+        ins(166, &[dst(UAV, 0, "xyzw"), imm(16), src(TEMP, 1, "xyzw")]),
+        ins(166, &[dst(UAV, 0, "xyzw"), imm(32), src(TEMP, 2, "xyzw")]),
+        ins(62, &[]),
+    ];
+    let one = 1.0f32.to_bits();
+    let infinity = f32::INFINITY.to_bits();
+    let mut sizes = vec![0; 256];
+    sizes[128] = 48;
+    let mut start = vec![0; 12];
+    start[..4].copy_from_slice(&[0x7fc0_0000, infinity, one, 0]);
+    let buffers = [(Buffer::Uav(0), start), (Buffer::Sizes, sizes)];
+    let result = run_kernel(&container(5, &program), [1, 1, 1], &buffers)
+        .remove(&Buffer::Uav(0))
+        .unwrap();
+    assert_eq!(result[4], u32::MAX, "NaN != NaN");
+    assert_eq!(result[5], one, "max(NaN, 1)");
+    assert_eq!(result[6], one, "min(1, NaN)");
+    assert_eq!(result[7], 0, "saturate(NaN)");
+    assert_eq!(result[8], infinity, "1 / 0");
+    assert!(f32::from_bits(result[9]).is_nan(), "infinity - infinity");
+    assert_eq!(result[10], 0, "NaN < 1");
+    assert_eq!(result[11], 2.0f32.to_bits(), "1 * 1 + 1");
 }
 
 #[repr(C)]

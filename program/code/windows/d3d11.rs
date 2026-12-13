@@ -306,6 +306,8 @@ const MTL_STEP_CONSTANT: u64 = 0;
 const MTL_STEP_VERTEX: u64 = 1;
 const MTL_STEP_INSTANCE: u64 = 2;
 
+/// `MTLMathModeSafe`.
+const MTL_MATH_SAFE: u64 = 0;
 const MTL_CB_COMPLETED: u64 = 4;
 const MTL_CB_ERROR: u64 = 5;
 
@@ -326,6 +328,10 @@ unsafe extern "C" {
     fn CGDisplayModeGetPixelHeight(mode: Id) -> usize;
     fn CGDisplayModeGetRefreshRate(mode: Id) -> f64;
     fn CGDisplayModeRelease(mode: Id);
+    fn CGColorSpaceCreateWithName(name: Id) -> Id;
+    fn CGColorSpaceRelease(space: Id);
+    static kCGColorSpaceSRGB: Id;
+    static kCGColorSpaceExtendedLinearSRGB: Id;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -1761,6 +1767,7 @@ impl Gpu {
         }));
         libraries.insert(key, pending.clone());
         drop(libraries);
+        dump_bytecode(key, bytecode);
         compile_later(pending.clone());
         pending
     }
@@ -2249,13 +2256,39 @@ unsafe fn compile_job(work: Job) -> Option<Arc<Compiled>> {
         ));
         return None;
     }
+    let mut shader = shader;
+    if let Some(msl) = dump_folder()
+        .and_then(|folder| fs::read_to_string(folder.join(format!("{key:016x}.metal"))).ok())
+    {
+        crate::log!("d3d11: shader {key:016x} uses the MSL in the frame dump folder");
+        shader.msl = msl;
+    }
     build(device as Id, key, shader)
 }
 
-unsafe fn build(device: Id, key: u64, shader: Translated) -> Option<Arc<Compiled>> {
+/// Keeps NaN and infinity as Direct3D does. Metal's default fast math
+/// assumes there are none, so `x != x`, which is how HLSL's `isnan` compiles,
+/// is always false, and the NaNs that games guard against spread through
+/// blurs into dark blocks. Metal's relaxed math assumes the same.
+///
+/// Returns new `MTLCompileOptions` for game shaders, which the caller
+/// releases.
+pub unsafe fn compile_options() -> Id {
     let options = msg!(msg!(class!("MTLCompileOptions"), "alloc"), "init");
     // Keeps `invariant` positions identical between shaders.
     msg!(options, "setPreserveInvariance:", true => bool; ());
+    if msg!(options, "respondsToSelector:", crate::objc::selector("setMathMode:") => Id; bool) {
+        msg!(options, "setMathMode:", MTL_MATH_SAFE => u64; ());
+        // But sin, exp2 and the others stay fast, as Direct3D's are.
+        msg!(options, "setMathFloatingPointFunctions:", 0u64 => u64; ());
+    } else {
+        msg!(options, "setFastMathEnabled:", false => bool; ());
+    }
+    options
+}
+
+unsafe fn build(device: Id, key: u64, shader: Translated) -> Option<Arc<Compiled>> {
+    let options = compile_options();
     let mut error: Id = null_mut();
     let source = crate::objc::string(&shader.msl);
     let library = msg!(device, "newLibraryWithSource:options:error:", source => Id, options => Id, &mut error => *mut Id);
@@ -6277,6 +6310,7 @@ struct Exec {
     last_pipe: Option<(PipeKey, Arc<Pipe>)>,
     occlusion: Option<Ref<Query>>,
     frames: VecDeque<u64>,
+    dump: Option<Box<Dump>>,
 }
 
 fn bits(mask: u32) -> impl Iterator<Item = u32> {
@@ -6318,7 +6352,7 @@ fn primitive(topology: u32) -> Option<u64> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Draw {
     Plain {
         count: u32,
@@ -6362,6 +6396,7 @@ impl Exec {
             last_pipe: None,
             occlusion: None,
             frames: VecDeque::new(),
+            dump: None,
         }
     }
 
@@ -6389,6 +6424,12 @@ impl Exec {
                 msg!(encoder.id(), "setVisibilityResultMode:offset:", 0u64 => u64, 0usize => usize; ());
             }
             msg!(encoder.id(), "endEncoding"; ());
+        }
+        if self.kind == ENC_RENDER
+            && self.dump.is_some()
+            && let Some(pass) = self.pass.clone()
+        {
+            self.dump_pass(&pass);
         }
         self.kind = ENC_NONE;
         self.pass = None;
@@ -7142,6 +7183,9 @@ impl Exec {
                 }
                 draw => draw,
             };
+            if self.dump.is_some() {
+                self.dump_draw(state, &format!("staged {draw:?}"), &[VS, HS, DS, GS, PS]);
+            }
             self.draw_staged(state, draw, &vs, gs, hs, ds, ps);
             return;
         }
@@ -7167,6 +7211,9 @@ impl Exec {
         self.bind(encoder, 0, &vs, &state.stages[VS], &no_uavs);
         if let Some(ps) = &ps {
             self.bind(encoder, 1, ps, &state.stages[PS], &state.ps_uavs);
+        }
+        if self.dump.is_some() {
+            self.dump_draw(state, &format!("{draw:?}"), &[VS, PS]);
         }
         let index = |exec: &Exec| {
             let ib = state.ib.as_ref()?;
@@ -7746,6 +7793,9 @@ impl Exec {
             msg!(encoder, "setComputePipelineState:", pipeline => Id; ());
         }
         self.bind(encoder, 2, &cs, &state.stages[CS], &state.stages[CS].uavs);
+        if self.dump.is_some() {
+            self.dump_draw(state, &format!("dispatch {groups:?}"), &[CS]);
+        }
         let [x, y, z] = cs.shader.threads;
         let threads = MTLSize {
             width: x.max(1) as usize,
@@ -8943,7 +8993,400 @@ impl Exec {
             let oldest = self.frames.pop_front().unwrap_or(0);
             self.wait(oldest);
         }
+        self.dump_frame();
     }
+}
+
+// ---- Frame dumps ----
+//
+// For finding drawing faults. With JUSTONMAC_FRAME_DUMP set to a folder,
+// making a file named `go` in it records the next frame there: what each
+// render pass drew into, as it was when the pass ended, as TGA pictures, and
+// what each draw and dispatch used, in frame.txt. Shaders are named as in the
+// shader cache, and their bytecode is in dxbc/. A file `<name>.metal` in the
+// folder replaces that shader's MSL, to try changes.
+
+fn dump_folder() -> Option<&'static Path> {
+    static FOLDER: OnceLock<Option<PathBuf>> = OnceLock::new();
+    FOLDER
+        .get_or_init(|| {
+            std::env::var_os("JUSTONMAC_FRAME_DUMP")
+                .filter(|folder| !folder.is_empty())
+                .map(PathBuf::from)
+        })
+        .as_deref()
+}
+
+/// Keeps a shader's bytecode for frame dumps.
+fn dump_bytecode(key: u64, bytecode: &[u8]) {
+    if let Some(folder) = dump_folder() {
+        let folder = folder.join("dxbc");
+        let _ = fs::create_dir_all(&folder);
+        let _ = fs::write(folder.join(format!("{key:016x}")), bytecode);
+    }
+}
+
+/// Copies a texture's level and slice into a buffer: colors as 8-bit RGBA,
+/// HDR ones tone mapped (`mode` 2) and both those and sRGB ones gamma
+/// encoded (`mode` 1 or 2), and depths as floats.
+const DUMP_SHADER: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct DumpInfo { uint width; uint height; uint mode; };
+static uchar4 dump_pack(float4 c, uint mode) {
+    if (mode == 2u) c.rgb = c.rgb / (1.0f + abs(c.rgb));
+    if (mode != 0u) c.rgb = pow(saturate(c.rgb), float3(1.0f / 2.2f));
+    return uchar4(rint(saturate(c) * 255.0f));
+}
+kernel void dump_color(texture2d<float, access::read> t [[texture(0)]], device uchar4* out [[buffer(0)]],
+                       constant DumpInfo& info [[buffer(1)]], uint2 p [[thread_position_in_grid]]) {
+    if (p.x < info.width && p.y < info.height) out[p.y * info.width + p.x] = dump_pack(t.read(p), info.mode);
+}
+kernel void dump_color_ms(texture2d_ms<float, access::read> t [[texture(0)]], device uchar4* out [[buffer(0)]],
+                          constant DumpInfo& info [[buffer(1)]], uint2 p [[thread_position_in_grid]]) {
+    if (p.x < info.width && p.y < info.height) out[p.y * info.width + p.x] = dump_pack(t.read(p, 0), info.mode);
+}
+kernel void dump_uint(texture2d<uint, access::read> t [[texture(0)]], device uchar4* out [[buffer(0)]],
+                      constant DumpInfo& info [[buffer(1)]], uint2 p [[thread_position_in_grid]]) {
+    if (p.x < info.width && p.y < info.height) out[p.y * info.width + p.x] = uchar4(min(t.read(p), uint4(255u)));
+}
+kernel void dump_depth(depth2d<float, access::read> t [[texture(0)]], device float* out [[buffer(0)]],
+                       constant DumpInfo& info [[buffer(1)]], uint2 p [[thread_position_in_grid]]) {
+    if (p.x < info.width && p.y < info.height) out[p.y * info.width + p.x] = t.read(p);
+}
+kernel void dump_depth_ms(depth2d_ms<float, access::read> t [[texture(0)]], device float* out [[buffer(0)]],
+                          constant DumpInfo& info [[buffer(1)]], uint2 p [[thread_position_in_grid]]) {
+    if (p.x < info.width && p.y < info.height) out[p.y * info.width + p.x] = t.read(p, 0);
+}
+"#;
+
+const DUMP_KERNELS: [&str; 5] = [
+    "dump_color",
+    "dump_color_ms",
+    "dump_uint",
+    "dump_depth",
+    "dump_depth_ms",
+];
+
+unsafe fn dump_kernels(device: Id) -> Option<&'static [Mtl]> {
+    static KERNELS: OnceLock<Option<Vec<Mtl>>> = OnceLock::new();
+    let kernels = KERNELS.get_or_init(|| {
+        autoreleasepool(|| {
+            let mut error: Id = null_mut();
+            let library = msg!(device, "newLibraryWithSource:options:error:",
+                crate::objc::string(DUMP_SHADER) => Id, null_mut::<c_void>() => Id, &mut error => *mut Id);
+            let Some(library) = Mtl::owned(library) else {
+                crate::log!("d3d11: can't make the frame dump kernels: {}", error_text(error));
+                return None;
+            };
+            DUMP_KERNELS
+                .iter()
+                .map(|name| {
+                    let function = Mtl::owned(
+                        msg!(library.id(), "newFunctionWithName:", crate::objc::string(name) => Id),
+                    )?;
+                    Mtl::owned(msg!(device, "newComputePipelineStateWithFunction:error:",
+                        function.id() => Id, &mut error => *mut Id))
+                })
+                .collect()
+        })
+    });
+    kernels.as_deref()
+}
+
+/// A frame being recorded.
+struct Dump {
+    folder: PathBuf,
+    passes: u32,
+    text: String,
+    /// What the GPU copies: file name, buffer, width, height, and whether
+    /// it holds depths.
+    copies: Vec<(String, Mtl, u32, u32, bool)>,
+}
+
+/// How a frame dump names a view.
+fn describe_view(view: &View) -> String {
+    let d = &view.resource.desc;
+    format!(
+        "{:x} fmt{} {}x{}x{} mips{} array{} samples{} | view pixel{} level{} slice{} mips{} slices{}",
+        &*view.resource as *const Resource as usize & 0xffffff,
+        d.format,
+        d.width,
+        d.height,
+        d.depth,
+        d.mips,
+        d.array,
+        d.samples,
+        view.pixel,
+        view.first_mip,
+        view.first_slice,
+        view.mips,
+        view.slices
+    )
+}
+
+impl Exec {
+    /// At each present: finishes a frame dump, or starts one if asked to.
+    unsafe fn dump_frame(&mut self) {
+        if let Some(dump) = self.dump.take() {
+            let serial = self.serial;
+            self.commands();
+            self.flush();
+            self.wait(serial);
+            write_dump(*dump);
+            return;
+        }
+        let Some(folder) = dump_folder() else { return };
+        if fs::remove_file(folder.join("go")).is_ok() {
+            let folder = folder.join(format!("frame-{}", now_ns() / 1_000_000));
+            let _ = fs::create_dir_all(&folder);
+            crate::log!("d3d11: dumping a frame to {}", folder.display());
+            self.dump = Some(Box::new(Dump {
+                folder,
+                passes: 0,
+                text: String::new(),
+                copies: Vec::new(),
+            }));
+        }
+    }
+
+    /// Notes a draw or dispatch for a frame dump.
+    fn dump_draw(&mut self, state: &State, what: &str, stages: &[usize]) {
+        use std::fmt::Write;
+        let Some(dump) = self.dump.as_mut() else {
+            return;
+        };
+        let text = &mut dump.text;
+        let _ = writeln!(
+            text,
+            "  {what} (pass {}) topology {}",
+            dump.passes, state.topology
+        );
+        for &stage in stages {
+            let Some(code) = state.stages[stage].shader.as_ref().and_then(|s| s.code()) else {
+                continue;
+            };
+            let s = &state.stages[stage];
+            let _ = writeln!(
+                text,
+                "    {} {:016x}",
+                ["vs", "hs", "ds", "gs", "ps", "cs"][stage],
+                code.key
+            );
+            for (slot, _) in &code.uses.textures {
+                let slot = *slot as usize;
+                if slot >= UAVS as usize {
+                    let view = s
+                        .uavs
+                        .get(slot - UAVS as usize)
+                        .cloned()
+                        .flatten()
+                        .or_else(|| state.ps_uavs.get(slot - UAVS as usize).cloned().flatten());
+                    if let Some(view) = view {
+                        let _ = writeln!(
+                            text,
+                            "      u{}: {}",
+                            slot - UAVS as usize,
+                            describe_view(&view)
+                        );
+                    }
+                    continue;
+                }
+                match s.srvs.get(slot).and_then(Option::as_ref) {
+                    Some(view) => {
+                        let _ = writeln!(text, "      t{slot}: {}", describe_view(view));
+                    }
+                    None => {
+                        let _ = writeln!(text, "      t{slot}: none");
+                    }
+                }
+            }
+            for slot in bits(code.uses.samplers) {
+                if let Some(StateDesc::Sampler(d, _)) = s
+                    .samplers
+                    .get(slot as usize)
+                    .and_then(Option::as_ref)
+                    .map(|s| &s.state)
+                {
+                    let _ = writeln!(
+                        text,
+                        "      s{slot}: filter {:#x} address {} {} {} bias {} aniso {} compare {} lod {}..{}",
+                        d.Filter,
+                        d.AddressU,
+                        d.AddressV,
+                        d.AddressW,
+                        d.MipLODBias,
+                        d.MaxAnisotropy,
+                        d.ComparisonFunc,
+                        d.MinLOD,
+                        d.MaxLOD
+                    );
+                }
+            }
+        }
+        if stages.contains(&PS) {
+            let raster = state
+                .raster
+                .as_ref()
+                .map_or(&DEFAULT_RASTERIZER, |r| r.raster());
+            let depth = state.depth.as_ref().map_or(&DEFAULT_DEPTH, |d| d.depth());
+            let blend = state.blend.as_ref().map_or(&DEFAULT_BLEND, |b| b.blend());
+            let _ = writeln!(text, "    raster {raster:?}");
+            let _ = writeln!(text, "    depth {depth:?}");
+            let _ = writeln!(text, "    blend0 {:?}", blend.RenderTarget[0]);
+            let _ = writeln!(text, "    viewport {:?}", state.viewports.first());
+        }
+    }
+
+    /// Copies what a render pass drew into, for a frame dump.
+    unsafe fn dump_pass(&mut self, pass: &PassKey) {
+        use std::fmt::Write;
+        let Some(kernels) = dump_kernels(self.gpu.device) else {
+            return;
+        };
+        let device = self.gpu.device;
+        let commands = self.commands();
+        let Some(dump) = self.dump.as_mut() else {
+            return;
+        };
+        let number = dump.passes;
+        dump.passes += 1;
+        let _ = writeln!(dump.text, "pass {number}: {}x{}", pass.width, pass.height);
+        let targets = pass
+            .colors
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| Some((format!("c{i}"), (*t)?)))
+            .chain(pass.depth.map(|t| ("depth".to_string(), t)));
+        let encoder = msg!(commands, "computeCommandEncoder");
+        for (name, target) in targets {
+            let _ = writeln!(
+                dump.text,
+                "  {name}: texture {:x} pixel {} level {} slice {} layers {} {}x{} samples {}",
+                target.texture & 0xffffff,
+                target.pixel,
+                target.level,
+                target.slice,
+                target.layers,
+                target.width,
+                target.height,
+                target.samples
+            );
+            let texture = target.texture as Id;
+            if msg!(texture, "textureType"; u64) == MTL_TEX_3D {
+                continue;
+            }
+            let depth = is_depth_pixel(target.pixel);
+            let multisampled = target.samples > 1;
+            let kernel = match (depth, multisampled, is_int_pixel(target.pixel)) {
+                (true, false, _) => 3,
+                (true, true, _) => 4,
+                (false, false, true) => 2,
+                (false, true, true) => continue,
+                (false, true, false) => 1,
+                (false, false, false) => 0,
+            };
+            let ty = if multisampled {
+                MTL_TEX_2D_MS
+            } else {
+                MTL_TEX_2D
+            };
+            let view = Mtl::owned(
+                msg!(texture, "newTextureViewWithPixelFormat:textureType:levels:slices:",
+                target.pixel => u64, ty => u64,
+                NSRange { location: target.level as usize, length: 1 } => NSRange,
+                NSRange { location: target.slice as usize, length: 1 } => NSRange),
+            );
+            let Some(view) = view else { continue };
+            let (width, height) = (target.width.max(1), target.height.max(1));
+            let size = width as usize * height as usize * 4;
+            let Some(buffer) = Mtl::owned(
+                msg!(device, "newBufferWithLength:options:", size => usize, MTL_RESOURCE_SHARED => u64),
+            ) else {
+                continue;
+            };
+            let mode: u32 = match target.pixel {
+                MTL_PIXEL_BGRA8_SRGB | 71 => 1,
+                25 | 55 | 65 | 92 | 93 | 105 | 115 | 125 => 2,
+                _ => 0,
+            };
+            let info = [width, height, mode];
+            msg!(encoder, "setComputePipelineState:", kernels[kernel].id() => Id; ());
+            msg!(encoder, "setTexture:atIndex:", view.id() => Id, 0usize => usize; ());
+            msg!(encoder, "setBuffer:offset:atIndex:", buffer.id() => Id, 0usize => usize, 0usize => usize; ());
+            msg!(encoder, "setBytes:length:atIndex:", info.as_ptr() => *const u32, 12usize => usize, 1usize => usize; ());
+            let threads = MTLSize {
+                width: 8,
+                height: 8,
+                depth: 1,
+            };
+            let groups = MTLSize {
+                width: width.div_ceil(8) as usize,
+                height: height.div_ceil(8) as usize,
+                depth: 1,
+            };
+            msg!(encoder, "dispatchThreadgroups:threadsPerThreadgroup:", groups => MTLSize, threads => MTLSize; ());
+            dump.copies
+                .push((format!("{number:04}-{name}"), buffer, width, height, depth));
+        }
+        msg!(encoder, "endEncoding"; ());
+    }
+}
+
+/// Writes a recorded frame's pictures and notes.
+unsafe fn write_dump(dump: Dump) {
+    let _ = fs::write(dump.folder.join("frame.txt"), &dump.text);
+    for (name, buffer, width, height, depth) in &dump.copies {
+        let count = *width as usize * *height as usize;
+        let data = buffer_contents(buffer.id());
+        let pixels: Vec<[u8; 4]> = if *depth {
+            let depths = std::slice::from_raw_parts(data.cast::<f32>(), count);
+            // Stretch the depths between the nearest and farthest that
+            // aren't 0 or 1, which are usually what the pass cleared to.
+            let (low, high) = depths
+                .iter()
+                .filter(|d| **d > 0.0 && **d < 1.0)
+                .fold((f32::MAX, f32::MIN), |(l, h), d| (l.min(*d), h.max(*d)));
+            let range = (high - low).max(1e-9);
+            depths
+                .iter()
+                .map(|d| {
+                    let v = (((d - low) / range).clamp(0.0, 1.0).sqrt() * 255.0) as u8;
+                    [v, v, v, 255]
+                })
+                .collect()
+        } else {
+            let rgba = std::slice::from_raw_parts(data.cast::<[u8; 4]>(), count);
+            // TGA wants BGRA. Alpha goes in a picture of its own.
+            let alpha: Vec<[u8; 4]> = rgba.iter().map(|c| [c[3], c[3], c[3], 255]).collect();
+            write_tga(
+                &dump.folder.join(format!("{name}-alpha.tga")),
+                *width,
+                *height,
+                alpha.as_flattened(),
+            );
+            rgba.iter().map(|c| [c[2], c[1], c[0], 255]).collect()
+        };
+        write_tga(
+            &dump.folder.join(format!("{name}.tga")),
+            *width,
+            *height,
+            pixels.as_flattened(),
+        );
+    }
+    crate::log!("d3d11: dumped a frame to {}", dump.folder.display());
+}
+
+/// Writes an uncompressed 32-bit TGA, top row first.
+fn write_tga(path: &Path, width: u32, height: u32, bgra: &[u8]) {
+    let mut data = vec![0u8; 18];
+    data[2] = 2;
+    data[12..14].copy_from_slice(&(width as u16).to_le_bytes());
+    data[14..16].copy_from_slice(&(height as u16).to_le_bytes());
+    data[16] = 32;
+    data[17] = 0x28;
+    data.extend_from_slice(bgra);
+    let _ = fs::write(path, data);
 }
 
 /// Where a copy reads from a texture: origin, size, mip and slice.
@@ -10577,6 +11020,23 @@ unsafe fn setup_layer(chain: &SwapChain, desc: &SwapChainDesc) -> Option<Id> {
     if *setup != (layer as usize, pixel, width, height) {
         crate::log!("d3d11: the swap chain shows {width} by {height}");
         msg!(layer, "setPixelFormat:", pixel => u64; ());
+        // Windows shows a swap chain as sRGB, or a float one as linear
+        // scRGB. Without a color space, macOS would send the values to the
+        // display as they are, which on a wide gamut display oversaturates
+        // them.
+        let name = if pixel == MTL_PIXEL_RGBA16F {
+            kCGColorSpaceExtendedLinearSRGB
+        } else {
+            kCGColorSpaceSRGB
+        };
+        let space = CGColorSpaceCreateWithName(name);
+        if !space.is_null() {
+            msg!(layer, "setColorspace:", space => Id; ());
+            CGColorSpaceRelease(space);
+        }
+        if pixel == MTL_PIXEL_RGBA16F {
+            msg!(layer, "setWantsExtendedDynamicRangeContent:", true => bool; ());
+        }
         msg!(layer, "setDrawableSize:", CGSize { width: width as f64, height: height as f64 } => CGSize; ());
         *setup = (layer as usize, pixel, width, height);
     }
