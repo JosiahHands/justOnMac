@@ -4244,6 +4244,9 @@ pub struct Resource {
     /// The newest command buffer that writes it. Once that's done, the CPU
     /// sees what the GPU wrote.
     written: AtomicU64,
+    /// The newest command buffer whose main part writes it, after its early
+    /// uploads. Work moved before that part can read it if this is older.
+    main_written: AtomicU64,
     eviction: AtomicU32,
     min_lod: AtomicU32,
     kind: Kind,
@@ -4584,6 +4587,7 @@ unsafe fn new_buffer_resource(
         used: AtomicU64::new(0),
         gpu_written: AtomicBool::new(gpu_writes),
         written: AtomicU64::new(0),
+        main_written: AtomicU64::new(0),
         eviction: AtomicU32::new(0),
         min_lod: AtomicU32::new(0),
         kind: Kind::Buffer(Mutex::new(BufferMemory {
@@ -4735,6 +4739,7 @@ unsafe fn new_texture_resource(
         used: AtomicU64::new(0),
         gpu_written: AtomicBool::new(false),
         written: AtomicU64::new(0),
+        main_written: AtomicU64::new(0),
         eviction: AtomicU32::new(0),
         min_lod: AtomicU32::new(0),
         kind,
@@ -6728,6 +6733,29 @@ struct Exec {
     /// for uploads to resources that `commands` doesn't use yet. Doing them
     /// there doesn't end the render pass.
     early: Option<(Mtl, Mtl)>,
+    /// Command buffers sent after `early` and before `commands`, for the
+    /// vertex shaders and then the hull or geometry shaders of draws that
+    /// need them, when nothing in `commands` writes what they read. That
+    /// saves ending the render pass for each such draw.
+    sides: [Side; 2],
+}
+
+/// The side command buffer that runs vertex shaders into buffers.
+const SIDE_VERTICES: usize = 0;
+/// The one that runs hull and geometry shaders' kernels.
+const SIDE_KERNELS: usize = 1;
+
+/// A command buffer and encoder that [`Exec::swap_side`] puts in place of
+/// the usual ones.
+#[derive(Default)]
+struct Side {
+    commands: Option<Mtl>,
+    encoder: Option<Mtl>,
+    kind: u8,
+    pass: Option<PassKey>,
+    bound: Box<Bound>,
+    clears: Vec<PendingClear>,
+    occlusion: Option<Ref<Query>>,
 }
 
 /// Memory for the GPU to copy from: part of a shared Metal buffer.
@@ -6908,7 +6936,48 @@ impl Exec {
             scratch: Ring::new(MTL_RESOURCE_PRIVATE),
             keep: Vec::new(),
             early: None,
+            sides: Default::default(),
         }
+    }
+
+    /// Swaps the command buffer, encoder and what's bound with side `i`'s,
+    /// so the usual methods record into it. Swapping again goes back. The
+    /// side has no clears or queries of its own.
+    fn swap_side(&mut self, i: usize) {
+        let side = &mut self.sides[i];
+        std::mem::swap(&mut self.commands, &mut side.commands);
+        std::mem::swap(&mut self.encoder, &mut side.encoder);
+        std::mem::swap(&mut self.kind, &mut side.kind);
+        std::mem::swap(&mut self.pass, &mut side.pass);
+        std::mem::swap(&mut self.bound, &mut side.bound);
+        std::mem::swap(&mut self.clears, &mut side.clears);
+        std::mem::swap(&mut self.occlusion, &mut side.occlusion);
+    }
+
+    /// Whether a staged draw's vertex shader and its hull or geometry
+    /// shader `stage` can run in the side command buffers: only if nothing
+    /// in this one so far writes what they read.
+    fn can_go_early(&self, state: &State, stage: usize) -> bool {
+        let early = |r: &Resource| {
+            r.main_written.load(Relaxed) < self.serial
+                && !self.clears.iter().any(|c| ptr::eq(&*c.view.resource, r))
+        };
+        // The CPU reads the indices too, and mustn't wait for this one.
+        if let Some(ib) = &state.ib
+            && (ib.written.load(Relaxed) >= self.serial || !early(ib))
+        {
+            return false;
+        }
+        let stages = [&state.stages[VS], &state.stages[stage]];
+        state
+            .vbs
+            .iter()
+            .filter_map(|vb| vb.buffer.as_ref())
+            .all(|r| early(r))
+            && stages.iter().all(|s| {
+                s.cbs.iter().flatten().all(|r| early(r))
+                    && s.srvs.iter().flatten().all(|v| early(&v.resource))
+            })
     }
 
     /// A blit encoder for uploading into `r`: the early one if nothing
@@ -6917,6 +6986,7 @@ impl Exec {
         let untouched = r.used.load(Relaxed) < self.serial
             && !self.clears.iter().any(|c| ptr::eq(&*c.view.resource, r));
         if !untouched {
+            self.wrote(r);
             return self.blit();
         }
         if self.early.is_none() {
@@ -6929,7 +6999,10 @@ impl Exec {
         }
         match &self.early {
             Some((_, blit)) => blit.id(),
-            None => self.blit(),
+            None => {
+                self.wrote(r);
+                self.blit()
+            }
         }
     }
 
@@ -6998,9 +7071,21 @@ impl Exec {
 
     /// Notes that the current command buffer writes a resource with the GPU.
     fn mark_written(&self, resource: &Resource) {
+        self.mark_uploaded(resource);
+        self.wrote(resource);
+    }
+
+    /// The same for a copy that [`Exec::upload_blit`] may have put early.
+    fn mark_uploaded(&self, resource: &Resource) {
         self.mark(resource);
         resource.gpu_written.store(true, Relaxed);
         resource.written.fetch_max(self.serial, Relaxed);
+    }
+
+    /// Notes that the main part of the current command buffer writes a
+    /// resource.
+    fn wrote(&self, resource: &Resource) {
+        resource.main_written.fetch_max(self.serial, Relaxed);
     }
 
     unsafe fn end_encoder(&mut self) {
@@ -7025,6 +7110,17 @@ impl Exec {
             self.inflight.push_back((self.serial, commands));
             self.commands();
         }
+        for i in 0..self.sides.len() {
+            self.swap_side(i);
+            self.end_encoder();
+            let commands = self.commands.take();
+            self.swap_side(i);
+            if let Some(commands) = commands {
+                msg!(commands.id(), "commit"; ());
+                self.inflight.push_back((self.serial, commands));
+                self.commands();
+            }
+        }
         if let Some(commands) = self.commands.take() {
             msg!(commands.id(), "commit"; ());
             self.inflight.push_back((self.serial, commands));
@@ -7045,8 +7141,17 @@ impl Exec {
                 let error = autoreleasepool(|| error_text(msg!(commands.id(), "error")));
                 crate::log!("d3d11: the GPU failed a command buffer: {error}");
             }
-            self.gpu.completed.store(*serial, Relaxed);
+            let serial = *serial;
             self.inflight.pop_front();
+            // A serial's early and side command buffers come before its
+            // main one, which finishes it.
+            if self
+                .inflight
+                .front()
+                .is_none_or(|(next, _)| *next != serial)
+            {
+                self.gpu.completed.store(serial, Relaxed);
+            }
         }
         self.gpu.completed.load(Relaxed)
     }
@@ -7125,6 +7230,7 @@ impl Exec {
         let clears = std::mem::take(&mut self.clears);
         self.end_encoder();
         for clear in &clears {
+            self.wrote(&clear.view.resource);
             let mut key = PassKey {
                 colors: [None; RT_SLOTS],
                 depth: None,
@@ -7193,6 +7299,7 @@ impl Exec {
         self.flush_clears();
         for view in state.rtvs.iter().flatten().chain(state.dsv.iter()) {
             self.mark(&view.resource);
+            self.wrote(&view.resource);
         }
         self.begin_pass(key, &mine);
         self.encoder.as_ref().map_or(null_mut(), Mtl::id)
@@ -8031,11 +8138,15 @@ impl Exec {
         if patches == 0 {
             return;
         }
-        let Some(staged) = self.run_vertices(
-            state,
-            (count, start, base, instances, first_instance, indexed),
-            vs,
-        ) else {
+        let early = self.can_go_early(state, HS);
+        let staged = self.on_side(early, SIDE_VERTICES, |ex| {
+            ex.run_vertices(
+                state,
+                (count, start, base, instances, first_instance, indexed),
+                vs,
+            )
+        });
+        let Some(staged) = staged else {
             return;
         };
         let output_points = tess.output_points.max(1);
@@ -8059,15 +8170,18 @@ impl Exec {
             (Buffer::Patches, constants),
             (Buffer::TessFactors, factors),
         ];
-        if !self.run_kernel(
-            state,
-            HS,
-            &hs,
-            &params,
-            staged.indices,
-            &buffers,
-            [patches, instances],
-        ) {
+        let ran = self.on_side(early, SIDE_KERNELS, |ex| {
+            ex.run_kernel(
+                state,
+                HS,
+                &hs,
+                &params,
+                staged.indices,
+                &buffers,
+                [patches, instances],
+            )
+        });
+        if !ran {
             return;
         }
         let encoder = self.render(state);
@@ -8138,7 +8252,9 @@ impl Exec {
         if threads == 0 {
             return;
         }
-        let Some(staged) = self.run_vertices(state, draw, vs) else {
+        let early = self.can_go_early(state, GS);
+        let staged = self.on_side(early, SIDE_VERTICES, |ex| ex.run_vertices(state, draw, vs));
+        let Some(staged) = staged else {
             return;
         };
         let vertices = threads * geometry.vertices.max(1) as usize;
@@ -8157,7 +8273,10 @@ impl Exec {
             (Buffer::Counts, counts),
         ];
         let grid = [primitives, instances * geometry.instances.max(1)];
-        if !self.run_kernel(state, GS, gs, &params, staged.indices, &buffers, grid) {
+        let ran = self.on_side(early, SIDE_KERNELS, |ex| {
+            ex.run_kernel(state, GS, gs, &params, staged.indices, &buffers, grid)
+        });
+        if !ran {
             return;
         }
         let Some(primitive) = (match geometry.output_primitive {
@@ -8189,6 +8308,17 @@ impl Exec {
         }
         msg!(encoder, "drawPrimitives:vertexStart:vertexCount:",
             primitive => u64, 0usize => usize, vertices => usize; ());
+    }
+
+    /// Runs `work` on side command buffer `i` if `side`, otherwise as usual.
+    unsafe fn on_side<R>(&mut self, side: bool, i: usize, work: impl FnOnce(&mut Self) -> R) -> R {
+        if !side {
+            return work(self);
+        }
+        self.swap_side(i);
+        let result = work(self);
+        self.swap_side(i);
+        result
     }
 
     /// Runs the vertex shader's `buffer_entry`, which writes each vertex to
@@ -8260,27 +8390,24 @@ impl Exec {
             patch_stride: 0,
             strip: 0,
         };
-        // A render pass without attachments, as nothing is drawn.
-        self.flush_clears();
-        self.end_encoder();
-        self.begin_pass(
-            PassKey {
-                colors: [None; RT_SLOTS],
-                depth: None,
-                width: 1,
-                height: 1,
-            },
-            &[],
-        );
+        // A render pass without attachments, as nothing is drawn. Draws
+        // like this one after another share it.
+        let key = PassKey {
+            colors: [None; RT_SLOTS],
+            depth: None,
+            width: 1,
+            height: 1,
+        };
+        if self.kind != ENC_RENDER || self.pass.as_ref() != Some(&key) {
+            self.flush_clears();
+            self.end_encoder();
+            self.begin_pass(key, &[]);
+        }
         let encoder = self.encoder.as_ref().map_or(null_mut(), Mtl::id);
         if encoder.is_null() {
             return None;
         }
-        let pipe = self.pipeline(state, PIPE_TO_BUFFER, vs, None, None);
-        let Some(pipe) = pipe else {
-            self.end_encoder();
-            return None;
-        };
+        let pipe = self.pipeline(state, PIPE_TO_BUFFER, vs, None, None)?;
         self.set_pipeline(encoder, &pipe);
         self.bind_vertices(encoder, state, &pipe);
         let no_uavs: [Option<Ref<View>>; UAV_SLOTS] = nones();
@@ -8299,7 +8426,6 @@ impl Exec {
                     0u64 => u64, start as usize => usize, count as usize => usize, instances as usize => usize, first_instance as usize => usize; ());
             }
         }
-        self.end_encoder();
         let indices = ib.map(|(buffer, _)| (buffer, state.ib_offset as usize));
         Some(Staged {
             vertices: out,
@@ -8831,6 +8957,7 @@ impl Exec {
         r.used.store(0, Relaxed);
         // Nothing has written the new memory but the CPU.
         r.written.store(0, Relaxed);
+        r.main_written.store(0, Relaxed);
     }
 
     /// Writes a deferred context's mapped memory into a resource.
@@ -8900,7 +9027,7 @@ impl Exec {
                     msg!(blit, "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:",
                         temporary.buffer => Id, temporary.offset => usize, target => Id, start => usize, end - start => usize; ());
                     // The CPU's copy is behind until the GPU runs this.
-                    self.mark_written(r);
+                    self.mark_uploaded(r);
                 }
             }
             Kind::Texture(_) => {
@@ -9054,6 +9181,7 @@ impl Exec {
                 }
                 self.mark(src);
                 self.mark(dst);
+                self.wrote(dst);
             }
             (Kind::Staging(to), Kind::Texture(from)) => {
                 let Some((origin, size, src_mip, src_slice)) = copy_region(src, src_sub, region)
@@ -9146,6 +9274,7 @@ impl Exec {
                     layout.slice,
                 );
                 self.mark(dst);
+                self.wrote(dst);
             }
             (Kind::Staging(to), Kind::Staging(from)) => {
                 let (Some(from_layout), Some(to_layout)) = (
@@ -9407,6 +9536,7 @@ impl Exec {
         let blit = self.blit();
         msg!(blit, "generateMipmapsForTexture:", part.id() => Id; ());
         self.mark(&view.resource);
+        self.wrote(&view.resource);
     }
 
     unsafe fn resolve(
@@ -9461,6 +9591,7 @@ impl Exec {
         msg!(encoder, "endEncoding"; ());
         self.mark(src);
         self.mark(dst);
+        self.wrote(dst);
     }
 
     unsafe fn begin_query(&mut self, query: &Ref<Query>) {

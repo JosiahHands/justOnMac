@@ -2561,6 +2561,43 @@ fn geometry_draws_wait_only_for_writes_to_their_indices() {
     }
 }
 
+/// A staged draw's vertex and geometry shaders can run before the rest of
+/// the command buffer, but not when that part writes what they read.
+#[test]
+fn staged_draws_read_what_the_gpu_wrote_before_them() {
+    let gfx = Gfx::new();
+    unsafe {
+        let (texture, rtv) = gfx.target(8, 8, RGBA8);
+        call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &rtv => *const P, null_mut::<c_void>() => P; ());
+        gfx.viewport(gfx.context, 8, 8);
+        // The first triangle covers the top left, then the bottom right.
+        let vertices = quad(-1.0, 1.0, 1.0, -1.0, 0.5, [0.0, 0.0, 1.0, 1.0]);
+        let turned = quad(1.0, -1.0, -1.0, 1.0, 0.5, [0.0, 0.0, 1.0, 1.0]);
+        let mut objects = gfx.geometry_with(gfx.context, &vertices, &staged_vertex_shader());
+        let vb = objects[2];
+        let source = gfx.buffer(bytes_of(&turned), 0, USAGE_DEFAULT, 0);
+        let gs = gfx.shader(
+            DEV_CREATE_GEOMETRY_SHADER,
+            first_triangle_in_red().as_bytes(),
+        );
+        let ps = gfx.shader(DEV_CREATE_PIXEL_SHADER, &color_shader());
+        call!(gfx.context, CTX_GS_SET_SHADER, gs => P, null::<P>() => *const P, 0u32 => u32; ());
+        call!(gfx.context, CTX_PS_SET_SHADER, ps => P, null::<P>() => *const P, 0u32 => u32; ());
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        // The GPU copies new vertices in, after the draw used the old ones.
+        call!(gfx.context, CTX_COPY_RESOURCE, vb => P, source => P; ());
+        call!(gfx.context, CTX_CLEAR_RENDER_TARGET_VIEW, rtv => P, &[0.0f32; 4] => *const [f32; 4]; ());
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        let pixels = gfx.read(texture, 8, 8, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 8, 1, 1), [0, 0, 0, 0]);
+        assert_eq!(pixel(&pixels, 8, 6, 6), [255, 0, 0, 255]);
+        objects.extend([gs, ps, source, rtv, texture]);
+        for object in objects {
+            release(object);
+        }
+    }
+}
+
 /// How many rounds the slow dispatch above runs: long enough that waiting
 /// for it shows.
 const BUSY_ROUNDS: u32 = 1 << 24;

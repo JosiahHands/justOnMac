@@ -6,10 +6,11 @@
 # Starts the game with C: at <drive_c>, which needs a save in it, as the
 # game's own C: drive has. It presses Return until the main menu shows,
 # which closes the offline message, then Return again for CONTINUE, and
-# waits for the save to load. Then it logs frames for [seconds] (default 60), turning the camera
-# slowly so the game draws new things, quits the game, and prints the
-# average frame rate and the 1% low. Leave the Mac alone while it runs: the
-# key presses and mouse moves go to whatever app is in front.
+# waits for the save to load. Then it logs frames for [seconds] (default
+# 60), turning the camera slowly so the game draws new things, quits the
+# game, and prints the average frame rate and the 1% low. Leave the Mac
+# alone while it runs: the key presses and mouse moves go to whatever app
+# is in front.
 #
 # What it makes goes in run/fps/<name>/ (default: the time): the frame log
 # (see program/code/frames.rs), the game's log, and screenshots.
@@ -23,6 +24,9 @@
 #
 # Never use the game's own C: drive: it holds your saves.
 set -euo pipefail
+# The braces make bash read the whole script before it runs, so editing
+# it while a run waits doesn't break that run.
+{
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 drive_c="${1:?use tools/fps.sh <drive_c> [seconds] [name]}"
@@ -122,3 +126,5 @@ pid=""
 
 "$bin" --frames "$frames" --skip "$start" --length "$seconds" | tee "$out/stats.txt"
 echo "saved in $out"
+exit
+}
