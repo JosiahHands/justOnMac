@@ -234,6 +234,13 @@ illegal_at:
     ud2
     ret
 
+    # Calls a null function pointer.
+    .globl call_null
+call_null:
+    xor %eax, %eax
+    call *%rax
+    ret
+
     # Returns what's at address 0x10; a vectored handler makes that 99.
     .globl av_fixed
 av_fixed:
@@ -302,6 +309,7 @@ unsafe extern "system" {
     fn breakpoint(argument: usize) -> u64;
     fn illegal(argument: usize) -> u64;
     fn av_fixed(argument: usize) -> u64;
+    fn call_null(argument: usize) -> u64;
     static seh_try_done: u8;
     static av_read_at: u8;
     static av_write_at: u8;
@@ -656,6 +664,11 @@ pub unsafe extern "system" fn start(_peb: usize) -> u32 {
             CODE.load(SeqCst) == STATUS_ACCESS_VIOLATION && INFO[1].load(SeqCst) == 0x30,
             68,
         );
+
+        // So is a call through a null pointer, which Windows reports as
+        // running code at address 0.
+        expect_caught(call_null, STATUS_ACCESS_VIOLATION, 0, 76);
+        check(INFO[0].load(SeqCst) == 8 && INFO[1].load(SeqCst) == 0, 79);
 
         // Vectored handlers come first, and can fix a crash.
         let fixer = AddVectoredExceptionHandler(1, fix_crash);

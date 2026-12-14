@@ -3710,7 +3710,8 @@ unsafe fn unwind_frame(kind: u32, context: &mut Context, dispatch: &mut Dispatch
         dispatch.language_handler = 0;
         dispatch.handler_data = 0;
         if function.is_null() {
-            if !in_windows_code(pc) {
+            // A call through a null pointer looks like a leaf, too.
+            if !in_windows_code(pc) && pc >= NULL_PAGES {
                 return false;
             }
             // A leaf function, which doesn't change rsp.
@@ -3835,12 +3836,25 @@ unsafe fn dispatch_exception(record: *mut ExceptionRecord, context: *mut Context
                     }
                 }
             }
-            if caller.rip == 0 || caller.rsp() >= high {
+            if stack_ends(&caller, low, high) {
                 return false;
             }
             frame_context = caller;
         }
     }
+}
+
+/// Whether unwinding reached the end of the stack: past its top, or a return
+/// to address 0. A call through a null pointer is at 0 too, but returns into
+/// the game.
+fn stack_ends(frame: &Context, low: usize, high: usize) -> bool {
+    let rsp = frame.rsp();
+    if rsp >= high {
+        return true;
+    }
+    // SAFETY: rsp is checked to be in this thread's stack before it's read.
+    frame.rip == 0
+        && !((low..high - 8).contains(&rsp) && in_windows_code(unsafe { read::<usize>(rsp) }))
 }
 
 /// Handles an exception: the game's handlers, then the unhandled filter.
@@ -3851,10 +3865,19 @@ unsafe fn raise(record: *mut ExceptionRecord, context: *mut Context) -> ! {
     // SAFETY: the caller checks both.
     unsafe {
         if logging() {
+            let address = (*record).address;
+            let caller = if address < NULL_PAGES {
+                format!(
+                    ", called from {}",
+                    describe_address(read::<usize>((*context).rsp()))
+                )
+            } else {
+                String::new()
+            };
             write_log(&format!(
-                "exception {:#x} at {}",
+                "exception {:#x} at {}{caller}",
                 (*record).code,
-                describe_address((*record).address)
+                describe_address(address)
             ));
         }
         if dispatch_exception(record, context) {
@@ -4026,10 +4049,10 @@ extern "C" fn on_signal(signal: c_int, info: *mut sys::SigInfo, ucontext: *mut c
         let mac = |index: usize| read::<u64>(registers + index * 8);
         let rip = mac(16) as usize;
         let teb = current_teb();
-        if teb == 0 || !in_windows_code(rip) {
+        let rsp = mac(7) as usize;
+        if teb == 0 || !(in_windows_code(rip) || called_null(signal, teb, rip, rsp)) {
             return pass_on(signal, info, ucontext, rip);
         }
-        let rsp = mac(7) as usize;
         let stack_low = read::<usize>(teb + TEB_STACK_LIMIT);
         let frame_at = (rsp.wrapping_sub(128 + mem::size_of::<HardwareFrame>())) & !63;
         if frame_at < stack_low + (64 << 10) || frame_at > rsp {
@@ -4074,6 +4097,11 @@ extern "C" fn on_signal(signal: c_int, info: *mut sys::SigInfo, ucontext: *mut c
                 } else {
                     read::<usize>(mc + MC_FAULT_ADDRESS)
                 };
+                if rip < NULL_PAGES {
+                    // Windows says the game tried to run code at rip.
+                    record.info[0] = 8;
+                    record.info[1] = rip;
+                }
             }
             sys::SIGILL => {
                 record.code = if (*info).code == 3 || (*info).code == 6 {
@@ -4119,6 +4147,28 @@ extern "C" fn on_signal(signal: c_int, info: *mut sys::SigInfo, ucontext: *mut c
     }
 }
 
+/// Addresses below this are never code: a jump there is a call through a
+/// null pointer.
+const NULL_PAGES: usize = 0x10000;
+
+/// Whether the game called a null function pointer: rip is in the null pages
+/// and the return address on top of the stack is in the game's code.
+///
+/// # Safety
+/// `teb` must be this thread's TEB.
+unsafe fn called_null(signal: c_int, teb: usize, rip: usize, rsp: usize) -> bool {
+    if signal != sys::SIGSEGV && signal != sys::SIGBUS || rip >= NULL_PAGES {
+        return false;
+    }
+    // SAFETY: the TEB holds the stack's bounds, and rsp is checked against
+    // them before it's read.
+    unsafe {
+        let low = read::<usize>(teb + TEB_STACK_LIMIT);
+        let high = read::<usize>(teb + TEB_STACK_BASE);
+        (low..high.saturating_sub(8)).contains(&rsp) && in_windows_code(read::<usize>(rsp))
+    }
+}
+
 /// A crash outside the game's code is ours: let the handler that was there
 /// before deal with it, or crash.
 ///
@@ -4131,6 +4181,11 @@ unsafe fn pass_on(signal: c_int, info: *mut sys::SigInfo, ucontext: *mut c_void,
         .unwrap_or(0);
     let handler = OLD_HANDLERS[index].0.load(Relaxed);
     let flags = OLD_HANDLERS[index].1.load(Relaxed) as c_int;
+    // The old handler usually just crashes, without a word.
+    signal_safe_print(
+        &[b"justOnMac: crashed outside the game's code at "],
+        Some(rip),
+    );
     // SAFETY: the old handler expects these arguments.
     unsafe {
         if handler > 1 {
@@ -4144,10 +4199,6 @@ unsafe fn pass_on(signal: c_int, info: *mut sys::SigInfo, ucontext: *mut c_void,
             }
             return;
         }
-        signal_safe_print(
-            &[b"justOnMac: crashed outside the game's code at "],
-            Some(rip),
-        );
         let default = sys::SigAction {
             handler: 0,
             mask: 0,
@@ -4324,7 +4375,7 @@ unsafe fn unwind(
             if dispatch.establisher_frame == target_frame {
                 break;
             }
-            if caller.rip == 0 || caller.rsp() >= high {
+            if stack_ends(&caller, low, high) {
                 if target_frame == 0 {
                     break;
                 }
