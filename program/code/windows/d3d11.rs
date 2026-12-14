@@ -8342,18 +8342,32 @@ impl Exec {
             .chain(key.depth.iter())
             .copied()
             .collect();
-        let (mine, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.clears)
-            .into_iter()
-            .partition(|c| targets.contains(&c.target));
         // Clears of textures this pass neither draws into nor reads wait
         // for a pass that draws into them. The rest run first, in passes of
-        // their own.
+        // their own, and so do the pass's own clears of a resource that one
+        // of them clears through another view, to keep their order.
         let outputs = state.rtvs.iter().chain([&state.dsv]).flatten();
         let outputs = outputs.map(|view| &*view.resource);
-        let (now, later): (Vec<_>, Vec<_>) = others.into_iter().partition(|c| {
-            let r = &*c.view.resource;
-            outputs.clone().any(|output| ptr::eq(output, r)) || reads(state, r)
-        });
+        let first: Vec<*const Resource> = self
+            .clears
+            .iter()
+            .filter(|c| !targets.contains(&c.target))
+            .map(|c| &*c.view.resource)
+            .filter(|&r| outputs.clone().any(|output| ptr::eq(output, r)) || reads(state, r))
+            .map(|r| r as *const Resource)
+            .collect();
+        let mut mine = Vec::new();
+        let (mut now, mut later) = (Vec::new(), Vec::new());
+        for clear in std::mem::take(&mut self.clears) {
+            let r: *const Resource = &*clear.view.resource;
+            if first.contains(&r) {
+                now.push(clear);
+            } else if targets.contains(&clear.target) {
+                mine.push(clear);
+            } else {
+                later.push(clear);
+            }
+        }
         self.clears = now;
         self.flush_clears();
         self.clears = later;
@@ -10548,15 +10562,36 @@ impl Exec {
                 })
                 .collect();
         }
+        // A pass that draws into the resource, through any view, ends: its
+        // later draws come after the clear.
+        let drawn = self
+            .pass_views
+            .iter()
+            .flatten()
+            .flatten()
+            .any(|v| ptr::eq(&*v.resource, &*view.resource));
         for target in targets {
-            if self
-                .pass
-                .as_ref()
-                .is_some_and(|p| p.colors.contains(&Some(target)) || p.depth == Some(target))
+            if drawn
+                || self
+                    .pass
+                    .as_ref()
+                    .is_some_and(|p| p.colors.contains(&Some(target)) || p.depth == Some(target))
             {
                 self.end_encoder();
             }
-            let previous = self.clears.iter().position(|c| c.target == target);
+            let mut previous = self.clears.iter().position(|c| c.target == target);
+            // A depth or stencil value it keeps can't move past a clear of
+            // the same resource through another view: those clears run first.
+            if let Some(i) = previous
+                && ((depth.is_none() && self.clears[i].depth.is_some())
+                    || (stencil.is_none() && self.clears[i].stencil.is_some()))
+                && self.clears[i + 1..]
+                    .iter()
+                    .any(|c| ptr::eq(&*c.view.resource, &*view.resource))
+            {
+                self.flush_clears();
+                previous = None;
+            }
             let (mut old_depth, mut old_stencil) = (None, None);
             if let Some(i) = previous {
                 let old = self.clears.remove(i);

@@ -4315,6 +4315,121 @@ fn clears_through_overlapping_views_run_in_order() {
     }
 }
 
+/// An 8 by 8 RGBA8 texture of two slices, with views of both and of the
+/// first.
+unsafe fn two_slices(gfx: &Gfx) -> (P, P, P) {
+    let mut desc = tex_desc(8, 8, RGBA8, BIND_RENDER_TARGET, USAGE_DEFAULT, 0);
+    desc.ArraySize = 2;
+    let texture = gfx.texture(desc, &[]);
+    let view = |first: u32, count: u32| {
+        let desc: [u32; 6] = [RGBA8, 5, 0, first, count, 0];
+        let mut rtv = null_mut();
+        assert_eq!(
+            unsafe {
+                call!(gfx.device, DEV_CREATE_RTV, texture => P, &desc => *const [u32; 6], &mut rtv => *mut P; i32)
+            },
+            0
+        );
+        rtv
+    };
+    (texture, view(0, 2), view(0, 1))
+}
+
+/// A draw's own target cleared before another view of its resource keeps
+/// that order, and a clear through another view of what an open pass draws
+/// into comes before the pass's later draws.
+#[test]
+fn clears_through_other_views_of_a_pass_keep_their_order() {
+    let gfx = Gfx::new();
+    unsafe {
+        let red = [1.0f32, 0.0, 0.0, 1.0];
+        let green = [0.0f32, 1.0, 0.0, 1.0];
+        let blue = [0.0f32, 0.0, 1.0, 1.0];
+        // A corner pixel, then the middle.
+        let mut vertices = quad(-1.0, 1.0, -0.75, 0.75, 0.5, green);
+        vertices.extend(quad(-0.5, 0.5, 0.5, -0.5, 0.5, green));
+        let mut objects = gfx.geometry(gfx.context, &vertices);
+        let ps = gfx.shader(DEV_CREATE_PIXEL_SHADER, &color_shader());
+        call!(gfx.context, CTX_PS_SET_SHADER, ps => P, null::<P>() => *const P, 0u32 => u32; ());
+        gfx.viewport(gfx.context, 8, 8);
+        let clear = |view: P, color: &[f32; 4]| {
+            call!(gfx.context, CTX_CLEAR_RENDER_TARGET_VIEW, view => P, color => *const [f32; 4]; ());
+        };
+        let middle = |texture: P| pixel(&gfx.read_sub(texture, 0, 8, 8, RGBA8, 4, 1), 8, 4, 4);
+
+        let (texture, both, first) = two_slices(&gfx);
+        clear(first, &blue);
+        clear(both, &red);
+        call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &first => *const P, null_mut::<c_void>() => P; ());
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        assert_eq!(
+            middle(texture),
+            [255, 0, 0, 255],
+            "the later clear of both slices"
+        );
+        objects.extend([texture, both, first]);
+
+        let (texture, both, first) = two_slices(&gfx);
+        call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &first => *const P, null_mut::<c_void>() => P; ());
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        clear(both, &red);
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 6u32 => u32; ());
+        assert_eq!(
+            middle(texture),
+            [0, 255, 0, 255],
+            "the draw after the clear"
+        );
+        objects.extend([texture, both, first, ps]);
+        objects.into_iter().for_each(|object| _ = release(object));
+    }
+}
+
+/// A depth value kept from an earlier clear of a target doesn't move past
+/// a clear of the same texture through another view.
+#[test]
+fn kept_depth_stays_before_clears_through_other_views() {
+    const DEPTH: u32 = 1;
+    const STENCIL: u32 = 2;
+    let gfx = Gfx::new();
+    unsafe {
+        let mut desc = tex_desc(
+            4,
+            4,
+            D24_UNORM_S8_UINT,
+            BIND_DEPTH_STENCIL,
+            USAGE_DEFAULT,
+            0,
+        );
+        desc.ArraySize = 2;
+        let texture = gfx.texture(desc, &[]);
+        let view = |first: u32, count: u32| {
+            let desc: [u32; 6] = [D24_UNORM_S8_UINT, 4, 0, 0, first, count];
+            let mut dsv = null_mut();
+            assert_eq!(
+                call!(gfx.device, DEV_CREATE_DSV, texture => P, &desc => *const [u32; 6], &mut dsv => *mut P; i32),
+                0
+            );
+            dsv
+        };
+        let (first, both) = (view(0, 1), view(0, 2));
+        let clear = |dsv: P, flags: u32, depth: f32, stencil: u8| {
+            call!(gfx.context, CTX_CLEAR_DEPTH_STENCIL_VIEW, dsv => P, flags => u32, depth => f32, stencil => u8; ());
+        };
+        clear(first, DEPTH, 1.0, 0);
+        clear(both, DEPTH, 0.5, 0);
+        clear(first, STENCIL, 0.0, 7);
+        let pixels = gfx.read_sub(texture, 0, 4, 4, D24_UNORM_S8_UINT, 4, 1);
+        let value = u32::from_le_bytes([pixels[0], pixels[1], pixels[2], pixels[3]]);
+        let depth = (value & 0xffffff) as f32 / 16777215.0;
+        // Staging copies don't bring the stencil back, so only the depth
+        // says.
+        assert!((depth - 0.5).abs() < 1e-3, "depth {depth}");
+        for object in [first, both, texture] {
+            release(object);
+        }
+    }
+}
+
 #[test]
 fn clears_wait_for_a_pass_that_draws_into_them() {
     let gfx = Gfx::new();
