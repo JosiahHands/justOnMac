@@ -122,6 +122,8 @@ pub mod testing {
     pub fn reset() {
         lock(&FAKE_OUTPUTS).clear();
         FAKE_STARTS_FAIL.store(false, Ordering::SeqCst);
+        *lock(&BETWEEN_COUNTS) = None;
+        HAS_BETWEEN_COUNTS.store(false, Ordering::SeqCst);
     }
 
     /// With `true`, fake streams fail to start, as CoreAudio's can.
@@ -129,10 +131,11 @@ pub mod testing {
         FAKE_STARTS_FAIL.store(on, Ordering::SeqCst);
     }
 
-    /// Runs `work` once, inside the next look at how much a stream's buffer
-    /// holds, between its reads of the two counts.
+    /// Runs `work` once, inside this thread's next `GetCurrentPadding`,
+    /// between its reads of the two counts.
     pub fn between_counts(work: impl FnOnce() + Send + 'static) {
-        *lock(&BETWEEN_COUNTS) = Some(Box::new(work));
+        let me = std::thread::current().id();
+        *lock(&BETWEEN_COUNTS) = Some((me, Box::new(work)));
         HAS_BETWEEN_COUNTS.store(true, Ordering::SeqCst);
     }
 
@@ -1929,15 +1932,23 @@ struct Ring {
     reading: AtomicBool,
 }
 
-/// What [`testing::between_counts`] runs.
-static BETWEEN_COUNTS: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+/// What [`testing::between_counts`] runs, and on which thread.
+type BetweenCounts = (std::thread::ThreadId, Box<dyn FnOnce() + Send>);
+static BETWEEN_COUNTS: Mutex<Option<BetweenCounts>> = Mutex::new(None);
 static HAS_BETWEEN_COUNTS: AtomicBool = AtomicBool::new(false);
 
 #[cold]
 fn between_counts() {
-    let work = lock(&BETWEEN_COUNTS).take();
-    HAS_BETWEEN_COUNTS.store(false, Ordering::SeqCst);
-    if let Some(work) = work {
+    let me = std::thread::current().id();
+    let work = {
+        let mut waiting = lock(&BETWEEN_COUNTS);
+        match &*waiting {
+            Some((thread, _)) if *thread == me => waiting.take(),
+            _ => None,
+        }
+    };
+    if let Some((_, work)) = work {
+        HAS_BETWEEN_COUNTS.store(false, Ordering::SeqCst);
         work();
     }
 }
@@ -1995,10 +2006,13 @@ impl Ring {
     /// so it reads `written` on both sides of `read` until it's the same,
     /// which makes them a pair that held at once.
     fn len(&self) -> usize {
+        self.len_with(|| {})
+    }
+
+    /// [`Ring::len`], running `between` between the first two reads.
+    fn len_with(&self, between: impl FnOnce()) -> usize {
         let mut written = self.written.load(Ordering::Acquire);
-        if HAS_BETWEEN_COUNTS.load(Ordering::Relaxed) {
-            between_counts();
-        }
+        between();
         loop {
             let read = self.read.load(Ordering::Acquire);
             let again = self.written.load(Ordering::Acquire);
@@ -2270,7 +2284,11 @@ unsafe extern "win64" fn client_get_current_padding(this: *mut c_void, padding: 
     }
     match client_stream(this) {
         Ok(stream) => {
-            let frames = stream.ring.len() / stream.format.block;
+            let bytes = match HAS_BETWEEN_COUNTS.load(Ordering::Relaxed) {
+                true => stream.ring.len_with(between_counts),
+                false => stream.ring.len(),
+            };
+            let frames = bytes / stream.format.block;
             *padding = frames.min(stream.frames) as u32;
             if crate::windows::loader::logging() {
                 stream.log(*padding);

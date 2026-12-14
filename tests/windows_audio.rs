@@ -7,7 +7,8 @@
 
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use just_on_mac::windows::audio::{com_classes, testing};
@@ -770,11 +771,18 @@ fn padding_counts_what_waits_while_the_stream_plays() {
     // A quarter of the buffer plays and is written again while the padding
     // is counted, which leaves as much waiting.
     let moved = size / 4;
+    let ran = Arc::new(AtomicBool::new(false));
+    let ran_too = ran.clone();
     testing::between_counts(move || {
         testing::play(moved as usize);
         write(moved);
+        ran_too.store(true, Ordering::SeqCst);
     });
     assert_eq!(padding(), waiting);
+    assert!(
+        ran.load(Ordering::SeqCst),
+        "it played while the padding was counted"
+    );
     assert_eq!(com!(client, 11, () -> i32), 0);
     release(render);
     release(client);
