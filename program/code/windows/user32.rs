@@ -3785,7 +3785,19 @@ fn pump_events() {
         }
     });
     run_deferred();
+    if let Some(work) = MESSAGE_CHECK.get() {
+        work();
+    }
     update_cursor();
+}
+
+/// Work for the game's main thread each time it checks its messages.
+static MESSAGE_CHECK: OnceLock<fn()> = OnceLock::new();
+
+/// Sets what the main thread does as it checks its messages. mod.rs wires
+/// it.
+pub fn set_message_check(work: fn()) {
+    let _ = MESSAGE_CHECK.set(work);
 }
 
 /// Brings the game to the front when its first window shows, as Windows does

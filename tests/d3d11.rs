@@ -4819,11 +4819,44 @@ fn the_encoding_thread_can_free_the_device() {
     }
 }
 
+/// Runs test `name` again in a process of its own with
+/// `JUSTONMAC_D3D11_THREAD` set to `threaded`, as contexts read it when
+/// they're made, and returns true there, where the test runs its body.
+fn in_own_process(name: &str, threaded: &str) -> bool {
+    const CHILD: &str = "JUSTONMAC_TEST_CHILD";
+    if std::env::var(CHILD).is_ok_and(|child| child == name) {
+        return true;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([name, "--exact", "--nocapture"])
+        .env(CHILD, name)
+        .env("JUSTONMAC_D3D11_THREAD", threaded)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "with JUSTONMAC_D3D11_THREAD={threaded}: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    false
+}
+
 /// What the encoding thread unbinds is let go of once it has nothing more
 /// to do, even if the game never calls Present or Flush again.
 #[test]
 fn the_encoding_thread_lets_go_of_what_it_unbound_when_idle() {
+    if !in_own_process(
+        "the_encoding_thread_lets_go_of_what_it_unbound_when_idle",
+        "1",
+    ) {
+        return;
+    }
     let gfx = Gfx::new();
+    assert!(
+        d3d11::has_encoding_thread(gfx.context),
+        "the encoding thread runs"
+    );
     unsafe {
         let (texture, rtv) = gfx.target(4, 4, RGBA8);
         release(rtv);
@@ -4848,6 +4881,86 @@ fn the_encoding_thread_lets_go_of_what_it_unbound_when_idle() {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         release(texture);
+    }
+}
+
+/// The threads that let go of the last reference to a [`Counted`] made by
+/// [`foreign_object`].
+static FOREIGN_RELEASED_ON: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+unsafe extern "win64" fn foreign_release(this: *mut Counted) -> u32 {
+    let left = unsafe {
+        (*this)
+            .refs
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed)
+    } - 1;
+    if left == 0 {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("unnamed").to_string();
+        FOREIGN_RELEASED_ON.lock().unwrap().push(name);
+    }
+    left
+}
+
+/// A game's COM object, which notes the thread that frees it.
+fn foreign_object() -> &'static Counted {
+    let vtbl: &'static [usize; 3] = Box::leak(Box::new([
+        renamer_query as *const () as usize,
+        counted_add_ref as *const () as usize,
+        foreign_release as *const () as usize,
+    ]));
+    Box::leak(Box::new(Counted {
+        vtbl,
+        refs: 1.into(),
+    }))
+}
+
+/// A game's object that the idle encoding thread let go of is released on
+/// a game thread, even when the device goes before the game calls Present
+/// or Flush again.
+#[test]
+fn the_idle_encoding_threads_releases_outlive_it() {
+    if !in_own_process("the_idle_encoding_threads_releases_outlive_it", "1") {
+        return;
+    }
+    let gfx = Gfx::new();
+    assert!(
+        d3d11::has_encoding_thread(gfx.context),
+        "the encoding thread runs"
+    );
+    unsafe {
+        let (texture, rtv) = gfx.target(4, 4, RGBA8);
+        release(rtv);
+        let srv = srv_of(&gfx, texture, None);
+        let object = foreign_object();
+        let guid = guid_of("0c1b8f2e-7d1a-4f0e-9a52-3b5d7e9f1a06");
+        call!(texture, CHILD_SET_PRIVATE_DATA_INTERFACE, &guid => *const [u8; 16], object as *const Counted as P => P; i32);
+        release(object as *const Counted as P);
+        // Only the binding holds the texture, and only the texture holds
+        // the object.
+        call!(gfx.context, CTX_PS_SET_SHADER_RESOURCES, 0u32 => u32, 1u32 => u32, &srv => *const P; ());
+        call!(gfx.context, CTX_FLUSH; ());
+        release(srv);
+        release(texture);
+        let none: P = null_mut();
+        call!(gfx.context, CTX_PS_SET_SHADER_RESOURCES, 0u32 => u32, 1u32 => u32, &none => *const P; ());
+        // The idle thread frees the texture, and leaves the object for a
+        // game thread.
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let refs = || object.refs.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(refs(), 1, "the game's thread releases it");
+        release(gfx.context);
+        release(gfx.device);
+        assert_eq!(refs(), 0, "released with the device");
+        let here = std::thread::current()
+            .name()
+            .unwrap_or("unnamed")
+            .to_string();
+        assert!(
+            FOREIGN_RELEASED_ON.lock().unwrap().contains(&here),
+            "{:?}",
+            FOREIGN_RELEASED_ON.lock().unwrap()
+        );
     }
 }
 

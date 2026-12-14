@@ -169,6 +169,8 @@ pub fn connect() {
     d3d11::set_full_screen_check(user32::is_full_screen);
     d3d11::set_minimized_check(user32::is_minimized);
     user32::set_full_screen_left(d3d11::left_full_screen);
+    // Releases of the game's objects that ended encoding threads left.
+    user32::set_message_check(d3d11::release_orphans);
     d3d11::set_mode_provider(|| {
         let mode = |mode: user32::Mode| (mode.width, mode.height, mode.refresh);
         let modes = user32::display_modes().into_iter().map(mode).collect();

@@ -1101,14 +1101,43 @@ impl Released {
 }
 
 fn take_game_releases(worker: &Worker) -> Released {
-    if ENCODER_THREAD.get() != 0 || !worker.releases_waiting.swap(false, Acquire) {
+    if ENCODER_THREAD.get() != 0 {
+        return Released::default();
+    }
+    let mut released = take_orphans();
+    if worker.releases_waiting.swap(false, Acquire) {
+        released.objects.append(&mut lock(&worker.game_releases));
+        // Drained, so the thread keeps the list's memory.
+        released.graves = lock(&worker.graves).drain(..).collect();
+    }
+    released
+}
+
+/// Whether the immediate context `context`, an ID3D11DeviceContext, has an
+/// encoding thread. For tests.
+pub fn has_encoding_thread(context: *mut c_void) -> bool {
+    unsafe { (*context.cast::<Context>()).worker.is_some() }
+}
+
+/// The game's objects that encoding threads let go of as they ended, for
+/// the next game thread that looks.
+static ORPHANED_RELEASES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static ORPHANS_WAITING: AtomicBool = AtomicBool::new(false);
+
+fn take_orphans() -> Released {
+    if ENCODER_THREAD.get() != 0 || !ORPHANS_WAITING.swap(false, Acquire) {
         return Released::default();
     }
     Released {
-        objects: std::mem::take(&mut *lock(&worker.game_releases)),
-        // Drained, so the thread keeps the list's memory.
-        graves: lock(&worker.graves).drain(..).collect(),
+        objects: std::mem::take(&mut *lock(&ORPHANED_RELEASES)),
+        graves: Vec::new(),
     }
+}
+
+/// Releases the game's objects that ended encoding threads left. user32.rs
+/// calls this on the game's main thread as it checks for messages.
+pub fn release_orphans() {
+    take_orphans().let_go();
 }
 
 /// How many unbound references an encoding thread keeps for the game's
@@ -7279,7 +7308,10 @@ impl State {
             slot.as_ref()
                 .is_some_and(|view| Ref::ptr(&view.resource) as usize == r)
         };
-        let stages = self.stages.iter_mut().flat_map(|stage| stage.uavs.iter_mut());
+        let stages = self
+            .stages
+            .iter_mut()
+            .flat_map(|stage| stage.uavs.iter_mut());
         let slots = stages
             .chain(self.rtvs.iter_mut())
             .chain([&mut self.dsv])
@@ -12103,6 +12135,8 @@ struct Worker {
     releases_waiting: AtomicBool,
     /// References the thread unbound, for the game's threads to let go of.
     graves: Mutex<Vec<Grave>>,
+    /// The thread, for the context to wait for it to end.
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 #[derive(Default)]
@@ -12149,6 +12183,7 @@ impl Worker {
             game_releases: Mutex::default(),
             releases_waiting: AtomicBool::new(false),
             graves: Mutex::default(),
+            thread: Mutex::default(),
         });
         let serving = worker.clone();
         let started = std::thread::Builder::new()
@@ -12162,10 +12197,14 @@ impl Worker {
                 const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
                 unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
                 ENCODER_THREAD.set(Arc::as_ptr(&serving) as usize);
-                serving.serve(&imm)
+                serving.serve(&imm);
+                serving.hand_over();
             });
         match started {
-            Ok(_) => Some(worker),
+            Ok(thread) => {
+                *lock(&worker.thread) = Some(thread);
+                Some(worker)
+            }
             Err(error) => {
                 log_once(&format!(
                     "d3d11: the encoding thread didn't start ({error}), so the game's threads encode"
@@ -12274,6 +12313,24 @@ impl Worker {
                 self.flush_if_asked(&mut lock(imm), self.ran.load(Relaxed));
             }
             self.wake_waiters();
+        }
+    }
+
+    /// As the thread ends, lets go of the references it unbound, and leaves
+    /// the game's objects it let go of for whichever game thread looks next.
+    fn hand_over(&self) {
+        loop {
+            let graves: Vec<Grave> = GRAVES.with_borrow_mut(std::mem::take);
+            let sent: Vec<Grave> = lock(&self.graves).drain(..).collect();
+            if graves.is_empty() && sent.is_empty() {
+                break;
+            }
+            drop((graves, sent));
+        }
+        let objects = std::mem::take(&mut *lock(&self.game_releases));
+        if !objects.is_empty() {
+            lock(&ORPHANED_RELEASES).extend(objects);
+            ORPHANS_WAITING.store(true, Release);
         }
     }
 
@@ -12538,9 +12595,17 @@ impl Drop for Context {
         if self.deferred {
             unsafe { ManuallyDrop::drop(&mut self.device) };
         }
-        // The thread runs what's left, then ends.
+        // The thread runs what's left, then ends. Its last releases of the
+        // game's objects wait for a game thread: this one, unless the thread
+        // itself is letting go of the context.
         if let Some(worker) = &self.worker {
             worker.stop();
+            if ENCODER_THREAD.get() == 0
+                && let Some(thread) = lock(&worker.thread).take()
+            {
+                let _ = thread.join();
+                take_game_releases(worker).let_go();
+            }
         }
     }
 }
