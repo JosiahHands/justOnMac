@@ -1962,10 +1962,19 @@ impl Ring {
         UnsafeCell::raw_get(self.data.as_ptr())
     }
 
-    /// The bytes waiting to play.
+    /// The bytes waiting to play. Both counts move while this reads them,
+    /// so it reads `written` on both sides of `read` until it's the same,
+    /// which makes them a pair that held at once.
     fn len(&self) -> usize {
-        let read = self.read.load(Ordering::Acquire);
-        self.written.load(Ordering::Acquire).wrapping_sub(read)
+        let mut written = self.written.load(Ordering::Acquire);
+        loop {
+            let read = self.read.load(Ordering::Acquire);
+            let again = self.written.load(Ordering::Acquire);
+            if again == written {
+                return written.wrapping_sub(read).min(self.data.len());
+            }
+            written = again;
+        }
     }
 
     fn free(&self) -> usize {
@@ -2229,7 +2238,8 @@ unsafe extern "win64" fn client_get_current_padding(this: *mut c_void, padding: 
     }
     match client_stream(this) {
         Ok(stream) => {
-            *padding = (stream.ring.len() / stream.format.block) as u32;
+            let frames = stream.ring.len() / stream.format.block;
+            *padding = frames.min(stream.frames) as u32;
             if crate::windows::loader::logging() {
                 stream.log(*padding);
             }

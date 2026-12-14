@@ -1066,9 +1066,9 @@ pub fn set_swap_chain_target(hwnd: usize, target: WindowTarget) {
                     set_display_mode(0, 0);
                 }
                 SetWindowLongPtrW(hwnd, GWL_STYLE, style);
-                // The window goes back where it was, but on the screen: it
-                // may have been made for a larger display mode.
-                let rect = fit(rect, work_area());
+                // The window goes back exactly where it was, even with its
+                // title bar above the screen. The display mode is back to the
+                // one it was placed in.
                 SetWindowPos(
                     hwnd,
                     0,
@@ -1094,20 +1094,6 @@ pub fn set_swap_chain_target(hwnd: usize, target: WindowTarget) {
         }
     }
     update_presentation();
-}
-
-/// Moves and shrinks a rectangle to fit inside `area`.
-fn fit(rect: Rect, area: Rect) -> Rect {
-    let width = rect.width().min(area.width()).max(0);
-    let height = rect.height().min(area.height()).max(0);
-    let left = rect.left.min(area.right - width).max(area.left);
-    let top = rect.top.min(area.bottom - height).max(area.top);
-    Rect {
-        left,
-        top,
-        right: left + width,
-        bottom: top + height,
-    }
 }
 
 fn lock_before_full_screen() -> MutexGuard<'static, BTreeMap<usize, (usize, Rect, bool)>> {
@@ -1140,21 +1126,38 @@ fn leave_full_screen() {
     let thread = thread_id();
     let windows: Vec<usize> = lock_before_full_screen().keys().copied().collect();
     for hwnd in windows {
-        // Windows' messages have to reach the window on its own thread.
-        if window_thread(hwnd) != Some(thread) {
-            continue;
+        // Windows' messages have to reach the window on its own thread. A
+        // window on another thread leaves when that thread next checks its
+        // messages, after WM_ACTIVATEAPP.
+        match window_thread(hwnd) {
+            Some(owner) if owner == thread => leave_full_screen_for(hwnd),
+            Some(_) => notify(hwnd, LEAVE_FULL_SCREEN, 0, 0),
+            None => {}
         }
-        if let Some(handler) = FULL_SCREEN_LEFT.get() {
-            handler(hwnd);
-        }
-        set_swap_chain_target(hwnd, WindowTarget::Windowed);
-        unsafe { ShowWindow(hwnd, 7) };
-        // Switching the display mode back takes Windows a moment, and Just
-        // Cause 3 counts on that time passing: its next frame is the one
-        // that notes it's minimised, and it only does so after long enough.
-        thread::sleep(MODE_SWITCH);
     }
 }
+
+/// Takes one window out of full screen, on its own thread.
+fn leave_full_screen_for(hwnd: usize) {
+    if !lock_before_full_screen().contains_key(&hwnd) {
+        return;
+    }
+    set_swap_chain_target(hwnd, WindowTarget::Windowed);
+    unsafe { ShowWindow(hwnd, 7) };
+    // Only now, with the window minimised, can the swap chain hear: a frame
+    // from another thread in between would put it back in full screen.
+    if let Some(handler) = FULL_SCREEN_LEFT.get() {
+        handler(hwnd);
+    }
+    // Switching the display mode back takes Windows a moment, and Just
+    // Cause 3 counts on that time passing: its next frame is the one that
+    // notes it's minimised, and it only does so after long enough.
+    thread::sleep(MODE_SWITCH);
+}
+
+/// A message of this file's own that has a window's thread take it out of
+/// full screen. It's above WM_APP's range and never reaches the window.
+const LEAVE_FULL_SCREEN: u32 = 0x0001_0000;
 
 /// About how long Windows takes to switch the display mode.
 const MODE_SWITCH: Duration = Duration::from_millis(300);
@@ -1389,6 +1392,12 @@ struct State {
     focus: usize,
     capture: usize,
     app_active: bool,
+    /// The window the player last came back to after switching apps, and
+    /// when. The game may minimise it soon after, still handling them
+    /// leaving.
+    returned: Option<(usize, Instant)>,
+    /// The player switched to another app and hasn't come back yet.
+    away: bool,
     by_ns_window: HashMap<usize, usize>,
     /// Windows' key state, by virtual key: 0x80 is down, 1 is toggled.
     keys: [u8; 256],
@@ -1405,6 +1414,8 @@ static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
         focus: 0,
         capture: 0,
         app_active: false,
+        returned: None,
+        away: false,
         by_ns_window: HashMap::new(),
         keys: [0; 256],
     };
@@ -2088,7 +2099,7 @@ unsafe extern "win64" fn ShowWindow(hwnd: usize, command: i32) -> i32 {
     if resized {
         send_size_and_move(hwnd);
     }
-    if minimize && state().app_active {
+    if minimize && late_minimise(hwnd) {
         defer(move || restore_if_still_active(hwnd));
     }
     if activate {
@@ -2777,10 +2788,10 @@ unsafe extern "win64" fn SetFocus(hwnd: usize) -> usize {
     };
     if old != hwnd {
         if old != 0 {
-            send(old, WM_KILLFOCUS, hwnd, 0);
+            send_activation(old, WM_KILLFOCUS, hwnd, 0);
         }
         if hwnd != 0 {
-            send(hwnd, WM_SETFOCUS, old, 0);
+            send_activation(hwnd, WM_SETFOCUS, old, 0);
         }
     }
     old
@@ -2954,8 +2965,8 @@ fn set_active(hwnd: usize, from_appkit: bool) {
         mem::replace(&mut state.active, hwnd)
     };
     if old != 0 {
-        send(old, WM_NCACTIVATE, 0, 0);
-        send(old, WM_ACTIVATE, WA_INACTIVE, hwnd as isize);
+        send_activation(old, WM_NCACTIVATE, 0, 0);
+        send_activation(old, WM_ACTIVATE, WA_INACTIVE, hwnd as isize);
     }
     activated(old, hwnd, from_appkit);
 }
@@ -2963,8 +2974,8 @@ fn set_active(hwnd: usize, from_appkit: bool) {
 /// Tells `hwnd`, the active window now, that it is, and gives it the focus.
 fn activated(old: usize, hwnd: usize, from_appkit: bool) {
     if hwnd != 0 {
-        send(hwnd, WM_NCACTIVATE, 1, 0);
-        send(hwnd, WM_ACTIVATE, WA_ACTIVE, old as isize);
+        send_activation(hwnd, WM_NCACTIVATE, 1, 0);
+        send_activation(hwnd, WM_ACTIVATE, WA_ACTIVE, old as isize);
         unsafe { SetFocus(hwnd) };
         if !from_appkit {
             on_main(move || unsafe {
@@ -3157,6 +3168,20 @@ fn send(hwnd: usize, message: u32, wparam: usize, lparam: isize) -> isize {
 /// How long SendMessage waits for another thread to take its message.
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Sends an activation or focus message. The main thread doesn't wait for a
+/// window on another thread: it runs AppKit's events, and a thread that
+/// isn't checking its messages would hold them up for seconds. The window
+/// gets the message the next time its thread checks, in order. These
+/// messages carry no pointers, so nothing has to outlive the wait.
+fn send_activation(hwnd: usize, message: u32, wparam: usize, lparam: isize) -> isize {
+    let elsewhere = window_thread(hwnd).is_some_and(|owner| owner != thread_id());
+    if elsewhere && is_main_thread() {
+        notify(hwnd, message, wparam, lparam);
+        return 0;
+    }
+    send(hwnd, message, wparam, lparam)
+}
+
 /// Tells a window something without waiting, like SendNotifyMessage. It
 /// arrives the next time its thread checks for messages, before posted ones.
 fn notify(hwnd: usize, message: u32, wparam: usize, lparam: isize) {
@@ -3182,6 +3207,10 @@ fn process_sent(thread: u32) {
         else {
             return;
         };
+        if sent.message == LEAVE_FULL_SCREEN {
+            leave_full_screen_for(sent.hwnd);
+            continue;
+        }
         let result = call_window(sent.hwnd, sent.message, sent.wparam, sent.lparam);
         if let Some(reply) = sent.reply {
             *reply.result.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
@@ -3819,14 +3848,18 @@ fn app_activated(active: bool) {
             state.z.insert(0, returning);
         }
         state.active = returning;
+        // Starting up isn't coming back.
+        let came_back = active && state.away;
+        state.away = !active;
+        state.returned = (came_back && returning != 0).then(|| (returning, Instant::now()));
         (state.z.clone(), old, (returning, restored))
     };
     let (returning, restored) = returning;
     if !active {
         release_all_keys();
         if old != 0 {
-            send(old, WM_NCACTIVATE, 0, 0);
-            send(old, WM_ACTIVATE, WA_INACTIVE, 0);
+            send_activation(old, WM_NCACTIVATE, 0, 0);
+            send_activation(old, WM_ACTIVATE, WA_INACTIVE, 0);
         }
     }
     // AppKit waits for this, so windows on other threads hear it when they
@@ -3889,10 +3922,27 @@ fn returning_window(state: &State) -> usize {
         .unwrap_or(0)
 }
 
-/// Puts a window the game minimised while the player was in it back. The
+/// How long after the player comes back the game may still minimise its
+/// window for them having left.
+const LATE_MINIMISE: Duration = Duration::from_secs(3);
+
+/// Whether minimising `hwnd` is the game catching up with the player having
+/// left: the app is active, the player came back to this window a moment
+/// ago, and it's the first minimise since. Other minimises, such as the
+/// player's or a launcher's, stay.
+fn late_minimise(hwnd: usize) -> bool {
+    let mut state = state();
+    state.app_active
+        && state
+            .returned
+            .take_if(|&mut (returned, at)| returned == hwnd && at.elapsed() < LATE_MINIMISE)
+            .is_some()
+}
+
+/// Puts a window the game minimised just after the player came back. The
 /// game may handle the player leaving after they've come back, as Windows
 /// tells it straight away and macOS doesn't, and nothing would bring the
-/// window back. Windows the player minimises stay minimised.
+/// window back.
 fn restore_if_still_active(hwnd: usize) {
     let activate = {
         let mut state = state();

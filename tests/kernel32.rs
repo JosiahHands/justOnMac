@@ -1084,6 +1084,79 @@ fn timers_due_at_the_timeout_end_the_wait() {
     CloseHandle(timer);
 }
 
+/// Holds every kernel object's signals from another thread from `after`
+/// until `until`, so a waiting thread wakes late, and then sets `event` if
+/// it's an event.
+fn hold_signals(event: Handle, after: Duration, until: Duration) -> thread::JoinHandle<()> {
+    let start = Instant::now();
+    thread::spawn(move || {
+        thread::sleep(after);
+        let object = handles::get(event).unwrap();
+        object.waitable().unwrap().change(|signal| {
+            thread::sleep(until.saturating_sub(start.elapsed()));
+            if let handles::Signal::Event { set, .. } = signal {
+                *set = true;
+            }
+        });
+    })
+}
+
+/// A thread that wakes after its wait for an event or a timer gave up gets
+/// the timer that went off in time, not an event set after.
+#[test]
+fn late_waits_only_take_what_was_signalled_in_time() {
+    let event = CreateEventW(0, 0, 0, ptr::null());
+    let timer = CreateWaitableTimerA(0, 0, ptr::null());
+    let both = [event, timer];
+    // Due 50 ms from now, with a wait of 50 ms, but the waiting thread only
+    // looks again at 100 ms, once the event was set.
+    let due = -500_000i64;
+    for all in [0, 1] {
+        assert_eq!(SetWaitableTimer(timer, &due, 0, 0, 0, 0), 1);
+        let hold = hold_signals(event, Duration::from_millis(20), Duration::from_millis(100));
+        let result = WaitForMultipleObjects(2, both.as_ptr(), all, 50);
+        hold.join().unwrap();
+        if all == 0 {
+            assert_eq!(result, 1, "the timer, not the late event");
+        } else {
+            assert_eq!(result, WAIT_TIMEOUT, "the event came too late for both");
+        }
+        assert_eq!(WaitForSingleObject(event, 0), 0, "the event was still set");
+    }
+    // Set in time, the event counts with the timer.
+    let holder = CreateWaitableTimerA(0, 0, ptr::null());
+    assert_eq!(SetEvent(event), 1);
+    assert_eq!(SetWaitableTimer(timer, &due, 0, 0, 0, 0), 1);
+    let hold = hold_signals(
+        holder,
+        Duration::from_millis(20),
+        Duration::from_millis(100),
+    );
+    assert_eq!(WaitForMultipleObjects(2, both.as_ptr(), 1, 50), 0);
+    hold.join().unwrap();
+    assert_eq!(
+        WaitForSingleObject(event, 0),
+        WAIT_TIMEOUT,
+        "it took the event"
+    );
+    for handle in [event, timer, holder] {
+        CloseHandle(handle);
+    }
+}
+
+/// Available memory counts free pages, which include the speculative ones,
+/// once.
+#[test]
+fn speculative_pages_count_once() {
+    let mut stats = [0i32; 38];
+    // 1,000 free pages, 400 of them speculative, and the rest of 16 GB used.
+    stats[0] = 1000;
+    stats[23] = 400;
+    stats[3] = 1 << 20;
+    let available = kernel32::testing::available_memory(16 << 30, 16384, &stats);
+    assert_eq!(available, 1000 * 16384);
+}
+
 /// Room for a CRITICAL_SECTION, CONDITION_VARIABLE or SRWLOCK.
 #[repr(C, align(16))]
 struct Lock([u8; 48]);

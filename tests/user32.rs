@@ -136,8 +136,8 @@ mod tests {
                 dxgi_resizes_windowed_windows,
             ),
             (
-                "leaving_full_screen_stays_on_the_screen",
-                leaving_full_screen_stays_on_the_screen,
+                "leaving_full_screen_keeps_the_games_rect",
+                leaving_full_screen_keeps_the_games_rect,
             ),
             (
                 "the_first_window_asks_to_come_forward",
@@ -161,6 +161,10 @@ mod tests {
             (
                 "switching_apps_goes_as_on_windows",
                 switching_apps_goes_as_on_windows,
+            ),
+            (
+                "leaving_full_screen_reaches_every_thread",
+                leaving_full_screen_reaches_every_thread,
             ),
         ];
         let mut failed = Vec::new();
@@ -2574,26 +2578,20 @@ mod tests {
         destroy_window(hwnd);
     }
 
-    fn leaving_full_screen_stays_on_the_screen() {
-        // A window made for a display mode larger than the desktop's, as Just
-        // Cause 3 makes one, comes back inside the work area.
+    fn leaving_full_screen_keeps_the_games_rect() {
+        // As on Windows, the window goes back exactly where the game had
+        // it: with its title bar above the screen, or wider than the screen,
+        // as Just Cause 3 makes one.
         let desktop = desktop_mode();
         let wide = desktop.width as i32 * 2;
-        let hwnd = create_window(WS_OVERLAPPEDWINDOW, [-660, 10, wide, 775]);
-        set_swap_chain_target(hwnd, WindowTarget::FullScreen(None));
-        set_swap_chain_target(hwnd, WindowTarget::Windowed);
-        let mut work = Rect::default();
-        let parameters = win!(
-            "user32.dll",
-            "SystemParametersInfoW",
-            fn(u32, u32, *mut Rect, u32) -> i32
-        );
-        unsafe { assert_eq!(parameters(0x30, 0, &mut work, 0), 1) };
-        let rect = window_rect(hwnd);
-        assert_eq!((rect.left, rect.top), (0, work.top), "{rect:?}");
-        assert_eq!(rect.right, desktop.width as i32);
-        assert_eq!(rect.height(), 775.min(work.height()));
-        destroy_window(hwnd);
+        for [left, top, width, height] in [[100, -20, 640, 480], [-660, 10, wide, 775]] {
+            let hwnd = create_window(WS_OVERLAPPEDWINDOW, [left, top, width, height]);
+            let before = window_rect(hwnd);
+            set_swap_chain_target(hwnd, WindowTarget::FullScreen(None));
+            set_swap_chain_target(hwnd, WindowTarget::Windowed);
+            assert_eq!(window_rect(hwnd), before);
+            destroy_window(hwnd);
+        }
     }
 
     fn the_first_window_asks_to_come_forward() {
@@ -2703,13 +2701,109 @@ mod tests {
         );
         assert_eq!(AT_ACTIVATEAPP.lock().unwrap().pop(), Some((hwnd, 0)));
 
-        // A window the game minimises while the player is in it comes back:
-        // the game may only now be handling the player leaving.
+        // A window the game minimises just after the player came back comes
+        // back: the game may only now be handling the player leaving.
         unsafe { show(hwnd, 6) };
         assert_eq!(unsafe { iconic(hwnd) }, 1);
         user32::testing::run_deferred();
         assert_eq!(unsafe { iconic(hwnd) }, 0, "restored");
+        // Only that once: a minimise after, such as the player's, stays.
+        unsafe { show(hwnd, 6) };
+        user32::testing::run_deferred();
+        assert_eq!(unsafe { iconic(hwnd) }, 1, "the player's minimise stays");
+        unsafe { show(hwnd, 9) };
         destroy_window(hwnd);
+        drain();
+    }
+
+    /// The windows DXGI took out of full screen, and whether each was
+    /// minimised by then.
+    static LEFT: Mutex<Vec<(usize, bool)>> = Mutex::new(Vec::new());
+
+    fn note_left(hwnd: usize) {
+        LEFT.lock()
+            .unwrap()
+            .push((hwnd, user32::is_minimized(hwnd)));
+    }
+
+    fn leaving_full_screen_reaches_every_thread() {
+        user32::set_full_screen_left(note_left);
+        let show = win!("user32.dll", "ShowWindow", fn(usize, i32) -> i32);
+        let bring_forward = win!("user32.dll", "SetForegroundWindow", fn(usize) -> i32);
+        let iconic = win!("user32.dll", "IsIconic", fn(usize) -> i32);
+        let here = create_window(WS_OVERLAPPEDWINDOW, [40, 60, 400, 300]);
+        let before = window_rect(here);
+        unsafe { show(here, 5) };
+        set_swap_chain_target(here, WindowTarget::FullScreen(None));
+        // A full-screen window on a thread that isn't checking its messages.
+        let (made, window) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let owner = thread::spawn(move || {
+            let hwnd = create_window(WS_OVERLAPPEDWINDOW, [50, 70, 300, 200]);
+            let before = window_rect(hwnd);
+            unsafe { show(hwnd, 4) };
+            set_swap_chain_target(hwnd, WindowTarget::FullScreen(None));
+            made.send(hwnd).unwrap();
+            wait.recv().unwrap();
+            let start = Instant::now();
+            while !LEFT.lock().unwrap().iter().any(|&(left, _)| left == hwnd)
+                && start.elapsed() < Duration::from_secs(5)
+            {
+                peek(0, 0, 0, true);
+                thread::sleep(Duration::from_millis(1));
+            }
+            let heard: Vec<u32> = seen()
+                .into_iter()
+                .filter(|&(of, message, _, _)| {
+                    of == hwnd
+                        && [WM_NCACTIVATE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_KILLFOCUS]
+                            .contains(&message)
+                })
+                .map(|(_, message, _, _)| message)
+                .collect();
+            let result = (
+                hwnd,
+                unsafe { iconic(hwnd) },
+                window_rect(hwnd) == before,
+                heard,
+            );
+            destroy_window(hwnd);
+            result
+        });
+        let there = window.recv().unwrap();
+        // The other thread's window is the active one.
+        unsafe { assert_eq!(bring_forward(there), 1) };
+        LEFT.lock().unwrap().clear();
+
+        // Leaving doesn't wait for that thread.
+        let start = Instant::now();
+        user32::testing::app_activated(false);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
+        // This thread's window is minimised before its swap chain hears.
+        assert_eq!(*LEFT.lock().unwrap(), [(here, true)]);
+        assert_eq!(unsafe { iconic(here) }, 1);
+        assert!(!user32::is_full_screen(here));
+        assert_eq!(window_rect(here), before);
+
+        // The other leaves once its thread checks its messages, after
+        // hearing that it's no longer active.
+        go.send(()).unwrap();
+        let (hwnd, minimised, kept, heard) = owner.join().unwrap();
+        assert_eq!(hwnd, there);
+        assert!(LEFT.lock().unwrap().contains(&(there, true)));
+        assert_eq!(minimised, 1);
+        assert!(kept, "back where it was");
+        assert!(
+            heard.ends_with(&[WM_NCACTIVATE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_KILLFOCUS]),
+            "{heard:x?}"
+        );
+
+        user32::testing::app_activated(true);
+        destroy_window(here);
         drain();
     }
 
