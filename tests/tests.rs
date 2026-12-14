@@ -3,6 +3,7 @@
 //! they can't open or close any real apps. They never run the real program.
 
 use std::cell::RefCell;
+use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
@@ -1169,8 +1170,17 @@ fn logs_frames_and_their_rates() {
 
 // ---- The game and its launcher ----
 
-/// What this test program is when it runs itself: a launcher or a game.
+/// What this test program is when it runs itself: a launcher, or the game,
+/// which is `game` or one of the kinds below.
 const ROLE: &str = "JUSTONMAC_TEST_ROLE";
+
+/// The kind of game the launcher starts. A `stubborn` one ignores SIGTERM
+/// and doesn't watch its launcher. A `crowded` one has used up its files
+/// when it starts to watch, so kqueue can't.
+const GAME: &str = "JUSTONMAC_TEST_GAME";
+
+/// A C: drive whose lock the launcher takes, for the game.
+const DRIVE: &str = "JUSTONMAC_TEST_DRIVE";
 
 /// The file the game makes once it watches its launcher.
 const READY: &str = "JUSTONMAC_TEST_READY";
@@ -1178,6 +1188,11 @@ const READY: &str = "JUSTONMAC_TEST_READY";
 unsafe extern "C" {
     fn kill(pid: i32, signal: i32) -> i32;
     fn getppid() -> i32;
+    fn signal(signal: i32, handler: usize) -> usize;
+    fn dup(fd: i32) -> i32;
+    fn close(fd: i32) -> i32;
+    fn getrlimit(resource: i32, limit: *mut [u64; 2]) -> i32;
+    fn setrlimit(resource: i32, limit: *const [u64; 2]) -> i32;
 }
 
 /// Runs this test program as `role`, for the test `test`.
@@ -1189,28 +1204,74 @@ fn as_role(test: &str, role: &str) -> Command {
     command
 }
 
+/// Uses up this program's files, runs `work`, then gives them back.
+fn with_no_files_left<R>(work: impl FnOnce() -> R) -> R {
+    const RLIMIT_NOFILE: i32 = 8;
+    let mut limit = [0u64; 2];
+    assert_eq!(unsafe { getrlimit(RLIMIT_NOFILE, &mut limit) }, 0);
+    let few = [64, limit[1]];
+    assert_eq!(unsafe { setrlimit(RLIMIT_NOFILE, &few) }, 0);
+    let mut taken = Vec::new();
+    loop {
+        let fd = unsafe { dup(0) };
+        if fd < 0 {
+            break;
+        }
+        taken.push(fd);
+    }
+    let result = work();
+    for fd in taken {
+        unsafe { close(fd) };
+    }
+    assert_eq!(unsafe { setrlimit(RLIMIT_NOFILE, &limit) }, 0);
+    result
+}
+
 /// The part of a test that the program plays when it runs itself. The
 /// launcher starts the game and says its number. The game ends with the
 /// launcher that started it, or straight away if it has gone, and otherwise
-/// waits a minute.
+/// waits a minute. It holds the lock on stderr, which its end mustn't need.
 fn play_role(test: &str) -> bool {
     match env::var(ROLE).as_deref() {
         Ok("launcher") => {
+            let lock =
+                env::var_os(DRIVE).map(|drive| launcher::lock_game(Path::new(&drive)).unwrap());
             let mut game = as_role(test, "game");
             game.stdout(process::Stdio::null());
-            let code = launcher::run_game(&mut game, |game| {
+            let code = launcher::run_game(&mut game, lock.as_ref(), |game| {
                 println!("game {}", game.id());
             })
             .unwrap();
             process::exit(code);
         }
         Ok("game") => {
+            let ready = || fs::write(env::var_os(READY).unwrap(), "").unwrap();
+            let kind = env::var(GAME).unwrap_or_default();
+            if kind == "stubborn" {
+                const SIG_IGN: usize = 1;
+                unsafe { signal(15, SIG_IGN) };
+                ready();
+                thread::sleep(std::time::Duration::from_secs(60));
+                process::exit(0);
+            }
+            thread::spawn(|| {
+                let _held = std::io::stderr().lock();
+                thread::sleep(std::time::Duration::from_secs(60));
+            });
             assert!(env::var_os("JUSTONMAC_LAUNCHER").is_some());
             let env = env::vars_os().collect();
-            if launcher::end_with_its_launcher(&env, unsafe { getppid() }).is_err() {
+            let parent = unsafe { getppid() };
+            let watched = match kind.as_str() {
+                "crowded" => with_no_files_left(|| {
+                    assert!(mac::ExitWatch::new(parent).is_err(), "kqueue still works");
+                    launcher::end_with_its_launcher(&env, parent)
+                }),
+                _ => launcher::end_with_its_launcher(&env, parent),
+            };
+            if watched.is_err() {
                 process::exit(3);
             }
-            fs::write(env::var_os(READY).unwrap(), "").unwrap();
+            ready();
             thread::sleep(std::time::Duration::from_secs(60));
             process::exit(0);
         }
@@ -1218,16 +1279,18 @@ fn play_role(test: &str) -> bool {
     }
 }
 
-/// Starts a launcher, and returns it and its game's number once the game
-/// watches it. The caller waits for the launcher.
+/// Starts a launcher, with `settings` in its environment, and returns it
+/// and its game's number once the game watches it. The caller waits for
+/// the launcher.
 #[allow(clippy::zombie_processes)]
-fn start_launcher(test: &str) -> (process::Child, i32) {
+fn start_launcher(test: &str, settings: &[(&str, &OsStr)]) -> (process::Child, i32) {
     static COUNT: AtomicU32 = AtomicU32::new(0);
     let count = COUNT.fetch_add(1, Ordering::Relaxed);
     let ready = env::temp_dir().join(format!("justonmac-ready-{}-{count}", process::id()));
     let _ = fs::remove_file(&ready);
     let mut launcher = as_role(test, "launcher")
         .env(READY, &ready)
+        .envs(settings.iter().copied())
         .stdout(process::Stdio::piped())
         .spawn()
         .unwrap();
@@ -1269,7 +1332,8 @@ fn ends(pid: i32) -> bool {
 }
 
 /// A signal asking the launcher to stop goes on to the game, as Steam's
-/// Stop button and scripts count on.
+/// Stop button and scripts count on, and SIGKILL follows for a game that
+/// ignores it.
 #[test]
 fn the_launcher_passes_stops_on_to_the_game() {
     const TEST: &str = "the_launcher_passes_stops_on_to_the_game";
@@ -1277,24 +1341,59 @@ fn the_launcher_passes_stops_on_to_the_game() {
         return;
     }
     for signal in [1, 2, 15] {
-        let (mut launcher, game) = start_launcher(TEST);
+        let (mut launcher, game) = start_launcher(TEST, &[]);
         assert_eq!(unsafe { kill(launcher.id() as i32, signal) }, 0);
         let status = launcher.wait().unwrap();
         assert_eq!(status.code(), Some(128 + signal), "signal {signal}");
         assert!(ends(game), "the game outlived signal {signal}");
     }
+    let (mut launcher, game) = start_launcher(TEST, &[(GAME, OsStr::new("stubborn"))]);
+    assert_eq!(unsafe { kill(launcher.id() as i32, 15) }, 0);
+    let status = launcher.wait().unwrap();
+    assert_eq!(status.code(), Some(128 + 9), "killed");
+    assert!(ends(game), "the stubborn game outlived its launcher");
 }
 
 /// The game ends when its launcher does, even when nothing could tell it,
-/// as with SIGKILL.
+/// as with SIGKILL, and when kqueue can't watch for it.
 #[test]
 fn the_game_ends_with_its_launcher() {
     const TEST: &str = "the_game_ends_with_its_launcher";
     if play_role(TEST) {
         return;
     }
-    let (mut launcher, game) = start_launcher(TEST);
+    for kind in ["game", "crowded"] {
+        let (mut launcher, game) = start_launcher(TEST, &[(GAME, OsStr::new(kind))]);
+        launcher.kill().unwrap();
+        launcher.wait().unwrap();
+        assert!(ends(game), "the {kind} outlived its launcher");
+    }
+}
+
+/// The game keeps the C: drive's lock that its launcher took, even when
+/// the launcher closes first.
+#[test]
+fn the_game_keeps_its_launchers_lock() {
+    const TEST: &str = "the_game_keeps_its_launchers_lock";
+    if play_role(TEST) {
+        return;
+    }
+    let drive = env::temp_dir().join(format!("justonmac-lock-test-{}/drive_c", process::id()));
+    fs::create_dir_all(&drive).unwrap();
+    let settings = [(GAME, OsStr::new("stubborn")), (DRIVE, drive.as_os_str())];
+    let (mut launcher, game) = start_launcher(TEST, &settings);
+    assert!(
+        launcher::lock_game(&drive).is_err(),
+        "the launcher holds it"
+    );
     launcher.kill().unwrap();
     launcher.wait().unwrap();
-    assert!(ends(game), "the game outlived its launcher");
+    assert!(launcher::lock_game(&drive).is_err(), "the game holds it");
+    assert_eq!(unsafe { kill(game, 9) }, 0);
+    assert!(ends(game));
+    assert!(
+        launcher::lock_game(&drive).is_ok(),
+        "free once the game ends"
+    );
+    let _ = fs::remove_dir_all(drive.parent().unwrap());
 }

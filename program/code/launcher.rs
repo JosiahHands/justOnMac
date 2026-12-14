@@ -35,6 +35,8 @@ unsafe extern "C" {
     fn kill(pid: c_int, signal: c_int) -> c_int;
     fn getppid() -> c_int;
     fn _exit(status: c_int) -> !;
+    fn write(fd: c_int, bytes: *const std::ffi::c_void, count: usize) -> isize;
+    fn fcntl(fd: c_int, command: c_int, ...) -> c_int;
     fn localtime_r(time: *const i64, result: *mut Tm) -> *mut Tm;
 }
 
@@ -290,7 +292,28 @@ pub fn windows_drive_c(program: &Path, env: &BTreeMap<OsString, OsString>) -> Op
 
 /// Keeps a second copy of the game from using this C: drive, and its saves,
 /// until it's dropped. Steam's Play button and a direct start both take it.
-pub struct GameLock(#[allow(dead_code)] fs::File);
+pub struct GameLock(fs::File);
+
+/// The variable that tells the game which of its files holds the lock its
+/// launcher took, so it keeps the lock if the launcher closes first.
+const LOCK_FD: &str = "JUSTONMAC_LOCK_FD";
+
+const F_SETFD: c_int = 2;
+const FD_CLOEXEC: c_int = 1;
+
+/// The lock that the launcher that started this process passed on, if it
+/// holds one, as `held` says. This process keeps it for as long as it
+/// runs, and the programs it starts don't get it.
+fn passed_lock(env: &BTreeMap<OsString, OsString>, held: bool) -> Option<GameLock> {
+    let fd: c_int = var(env, LOCK_FD)?.to_str()?.parse().ok()?;
+    // SAFETY: fcntl only changes the file's flags, and fails for a number
+    // that isn't open.
+    if !held || fd < 3 || unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC) } == -1 {
+        return None;
+    }
+    // SAFETY: the launcher passed this file on for this process to own.
+    Some(GameLock(unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) }))
+}
 
 /// The variable that tells a start of `justOnMac --windows` that the
 /// process that started it holds its C: drive's lock: that process's number.
@@ -454,7 +477,7 @@ fn start(
         .stdin(Stdio::null())
         .stdout(output)
         .stderr(errors);
-    run_game(&mut command, |game| {
+    run_game(&mut command, Some(&_lock), |game| {
         let _ = mac::keep_awake(game.id() as c_int);
     })
     .map_err(|error| failed("run", program, error))
@@ -462,12 +485,28 @@ fn start(
 
 /// Starts the game and waits for it. A signal asking this program to stop
 /// goes on to the game, and SIGKILL follows if it hasn't ended 5 seconds
-/// later. The game ends with this program too, as it watches it.
-pub fn run_game(command: &mut Command, started: impl FnOnce(&Child)) -> io::Result<i32> {
+/// later. The game ends with this program too, as it watches it. The game
+/// gets `lock` too, which it holds even if this program closes first.
+pub fn run_game(
+    command: &mut Command,
+    lock: Option<&GameLock>,
+    started: impl FnOnce(&Child),
+) -> io::Result<i32> {
     listen_for_stop();
-    let mut game = command
-        .env(LAUNCHER, std::process::id().to_string())
-        .spawn()?;
+    command.env(LAUNCHER, std::process::id().to_string());
+    if let Some(lock) = lock {
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&lock.0);
+        command.env(LOCK_FD, fd.to_string());
+        // SAFETY: fcntl is safe to call between fork and exec. It keeps the
+        // file open in the game.
+        unsafe {
+            command.pre_exec(move || match fcntl(fd, F_SETFD, 0) {
+                -1 => Err(io::Error::last_os_error()),
+                _ => Ok(()),
+            });
+        }
+    }
+    let mut game = command.spawn()?;
     started(&game);
     let mut stopping: Option<Instant> = None;
     loop {
@@ -494,15 +533,33 @@ pub fn run_game(command: &mut Command, started: impl FnOnce(&Child)) -> io::Resu
 const LAUNCHER: &str = "JUSTONMAC_LAUNCHER";
 
 /// Ends this program once the launcher that started it, `parent`, has
-/// closed, however it closed, so the game never outlives it. Fails if it
-/// has closed already.
-pub fn end_with_launcher(parent: i32) -> io::Result<()> {
-    mac::when_closed(parent, || {
-        eprintln!("justOnMac: the launcher closed, so the game does too");
-        // SAFETY: _exit ends the process straight away. The game's threads
-        // may hold locks that an orderly exit would wait for.
-        unsafe { _exit(128 + SIGHUP) }
-    })
+/// closed, however it closed, so the game never outlives it. It hears
+/// through kqueue, and also looks every second for this program having a
+/// new parent, which is all it does if kqueue can't watch.
+pub fn end_with_launcher(parent: i32) {
+    // Before the thread starts, so it can't miss the launcher closing.
+    let watch = mac::ExitWatch::new(parent).ok();
+    thread::spawn(move || {
+        // SAFETY: getppid has no requirements.
+        while unsafe { getppid() } == parent {
+            let closed = match &watch {
+                Some(watch) => watch.wait(Some(Duration::from_secs(1))),
+                None => Err(io::ErrorKind::Unsupported.into()),
+            };
+            match closed {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(_) => thread::sleep(Duration::from_millis(250)),
+            }
+        }
+        const SAYS: &[u8] = b"justOnMac: the launcher closed, so the game does too\n";
+        // SAFETY: write and _exit take no locks. The game's threads may hold
+        // ones that eprintln or an orderly exit would wait for.
+        unsafe {
+            write(2, SAYS.as_ptr().cast(), SAYS.len());
+            _exit(128 + SIGHUP)
+        }
+    });
 }
 
 /// Ends this program with the launcher that started it, if one did, as the
@@ -511,10 +568,12 @@ pub fn end_with_its_launcher(env: &BTreeMap<OsString, OsString>, parent: i32) ->
     let Some(launcher) = var(env, LAUNCHER) else {
         return Ok(());
     };
-    let closed = |error| format!("The launcher has closed: {error}");
     match launcher.to_str().and_then(|pid| pid.parse::<i32>().ok()) {
-        Some(pid) if pid == parent => end_with_launcher(parent).map_err(closed),
-        Some(_) => Err(closed(io::Error::from_raw_os_error(3))),
+        Some(pid) if pid == parent => {
+            end_with_launcher(parent);
+            Ok(())
+        }
+        Some(_) => Err("The launcher has closed".into()),
         None => Ok(()),
     }
 }
@@ -743,9 +802,10 @@ pub unsafe fn run_windows_program(args: &[OsString]) -> Result<i32> {
     unsafe {
         env::remove_var(LOCK_HOLDER);
         env::remove_var(LAUNCHER);
+        env::remove_var(LOCK_FD);
     }
     // Held until the game ends, as this process waits for it or is it.
-    let mut _lock = None;
+    let mut _lock = passed_lock(&env, held);
     if let Some(drive) = drive_c.as_ref().filter(|_| !held) {
         fs::create_dir_all(drive).map_err(|error| failed("create", drive, error))?;
         _lock = Some(lock_game(drive)?);
@@ -822,7 +882,8 @@ pub unsafe fn run_windows_program(args: &[OsString]) -> Result<i32> {
             command.env("SteamAppId", app).env("SteamGameId", app);
         }
         end_with_its_launcher(&env, parent)?;
-        run_game(&mut command, |_| {}).map_err(|error| failed("run", program, error))
+        run_game(&mut command, _lock.as_ref(), |_| {})
+            .map_err(|error| failed("run", program, error))
     }
 }
 

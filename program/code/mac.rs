@@ -327,36 +327,69 @@ pub fn keep_awake(pid: i32) -> Result<(), String> {
 /// Runs `then` on a thread of its own once the program `pid` closes. It
 /// fails for a program that has closed already.
 pub fn when_closed(pid: i32, then: impl FnOnce() + Send + 'static) -> io::Result<()> {
-    // SAFETY: kqueue takes no arguments. The result is checked before use.
-    let queue = unsafe { kqueue() };
-    if queue < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the number is a new file descriptor that nothing else owns.
-    let queue = unsafe { OwnedFd::from_raw_fd(queue) };
-    let watch = Event {
-        ident: pid as usize,
-        filter: EVFILT_PROC,
-        flags: EV_ADD | EV_ONESHOT,
-        fflags: NOTE_EXIT,
-        data: 0,
-        udata: ptr::null_mut(),
-    };
-    // SAFETY: one change, and no events to return.
-    let watched = unsafe {
-        kevent(
-            queue.as_raw_fd(),
-            &watch,
-            1,
-            ptr::null_mut(),
-            0,
-            ptr::null(),
-        )
-    };
-    if watched != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let watch = ExitWatch::new(pid)?;
     thread::spawn(move || {
+        while let Ok(false) = watch.wait(None) {}
+        then();
+    });
+    Ok(())
+}
+
+/// Hears, through kqueue, when a program closes.
+pub struct ExitWatch {
+    queue: OwnedFd,
+    pid: i32,
+}
+
+/// macOS's `struct timespec`.
+#[repr(C)]
+struct Timespec {
+    seconds: i64,
+    nanoseconds: i64,
+}
+
+const EV_ERROR: u16 = 0x4000;
+
+impl ExitWatch {
+    /// Starts watching the program `pid`. It fails for one that has closed
+    /// already, or if kqueue can't, as when this program has run out of
+    /// files.
+    pub fn new(pid: i32) -> io::Result<ExitWatch> {
+        // SAFETY: kqueue takes no arguments. The result is checked before use.
+        let queue = unsafe { kqueue() };
+        if queue < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the number is a new file descriptor that nothing else owns.
+        let queue = unsafe { OwnedFd::from_raw_fd(queue) };
+        let watch = Event {
+            ident: pid as usize,
+            filter: EVFILT_PROC,
+            flags: EV_ADD | EV_ONESHOT,
+            fflags: NOTE_EXIT,
+            data: 0,
+            udata: ptr::null_mut(),
+        };
+        // SAFETY: one change, and no events to return.
+        let watched = unsafe {
+            kevent(
+                queue.as_raw_fd(),
+                &watch,
+                1,
+                ptr::null_mut(),
+                0,
+                ptr::null(),
+            )
+        };
+        if watched != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(ExitWatch { queue, pid })
+    }
+
+    /// Waits up to `timeout`, or for as long as it takes, for the program to
+    /// close. Returns whether it has.
+    pub fn wait(&self, timeout: Option<Duration>) -> io::Result<bool> {
         let mut event = Event {
             ident: 0,
             filter: 0,
@@ -365,25 +398,28 @@ pub fn when_closed(pid: i32, then: impl FnOnce() + Send + 'static) -> io::Result
             data: 0,
             udata: ptr::null_mut(),
         };
-        loop {
-            // SAFETY: room for one event, and no changes.
-            let found = unsafe {
-                kevent(
-                    queue.as_raw_fd(),
-                    ptr::null(),
-                    0,
-                    &mut event,
-                    1,
-                    ptr::null(),
-                )
+        let time = timeout.map(|timeout| Timespec {
+            seconds: timeout.as_secs() as i64,
+            nanoseconds: timeout.subsec_nanos() as i64,
+        });
+        let time = time
+            .as_ref()
+            .map_or(ptr::null(), |time| ptr::from_ref(time).cast());
+        // SAFETY: room for one event, and no changes.
+        let found = unsafe { kevent(self.queue.as_raw_fd(), ptr::null(), 0, &mut event, 1, time) };
+        if found < 0 {
+            let error = io::Error::last_os_error();
+            return match error.kind() {
+                io::ErrorKind::Interrupted => Ok(false),
+                _ => Err(error),
             };
-            if found >= 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-                break;
-            }
         }
-        then();
-    });
-    Ok(())
+        Ok(found == 1
+            && event.ident == self.pid as usize
+            && event.filter == EVFILT_PROC
+            && event.flags & EV_ERROR == 0
+            && event.fflags & NOTE_EXIT != 0)
+    }
 }
 
 fn release_assertions(assertions: &[u32]) {
