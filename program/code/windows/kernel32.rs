@@ -1228,6 +1228,22 @@ pub mod handles {
             }
         }
 
+        /// Whether waits find it as ready as `other`. When a timer is due
+        /// next doesn't change that, so cancelling one doesn't.
+        fn ready_as(&self, other: &Signal) -> bool {
+            match (self, other) {
+                (
+                    Signal::Timer { set, manual, .. },
+                    Signal::Timer {
+                        set: was,
+                        manual: m,
+                        ..
+                    },
+                ) => set == was && manual == m,
+                _ => self == other,
+            }
+        }
+
         /// Sets a timer that's due by `now`, and returns when it went off
         /// if it wasn't set already.
         fn go_off(&mut self, now: Instant) -> Option<Instant> {
@@ -1282,6 +1298,19 @@ pub mod handles {
     /// One lock for every kernel object's signal, so waiting for all of
     /// several objects can take them all at once.
     static SIGNALS: Mutex<()> = Mutex::new(());
+
+    /// Holds every kernel object's signal until the guard drops, so no wait
+    /// can look at them. Tests use it to make a thread wake late.
+    pub fn hold() -> MutexGuard<'static, ()> {
+        lock(&SIGNALS)
+    }
+
+    /// Stops a timer going off again. One that went off stays set.
+    pub fn cancel_timer(signal: &mut Signal) {
+        if let Signal::Timer { due, .. } = signal {
+            *due = None;
+        }
+    }
 
     struct Waiter {
         wake: Condvar,
@@ -1494,7 +1523,7 @@ pub mod handles {
             let (now_owned, was_abandoned, changed) = waitable.with(locked, |signal| {
                 let before = signal.clone();
                 let (owned, abandoned) = signal.take(me);
-                (owned, abandoned, *signal != before)
+                (owned, abandoned, !signal.ready_as(&before))
             });
             // Taking a manual-reset event or timer leaves it as it was.
             if changed {
@@ -1571,11 +1600,24 @@ pub mod handles {
         /// job, and they'd queue for `SIGNALS`. They wake once it's
         /// unlocked, so they don't wake only to wait for it.
         pub fn change<R>(&self, work: impl FnOnce(&mut Signal) -> R) -> R {
-            let locked = lock(&SIGNALS);
+            self.change_held(lock(&SIGNALS), work)
+        }
+
+        /// Changes the signal like [`Waitable::change`], with every signal
+        /// already held by [`hold`].
+        pub fn change_held<R>(
+            &self,
+            locked: MutexGuard<'static, ()>,
+            work: impl FnOnce(&mut Signal) -> R,
+        ) -> R {
+            // A timer that's due went off then, whatever this does to it.
+            if let Some(time) = self.with(&locked, |signal| signal.go_off(Instant::now())) {
+                self.touch(&locked, time);
+            }
             let (result, changed) = self.with(&locked, |signal| {
                 let before = signal.clone();
                 let result = work(signal);
-                (result, *signal != before)
+                (result, !signal.ready_as(&before))
             });
             let now = Instant::now();
             if changed {
@@ -1601,6 +1643,12 @@ pub mod handles {
                 waiter.wake.notify_one();
             }
             result
+        }
+
+        /// How many threads wait for it.
+        pub fn waiting(&self) -> usize {
+            let locked = lock(&SIGNALS);
+            self.waiters(&locked, |waiters| waiters.len())
         }
 
         /// Looks at the signal without waking anyone.
@@ -2194,11 +2242,7 @@ unsafe extern "win64" fn CancelWaitableTimer(timer: usize) -> Bool {
     let Some(object) = handles::get_as::<SyncObject>(timer) else {
         return fail(ERROR_INVALID_HANDLE, FALSE);
     };
-    object.0.change(|signal| {
-        if let Signal::Timer { due, .. } = signal {
-            *due = None;
-        }
-    });
+    object.0.change(handles::cancel_timer);
     TRUE
 }
 

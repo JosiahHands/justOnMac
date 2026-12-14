@@ -84,6 +84,7 @@ functions! {
     ReleaseSemaphore(semaphore: Handle, add: i32, previous: *mut i32) -> i32;
     CreateWaitableTimerA(security: usize, manual: i32, name: *const u8) -> Handle;
     SetWaitableTimer(timer: Handle, due: *const i64, period: i32, routine: usize, argument: usize, resume: i32) -> i32;
+    CancelWaitableTimer(timer: Handle) -> i32;
     InitializeCriticalSection(section: *mut c_void) -> ();
     EnterCriticalSection(section: *mut c_void) -> ();
     LeaveCriticalSection(section: *mut c_void) -> ();
@@ -1084,36 +1085,67 @@ fn timers_due_at_the_timeout_end_the_wait() {
     CloseHandle(timer);
 }
 
-/// Holds every kernel object's signals from another thread from `after`
-/// until `until`, so a waiting thread wakes late, and then sets `event` if
-/// it's an event.
-fn hold_signals(event: Handle, after: Duration, until: Duration) -> thread::JoinHandle<()> {
+/// Holds the tests that hold every signal one at a time, as a hold would
+/// make the others' threads wake late too.
+fn one_hold_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    static HOLDS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    HOLDS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Waits until `count` threads wait for each object.
+fn once_waiting(waits: &[(Handle, usize)]) {
     let start = Instant::now();
+    for &(handle, count) in waits {
+        let object = handles::get(handle).unwrap();
+        while object.waitable().unwrap().waiting() < count {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "no wait for {handle:#x}"
+            );
+            thread::yield_now();
+        }
+    }
+}
+
+/// Once the `waits` started, holds every kernel object's signal for
+/// `time`, longer than they wait, so their threads wake late. Then it
+/// changes `object` with `work` before they look again.
+fn hold_then(
+    waits: Vec<(Handle, usize)>,
+    time: Duration,
+    object: Handle,
+    work: impl FnOnce(&mut handles::Signal) + Send + 'static,
+) -> thread::JoinHandle<()> {
     thread::spawn(move || {
-        thread::sleep(after);
-        let object = handles::get(event).unwrap();
-        object.waitable().unwrap().change(|signal| {
-            thread::sleep(until.saturating_sub(start.elapsed()));
-            if let handles::Signal::Event { set, .. } = signal {
-                *set = true;
-            }
-        });
+        once_waiting(&waits);
+        let held = handles::hold();
+        thread::sleep(time);
+        let object = handles::get(object).unwrap();
+        object.waitable().unwrap().change_held(held, work);
     })
+}
+
+fn set_event(signal: &mut handles::Signal) {
+    if let handles::Signal::Event { set, .. } = signal {
+        *set = true;
+    }
 }
 
 /// A thread that wakes after its wait for an event or a timer gave up gets
 /// the timer that went off in time, not an event set after.
 #[test]
 fn late_waits_only_take_what_was_signalled_in_time() {
+    let _one = one_hold_at_a_time();
     let event = CreateEventW(0, 0, 0, ptr::null());
     let timer = CreateWaitableTimerA(0, 0, ptr::null());
     let both = [event, timer];
-    // Due 50 ms from now, with a wait of 50 ms, but the waiting thread only
-    // looks again at 100 ms, once the event was set.
-    let due = -500_000i64;
+    let ms = Duration::from_millis;
+    // Due at 30 ms, in the 50 ms wait, which only looks again once the
+    // event was set, after it gave up.
+    let due = -300_000i64;
     for all in [0, 1] {
         assert_eq!(SetWaitableTimer(timer, &due, 0, 0, 0, 0), 1);
-        let hold = hold_signals(event, Duration::from_millis(20), Duration::from_millis(100));
+        let hold = hold_then(vec![(event, 1)], ms(100), event, set_event);
         let result = WaitForMultipleObjects(2, both.as_ptr(), all, 50);
         hold.join().unwrap();
         if all == 0 {
@@ -1124,14 +1156,9 @@ fn late_waits_only_take_what_was_signalled_in_time() {
         assert_eq!(WaitForSingleObject(event, 0), 0, "the event was still set");
     }
     // Set in time, the event counts with the timer.
-    let holder = CreateWaitableTimerA(0, 0, ptr::null());
     assert_eq!(SetEvent(event), 1);
     assert_eq!(SetWaitableTimer(timer, &due, 0, 0, 0, 0), 1);
-    let hold = hold_signals(
-        holder,
-        Duration::from_millis(20),
-        Duration::from_millis(100),
-    );
+    let hold = hold_then(vec![(event, 1)], ms(100), event, |_| {});
     assert_eq!(WaitForMultipleObjects(2, both.as_ptr(), 1, 50), 0);
     hold.join().unwrap();
     assert_eq!(
@@ -1139,24 +1166,9 @@ fn late_waits_only_take_what_was_signalled_in_time() {
         WAIT_TIMEOUT,
         "it took the event"
     );
-    for handle in [event, timer, holder] {
+    for handle in [event, timer] {
         CloseHandle(handle);
     }
-}
-
-/// Holds every kernel object's signals from another thread from `after`
-/// until `until`, through `object`, which it leaves as it was, so a waiting
-/// thread wakes late. Before letting go, the change looks at the waits for
-/// `object`, as any change does.
-fn hold_unchanged(object: Handle, after: Duration, until: Duration) -> thread::JoinHandle<()> {
-    let start = Instant::now();
-    thread::spawn(move || {
-        thread::sleep(after);
-        let object = handles::get(object).unwrap();
-        object.waitable().unwrap().change(|_| {
-            thread::sleep(until.saturating_sub(start.elapsed()));
-        });
-    })
 }
 
 /// A thread that wakes after its wait gave up still gets a manual-reset
@@ -1164,29 +1176,29 @@ fn hold_unchanged(object: Handle, after: Duration, until: Duration) -> thread::J
 /// didn't change it, or another thread taking it.
 #[test]
 fn late_waits_get_what_was_left_as_it_was() {
+    let _one = one_hold_at_a_time();
     let event = CreateEventW(0, 1, 1, ptr::null());
     let timer = CreateWaitableTimerA(0, 0, ptr::null());
     let both = [event, timer];
     let ms = Duration::from_millis;
-    let at = |ms: i64| -ms * 10_000;
-    assert_eq!(SetWaitableTimer(timer, &at(50), 0, 0, 0, 0), 1);
-    let hold = hold_unchanged(event, ms(20), ms(100));
+    let due = -300_000i64;
+    assert_eq!(SetWaitableTimer(timer, &due, 0, 0, 0, 0), 1);
+    let hold = hold_then(vec![(event, 1)], ms(100), event, |_| {});
     assert_eq!(
         WaitForMultipleObjects(2, both.as_ptr(), 1, 50),
         0,
         "after a change"
     );
     hold.join().unwrap();
-    // Another thread waits for the event and a timer due at 90 ms, and
-    // gets them as the hold ends, before this one looks again.
-    let other = CreateWaitableTimerA(0, 0, ptr::null());
-    assert_eq!(SetWaitableTimer(other, &at(90), 0, 0, 0, 0), 1);
-    assert_eq!(SetWaitableTimer(timer, &at(50), 0, 0, 0, 0), 1);
+    // Another thread waits for the event and `other`. Setting `other` as
+    // the hold ends lets it take both, before this one looks again.
+    let other = CreateEventW(0, 1, 0, ptr::null());
+    assert_eq!(SetWaitableTimer(timer, &due, 0, 0, 0, 0), 1);
     let taker = thread::spawn(move || {
         let pair = [event, other];
         WaitForMultipleObjects(2, pair.as_ptr(), 1, 1000)
     });
-    let hold = hold_unchanged(event, ms(20), ms(100));
+    let hold = hold_then(vec![(event, 2), (other, 1)], ms(100), other, set_event);
     assert_eq!(
         WaitForMultipleObjects(2, both.as_ptr(), 1, 50),
         0,
@@ -1203,26 +1215,61 @@ fn late_waits_get_what_was_left_as_it_was() {
 /// another thread saw it go off before the waiting thread looked again.
 #[test]
 fn late_waits_skip_timers_due_after_them() {
+    let _one = one_hold_at_a_time();
     let timer = CreateWaitableTimerA(0, 0, ptr::null());
     let never = CreateEventW(0, 1, 0, ptr::null());
-    // Due at 80 ms, after the 50 ms wait, which looks again at 100 ms.
-    let due = -800_000i64;
-    assert_eq!(SetWaitableTimer(timer, &due, 0, 0, 0, 0), 1);
-    // As the hold ends, this thread's wait sees the timer go off, but
-    // takes nothing without the event.
     let watcher = thread::spawn(move || {
         let pair = [timer, never];
         WaitForMultipleObjects(2, pair.as_ptr(), 1, 300)
     });
-    let ms = Duration::from_millis;
-    let hold = hold_unchanged(never, ms(20), ms(100));
+    let holder = thread::spawn(move || {
+        once_waiting(&[(timer, 2), (never, 1)]);
+        // Due 60 ms after both waits started, after the 50 ms one gives up.
+        assert_eq!(SetWaitableTimer(timer, &-600_000, 0, 0, 0, 0), 1);
+        let held = handles::hold();
+        thread::sleep(Duration::from_millis(100));
+        // As the hold ends, the watcher's wait sees the timer go off, but
+        // takes nothing without the event.
+        let object = handles::get(never).unwrap();
+        object.waitable().unwrap().change_held(held, |_| {});
+    });
     assert_eq!(WaitForSingleObject(timer, 50), WAIT_TIMEOUT);
-    hold.join().unwrap();
+    holder.join().unwrap();
     assert_eq!(watcher.join().unwrap(), WAIT_TIMEOUT);
     assert_eq!(WaitForSingleObject(timer, 0), 0, "it's still set");
     for handle in [timer, never] {
         CloseHandle(handle);
     }
+}
+
+/// Cancelling a timer that went off leaves it set, as it has been since it
+/// went off, so a wait that wakes late still gets it.
+#[test]
+fn cancelled_timers_stay_set() {
+    let _one = one_hold_at_a_time();
+    let timer = CreateWaitableTimerA(0, 0, ptr::null());
+    let holder = thread::spawn(move || {
+        once_waiting(&[(timer, 1)]);
+        // Due at 20 ms, in the wait, and again each second.
+        assert_eq!(SetWaitableTimer(timer, &-200_000, 1000, 0, 0, 0), 1);
+        let held = handles::hold();
+        thread::sleep(Duration::from_millis(100));
+        // Cancelled before the wait looks again, as CancelWaitableTimer does.
+        let object = handles::get(timer).unwrap();
+        object
+            .waitable()
+            .unwrap()
+            .change_held(held, handles::cancel_timer);
+    });
+    assert_eq!(WaitForSingleObject(timer, 50), 0, "the late wait got it");
+    holder.join().unwrap();
+    // Cancelled after it was due, before anything saw it go off.
+    assert_eq!(SetWaitableTimer(timer, &-100_000, 0, 0, 0, 0), 1);
+    thread::sleep(Duration::from_millis(30));
+    assert_eq!(CancelWaitableTimer(timer), 1);
+    assert_eq!(WaitForSingleObject(timer, 0), 0, "it went off");
+    assert_eq!(WaitForSingleObject(timer, 0), WAIT_TIMEOUT, "and was taken");
+    CloseHandle(timer);
 }
 
 /// Available memory counts free pages, which include the speculative ones,
