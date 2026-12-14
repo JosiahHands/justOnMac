@@ -11550,8 +11550,8 @@ struct Worker {
     /// How many calls a game thread asleep in `wait_for` wants run, or
     /// u64::MAX, so the thread can wake it as soon as they have.
     wanted: AtomicU64,
-    /// Calls recorded up to the last Present.
-    last_frame: AtomicU64,
+    /// Calls recorded up to each of the last Presents, oldest first.
+    frames: Mutex<VecDeque<u64>>,
 }
 
 #[derive(Default)]
@@ -11585,7 +11585,7 @@ impl Worker {
             queued: AtomicU64::new(0),
             ran: AtomicU64::new(0),
             wanted: AtomicU64::new(u64::MAX),
-            last_frame: AtomicU64::new(0),
+            frames: Mutex::default(),
         });
         let serving = worker.clone();
         let started = std::thread::Builder::new()
@@ -11736,10 +11736,22 @@ impl Worker {
     /// At a Present: lets the thread fall at most a frame behind, so the
     /// game can't run ahead of what's shown.
     /// Returns how long it waited.
-    fn end_frame(&self) -> Duration {
-        let previous = self.last_frame.swap(self.queued.load(Acquire), AcqRel);
+    /// Lets the game run up to `ahead` frames in front of the thread, and
+    /// returns how long it waited.
+    fn end_frame(&self, ahead: usize) -> Duration {
+        let oldest = {
+            let mut frames = lock(&self.frames);
+            frames.push_back(self.queued.load(Acquire));
+            let mut oldest = None;
+            while frames.len() > ahead {
+                oldest = frames.pop_front();
+            }
+            oldest
+        };
         let start = Instant::now();
-        self.wait_for(previous);
+        if let Some(oldest) = oldest {
+            self.wait_for(oldest);
+        }
         start.elapsed()
     }
 }
@@ -14049,11 +14061,16 @@ unsafe extern "win64" fn swap_chain_present(this: *mut SwapChain, sync: u32, fla
         frame_done(&shown, start, behind_ns);
     });
     if let Some(worker) = &context.worker {
-        let behind = worker.end_frame();
+        // One frame is often slow on its own, and a second in the queue
+        // takes it up, as long as the game allows that latency.
+        let behind = worker.end_frame(latency.clamp(1, FRAMES_AHEAD) as usize);
         chain.behind_ns.store(behind.as_nanos() as u64, Relaxed);
     }
     S_OK
 }
+
+/// The most frames the game can record ahead of the encoding thread.
+const FRAMES_AHEAD: u32 = 2;
 
 /// The swap chain whose frames the counts and the frame log follow, so a
 /// second one doesn't mix its frames in. 0 until one presents.
