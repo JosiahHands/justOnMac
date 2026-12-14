@@ -604,6 +604,53 @@ unsafe fn error_text(error: Id) -> String {
     crate::objc::error_text(error)
 }
 
+/// A quick hasher for keys made of our own hashes and small numbers, which
+/// need no defence against chosen collisions.
+#[derive(Default)]
+struct QuickHasher(u64);
+
+impl QuickHasher {
+    fn mix(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl Hasher for QuickHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        let (words, rest) = bytes.as_chunks::<8>();
+        for word in words {
+            self.mix(u64::from_le_bytes(*word));
+        }
+        if !rest.is_empty() {
+            let mut last = [0u8; 8];
+            last[..rest.len()].copy_from_slice(rest);
+            self.mix(u64::from_le_bytes(last));
+        }
+    }
+
+    fn write_u8(&mut self, value: u8) {
+        self.mix(value as u64);
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.mix(value as u64);
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.mix(value);
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.mix(value as u64);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type QuickMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<QuickHasher>>;
+
 fn hash_of(value: impl Hash) -> u64 {
     let mut hasher = DefaultHasher::new();
     value.hash(&mut hasher);
@@ -680,6 +727,34 @@ thread_local! {
     /// On an encoding thread, its worker's address, as it can't wait for
     /// itself. 0 on other threads.
     static ENCODER_THREAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// On an encoding thread, the references its calls unbound in this
+    /// batch, for the game's threads to let go of: see [`bury`].
+    static GRAVES: std::cell::RefCell<Vec<Grave>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A reference of ours, of any type, waiting to be let go of.
+struct Grave(NonNull<Header>);
+
+// SAFETY: as for `Ref`.
+unsafe impl Send for Grave {}
+
+impl Drop for Grave {
+    fn drop(&mut self) {
+        // The same as dropping the `Ref` it was, which only needs the header.
+        drop(Ref::<Header>(self.0));
+    }
+}
+
+/// Lets go of a reference the bindings no longer hold. On an encoding
+/// thread it waits for the game's threads, as letting go there costs that
+/// thread a lot: the game's thread added the reference just before, and
+/// the count moves between the cores. They let go at Present and Flush.
+fn bury<T>(reference: Ref<T>) {
+    if ENCODER_THREAD.get() == 0 {
+        return drop(reference);
+    }
+    let reference = ManuallyDrop::new(reference);
+    GRAVES.with_borrow_mut(|graves| graves.push(Grave(reference.0.cast())));
 }
 
 /// Runs `work`, counting its time as waiting for a compile.
@@ -1008,25 +1083,47 @@ impl Drop for Unknown {
     }
 }
 
-/// The game's objects that a context's encoding thread let go of, to
-/// release on the game's thread. This can free any of our objects, the
-/// context too, so it comes last in a call.
+/// The game's objects that a context's encoding thread let go of, and our
+/// references it unbound, to release on the game's thread. This can free
+/// any of our objects, the context too, so it comes last in a call.
 fn release_game_objects(context: &Context) {
     let Some(worker) = &context.worker else {
         return;
     };
-    let objects = take_game_releases(worker);
-    for object in objects {
-        unsafe { release_unknown(object as *mut c_void) };
+    take_game_releases(worker).let_go();
+}
+
+/// What an encoding thread left for the game's threads to let go of.
+#[derive(Default)]
+struct Released {
+    objects: Vec<usize>,
+    graves: Vec<Grave>,
+}
+
+impl Released {
+    fn let_go(self) {
+        drop(self.graves);
+        for object in self.objects {
+            unsafe { release_unknown(object as *mut c_void) };
+        }
     }
 }
 
-fn take_game_releases(worker: &Worker) -> Vec<usize> {
+fn take_game_releases(worker: &Worker) -> Released {
     if ENCODER_THREAD.get() != 0 || !worker.releases_waiting.swap(false, Acquire) {
-        return Vec::new();
+        return Released::default();
     }
-    std::mem::take(&mut *lock(&worker.game_releases))
+    Released {
+        objects: std::mem::take(&mut *lock(&worker.game_releases)),
+        // Drained, so the thread keeps the list's memory.
+        graves: lock(&worker.graves).drain(..).collect(),
+    }
 }
+
+/// How many unbound references an encoding thread keeps for the game's
+/// threads before it lets go of them itself, for games that rarely call
+/// Present or Flush.
+const MAX_GRAVES: usize = 1 << 16;
 
 /// The start of every COM object here.
 #[repr(C)]
@@ -4236,6 +4333,9 @@ unsafe fn unbind_all(device: Ref<Device>) {
             false => (None, Some(device)),
         };
         context.run_once(move |imm| {
+            // Before the device, which they may hold. The game's thread may
+            // look for the thread's graves before this batch hands them over.
+            drop(GRAVES.with_borrow_mut(std::mem::take));
             let state = std::mem::take(&mut imm.st);
             let occlusion = imm.ex.as_mut().and_then(|ex| {
                 autoreleasepool(|| ex.flush());
@@ -4250,11 +4350,9 @@ unsafe fn unbind_all(device: Ref<Device>) {
         drop(context);
         worker.catch_up();
         // Here, on the game's thread, as is the device's teardown.
-        let objects = take_game_releases(&worker);
+        let released = take_game_releases(&worker);
         drop(worker);
-        for object in objects {
-            release_unknown(object as *mut c_void);
-        }
+        released.let_go();
         drop(here);
         return;
     }
@@ -7373,6 +7471,15 @@ struct Exec {
     bound: Box<Bound>,
     /// With the count of [`OVERRIDES`] when it was made.
     last_pipe: Option<(PipeKey, Arc<Pipe>, u32)>,
+    /// The pipelines this context has drawn with, so a draw finds one
+    /// without locking the device's, while [`OVERRIDES`] stays at the count
+    /// with them.
+    pipes: QuickMap<PipeKey, Arc<Pipe>>,
+    pipes_made: u32,
+    /// The depth states for passes without a depth buffer, and for draws
+    /// with none set, for each kind of read-only depth view, or 0 if not
+    /// looked up yet. The device keeps them.
+    fixed_depth: [[usize; 4]; 2],
     occlusion: Option<Ref<Query>>,
     frames: VecDeque<u64>,
     /// Shared memory the GPU copies the game's data from.
@@ -7628,6 +7735,51 @@ fn pass_views(state: &State) -> PassViews {
     views
 }
 
+/// What [`clear_groups`] needs of a clear waiting for a pass.
+pub struct ClearSpot {
+    /// The target's width, height, samples and layers.
+    pub size: [u32; 4],
+    pub texture: usize,
+    /// Bytes a pixel for a color target, or None for depth and stencil.
+    pub bytes: Option<u32>,
+}
+
+/// The most bytes a pixel that clears put together in one pass may have
+/// in all, well within what Apple's GPUs keep in tile memory.
+const CLEAR_PASS_BYTES: u32 = 32;
+
+/// Which clears waiting for a pass can share one, as indices into `spots`,
+/// in order: a pass costs the encoding thread more than its clears. Clears
+/// share one when their targets are alike in size, samples and layers, no
+/// texture is in it twice, it has room in its color slots and tile memory
+/// for their colors, and at most one is of depth and stencil. Multisampled
+/// targets are cleared alone.
+pub fn clear_groups(spots: &[ClearSpot]) -> Vec<Vec<usize>> {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (i, spot) in spots.iter().enumerate() {
+        let fits = |group: &Vec<usize>| {
+            let first = &spots[group[0]];
+            let colors = group.iter().filter_map(|&j| spots[j].bytes);
+            let room = match spot.bytes {
+                Some(bytes) => {
+                    colors.clone().count() < RT_SLOTS
+                        && colors.sum::<u32>() + bytes <= CLEAR_PASS_BYTES
+                }
+                None => group.iter().all(|&j| spots[j].bytes.is_some()),
+            };
+            spot.size == first.size
+                && spot.size[2] <= 1
+                && room
+                && group.iter().all(|&j| spots[j].texture != spot.texture)
+        };
+        match groups.iter_mut().find(|group| fits(group)) {
+            Some(group) => group.push(i),
+            None => groups.push(vec![i]),
+        }
+    }
+    groups
+}
+
 /// The targets and size of the pass a draw goes into.
 fn pass_key(state: &State) -> PassKey {
     let mut key = PassKey {
@@ -7699,6 +7851,39 @@ fn topology_class(state: &State, mode: u8, vs: &Compiled) -> u8 {
     }
 }
 
+/// Whether a draw is sure to draw nothing, so it needn't start a pass:
+/// one of no vertices or instances, of indices with no index buffer, or
+/// into an empty viewport or scissor rectangle.
+fn draws_nothing(state: &State, draw: Draw) -> bool {
+    let indexed = match draw {
+        Draw::Plain {
+            count, instances, ..
+        }
+        | Draw::Indexed {
+            count, instances, ..
+        } if count == 0 || instances == 0 => return true,
+        Draw::Plain { .. } => false,
+        Draw::Indexed { .. } => true,
+        Draw::Indirect { indexed, .. } => indexed,
+    };
+    if indexed && state.ib.as_ref().and_then(|ib| ib.buffer()).is_none() {
+        return true;
+    }
+    if state
+        .viewports
+        .first()
+        .is_some_and(|v| v.Width <= 0.0 || v.Height <= 0.0)
+    {
+        return true;
+    }
+    let scissor = state
+        .raster
+        .as_ref()
+        .is_some_and(|r| r.raster().ScissorEnable != 0);
+    let r = state.scissors.first().copied().unwrap_or_default();
+    scissor && (r.right <= r.left || r.bottom <= r.top)
+}
+
 fn primitive(topology: u32) -> Option<u64> {
     match topology {
         1 => Some(0),
@@ -7751,6 +7936,9 @@ impl Exec {
             clears: Vec::new(),
             bound: Box::default(),
             last_pipe: None,
+            pipes: QuickMap::default(),
+            pipes_made: 0,
+            fixed_depth: [[0; 4]; 2],
             occlusion: None,
             frames: VecDeque::new(),
             uploads: Ring::new(MTL_RESOURCE_SHARED),
@@ -8091,18 +8279,39 @@ impl Exec {
             // the clear was asked in, so an upload waits for it.
             self.mark(&clear.view.resource);
             self.wrote(&clear.view.resource);
+        }
+        let spots: Vec<ClearSpot> = clears
+            .iter()
+            .map(|c| ClearSpot {
+                size: [
+                    c.target.width,
+                    c.target.height,
+                    c.target.samples,
+                    c.target.layers,
+                ],
+                texture: c.target.texture,
+                bytes: c.color.map(|_| fmt_bytes_of_pixel(c.target.pixel) as u32),
+            })
+            .collect();
+        // Each clear is of its own target, so they can run in any order.
+        for group in clear_groups(&spots) {
+            let first = &clears[group[0]].target;
             let mut key = PassKey {
                 colors: [None; RT_SLOTS],
                 depth: None,
-                width: clear.target.width,
-                height: clear.target.height,
+                width: first.width,
+                height: first.height,
             };
-            if clear.color.is_some() {
-                key.colors[0] = Some(clear.target);
-            } else {
-                key.depth = Some(clear.target);
+            let mut colors = key.colors.iter_mut();
+            for &i in &group {
+                let clear = &clears[i];
+                match clear.color {
+                    Some(_) => *colors.next().unwrap() = Some(clear.target),
+                    None => key.depth = Some(clear.target),
+                }
             }
-            self.begin_pass(key, std::slice::from_ref(clear));
+            // It finds each attachment's clear by its target.
+            self.begin_pass(key, &clears);
             self.end_encoder();
         }
     }
@@ -8608,6 +8817,15 @@ impl Exec {
         {
             return Some(pipe.clone());
         }
+        if self.pipes_made != overrides {
+            self.pipes.clear();
+            self.pipes_made = overrides;
+        }
+        if let Some(pipe) = self.pipes.get(&key) {
+            let pipe = pipe.clone();
+            self.last_pipe = Some((key, pipe.clone(), overrides));
+            return Some(pipe);
+        }
         let slot = self.gpu.pipe_slot(&key);
         // Only the thread that tried counts a failure.
         let mut tried = false;
@@ -8636,6 +8854,7 @@ impl Exec {
             }
             return None;
         };
+        self.pipes.insert(key.clone(), pipe.clone());
         self.last_pipe = Some((key, pipe.clone(), overrides));
         Some(pipe)
     }
@@ -8653,8 +8872,15 @@ impl Exec {
         let read_only = state.dsv.as_ref().map_or(0, |d| d.read_only);
         // Without a depth buffer, Direct3D tests neither depth nor stencil.
         // Metal doesn't promise that, and Apple's GPUs may still test depth.
+        let mut fixed = |which: usize, desc: &DepthStencilDesc| {
+            let cached = &mut self.fixed_depth[which][read_only as usize & 3];
+            if *cached == 0 {
+                *cached = self.gpu.depth_state(desc, read_only) as usize;
+            }
+            *cached as Id
+        };
         let depth_state = match (has_depth, &state.depth) {
-            (false, _) => self.gpu.depth_state(&NO_DEPTH, read_only),
+            (false, _) => fixed(0, &NO_DEPTH),
             (true, Some(depth)) => {
                 let cached = &depth.metal_depth[read_only as usize & 3];
                 match cached.load(Relaxed) {
@@ -8666,7 +8892,7 @@ impl Exec {
                     made => made as Id,
                 }
             }
-            (true, None) => self.gpu.depth_state(&DEFAULT_DEPTH, read_only),
+            (true, None) => fixed(1, &DEFAULT_DEPTH),
         };
         if self.bound.depth != depth_state as usize {
             self.bound.depth = depth_state as usize;
@@ -8812,6 +9038,9 @@ impl Exec {
             }
             return;
         };
+        if draws_nothing(state, draw) {
+            return;
+        }
         let encoder = self.render(state);
         if encoder.is_null() {
             return;
@@ -11784,15 +12013,30 @@ impl Deref for Bindings<'_> {
     }
 }
 
+/// A value on cache lines of its own, so writes to it don't slow another
+/// thread's use of what would be next to it. Apple's lines are 128 bytes.
+#[repr(align(128))]
+#[derive(Default)]
+struct Padded<T>(T);
+
+impl<T> Deref for Padded<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 struct Worker {
-    queue: Mutex<Queue>,
+    /// The game's threads write this and `queued` for each call, and the
+    /// encoding thread writes `ran`, so each has its own lines.
+    queue: Padded<Mutex<Queue>>,
     /// Wakes the thread when calls come.
     work: Condvar,
     /// Wakes game threads waiting for it to catch up.
     caught_up: Condvar,
     /// Calls recorded, and calls run.
-    queued: AtomicU64,
-    ran: AtomicU64,
+    queued: Padded<AtomicU64>,
+    ran: Padded<AtomicU64>,
     /// How many calls a game thread asleep in `wait_for` wants run, or
     /// u64::MAX, so the thread can wake it as soon as they have.
     wanted: AtomicU64,
@@ -11806,6 +12050,8 @@ struct Worker {
     /// The game's objects it let go of, which the game's threads release.
     game_releases: Mutex<Vec<usize>>,
     releases_waiting: AtomicBool,
+    /// References the thread unbound, for the game's threads to let go of.
+    graves: Mutex<Vec<Grave>>,
 }
 
 #[derive(Default)]
@@ -11836,17 +12082,18 @@ static FRAME_IDLE_NS: AtomicU64 = AtomicU64::new(0);
 impl Worker {
     fn start(imm: Arc<Mutex<Imm>>) -> Option<Arc<Worker>> {
         let worker = Arc::new(Worker {
-            queue: Mutex::default(),
+            queue: Padded::default(),
             work: Condvar::new(),
             caught_up: Condvar::new(),
-            queued: AtomicU64::new(0),
-            ran: AtomicU64::new(0),
+            queued: Padded::default(),
+            ran: Padded::default(),
             wanted: AtomicU64::new(u64::MAX),
             frames: Mutex::default(),
             shown: Mutex::default(),
             flush_at: AtomicU64::new(0),
             game_releases: Mutex::default(),
             releases_waiting: AtomicBool::new(false),
+            graves: Mutex::default(),
         });
         let serving = worker.clone();
         let started = std::thread::Builder::new()
@@ -11943,6 +12190,7 @@ impl Worker {
                     });
                 });
             }
+            self.send_graves();
             // `flush_after` stores `flush_at` and then reads `ran`, so one of
             // the two sees the other. A flush asked for while the calls ran
             // may have been missed until here.
@@ -11952,6 +12200,26 @@ impl Worker {
             }
             self.wake_waiters();
         }
+    }
+
+    /// Hands the references this batch of calls unbound to the game's
+    /// threads.
+    fn send_graves(&self) {
+        let full = GRAVES.with_borrow_mut(|graves| {
+            if graves.is_empty() {
+                return None;
+            }
+            let mut all = lock(&self.graves);
+            if all.len() >= MAX_GRAVES {
+                return Some(std::mem::take(graves));
+            }
+            all.append(graves);
+            drop(all);
+            self.releases_waiting.store(true, Release);
+            None
+        });
+        // Outside the borrow, as letting go may free objects.
+        drop(full);
     }
 
     /// Sends the work to the GPU if `flush_after` asked for it by call `ran`.
@@ -12316,11 +12584,14 @@ impl Context {
 
     /// Like `set_unless`, with what's set in `data`. The encoding thread
     /// moves it in with `take`, rather than copying it with `copy`, so it
-    /// doesn't change the reference counts the game's threads share.
+    /// doesn't change the reference counts the game's threads share. With
+    /// an encoding thread, `prepare` first changes `data` as the game's
+    /// copy of the bindings says, so `take` can do less.
     fn set_moving<D: Send + Sync + 'static>(
         &self,
         same: impl FnOnce(&State) -> bool,
-        data: D,
+        mut data: D,
+        prepare: impl FnOnce(&State, &mut D),
         copy: impl Fn(&mut State, &D) + Send + Sync + 'static,
         take: impl FnOnce(&mut State, D) + Send + 'static,
     ) {
@@ -12331,6 +12602,7 @@ impl Context {
         if same(&shadow) {
             return;
         }
+        prepare(&shadow, &mut data);
         copy(&mut shadow, &data);
         self.run_once(move |imm| take(&mut imm.st, data));
     }
@@ -12450,19 +12722,30 @@ unsafe fn set_list<T: 'static>(
     keep: fn(&State, &Ref<T>) -> bool,
 ) {
     let put = move |st: &mut State, i: usize, item: Option<Ref<T>>| {
-        let item = item.filter(|item| keep(st, item));
-        if let Some(slot) = slots(st).get_mut(start as usize + i) {
-            *slot = item;
+        if let Some(slot) = slots(st).get_mut(start as usize + i)
+            && let Some(old) = std::mem::replace(slot, item)
+        {
+            bury(old);
+        }
+    };
+    // The game's thread drops what `keep` doesn't, so the encoding thread,
+    // whose bindings are the same by then, needn't look again.
+    let prepare = move |st: &State, list: &mut Few<Option<Ref<T>>>| {
+        for item in list.iter_mut() {
+            if item.as_ref().is_some_and(|item| !keep(st, item)) {
+                *item = None;
+            }
         }
     };
     let copy = move |st: &mut State, list: &Few<Option<Ref<T>>>| {
         for (i, item) in list.iter().enumerate() {
-            put(st, i, item.clone());
+            let item = item.clone().filter(|item| keep(st, item));
+            put(st, i, item);
         }
     };
     let take =
         move |st: &mut State, list: Few<Option<Ref<T>>>| list.each(|i, item| put(st, i, item));
-    context.set_moving(same, list, copy, take);
+    context.set_moving(same, list, prepare, copy, take);
 }
 
 fn cbs<const S: usize>(st: &mut State) -> &mut [Option<Ref<Resource>>] {
@@ -12486,6 +12769,15 @@ impl<T, const N: usize> Deref for Few<T, N> {
     fn deref(&self) -> &[T] {
         match self {
             Few::Inline(count, items) => &items[..*count],
+            Few::Heap(items) => items,
+        }
+    }
+}
+
+impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        match self {
+            Few::Inline(count, items) => &mut items[..*count],
             Few::Heap(items) => items,
         }
     }
@@ -13244,8 +13536,10 @@ unsafe extern "win64" fn ctx_ia_set_vertex_buffers(
         offset: number(offsets, i),
     });
     let put = move |st: &mut State, i: usize, vb: VertexBuffer| {
-        if let Some(slot) = st.vbs.get_mut(start as usize + i) {
-            *slot = vb;
+        if let Some(slot) = st.vbs.get_mut(start as usize + i)
+            && let Some(old) = std::mem::replace(slot, vb).buffer
+        {
+            bury(old);
         }
     };
     let copy = move |st: &mut State, buffers: &Few<VertexBuffer, 4>| {
@@ -13255,7 +13549,7 @@ unsafe extern "win64" fn ctx_ia_set_vertex_buffers(
     };
     let take =
         move |st: &mut State, buffers: Few<VertexBuffer, 4>| buffers.each(|i, vb| put(st, i, vb));
-    (*this).set_moving(same, buffers, copy, take);
+    (*this).set_moving(same, buffers, |_, _| {}, copy, take);
 }
 
 unsafe extern "win64" fn ctx_ia_set_index_buffer(
@@ -14536,11 +14830,11 @@ unsafe extern "win64" fn swap_chain_present(this: *mut SwapChain, sync: u32, fla
     // Kept past the Present, which may let go of the swap chain's device.
     let context = (*this).device.context().clone();
     let result = present(this, sync, flags, called);
-    let objects = context.worker.as_ref().map(|w| take_game_releases(w));
+    let released = context.worker.as_ref().map(|w| take_game_releases(w));
     drop(context);
     // Last, as this can free any of our objects.
-    for object in objects.into_iter().flatten() {
-        release_unknown(object as *mut c_void);
+    if let Some(released) = released {
+        released.let_go();
     }
     result
 }

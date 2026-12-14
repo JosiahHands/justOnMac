@@ -82,6 +82,7 @@ const CTX_DRAW_INDEXED_INSTANCED_INDIRECT: usize = 39;
 const CTX_MAP: usize = 14;
 const CTX_UNMAP: usize = 15;
 const CTX_PS_SET_CONSTANT_BUFFERS: usize = 16;
+const CTX_VS_SET_CONSTANT_BUFFERS: usize = 7;
 const CTX_IA_SET_INPUT_LAYOUT: usize = 17;
 const CTX_IA_SET_VERTEX_BUFFERS: usize = 18;
 const CTX_IA_SET_INDEX_BUFFER: usize = 19;
@@ -4018,6 +4019,98 @@ fn draws_read_textures_cleared_while_another_pass_is_open() {
     }
 }
 
+fn spot(width: u32, samples: u32, texture: usize, bytes: Option<u32>) -> ClearSpot {
+    ClearSpot {
+        size: [width, width, samples, 1],
+        texture,
+        bytes,
+    }
+}
+
+#[test]
+fn clears_of_alike_targets_share_a_pass() {
+    let color = |texture| spot(8, 1, texture, Some(4));
+    let depth = |texture| spot(8, 1, texture, None);
+    assert_eq!(
+        clear_groups(&[color(1), color(2), depth(3), color(4)]),
+        [vec![0, 1, 2, 3]]
+    );
+    // A pass has one depth target.
+    assert_eq!(clear_groups(&[depth(1), depth(2)]), [vec![0], vec![1]]);
+    // Its targets are alike in size and layers.
+    let mut layered = color(3);
+    layered.size[3] = 6;
+    assert_eq!(
+        clear_groups(&[color(1), spot(4, 1, 2, Some(4)), layered, color(4)]),
+        [vec![0, 3], vec![1], vec![2]]
+    );
+    // Metal can't attach a texture twice, as two of its mips or slices.
+    assert_eq!(clear_groups(&[color(1), color(1)]), [vec![0], vec![1]]);
+    // Eight color slots, and what fits in tile memory.
+    let many: Vec<_> = (0..9).map(|i| spot(8, 1, i, Some(1))).collect();
+    assert_eq!(clear_groups(&many), [(0..8).collect::<Vec<_>>(), vec![8]]);
+    let wide: Vec<_> = (0..5).map(|i| spot(8, 1, i, Some(8))).collect();
+    assert_eq!(clear_groups(&wide), [vec![0, 1, 2, 3], vec![4]]);
+    // Multisampled targets are cleared alone.
+    assert_eq!(
+        clear_groups(&[spot(8, 4, 1, Some(4)), spot(8, 4, 2, Some(4))]),
+        [vec![0], vec![1]]
+    );
+}
+
+#[test]
+fn clears_that_share_a_pass_each_clear_their_target() {
+    let gfx = Gfx::new();
+    unsafe {
+        let colors = [
+            [1.0f32, 0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0, 1.0],
+        ];
+        let targets: Vec<(P, P)> = (0..3).map(|_| gfx.target(8, 8, RGBA8)).collect();
+        let (small, small_rtv) = gfx.target(4, 4, RGBA8);
+        let depth = gfx.texture(
+            tex_desc(8, 8, D32_FLOAT, BIND_DEPTH_STENCIL, USAGE_DEFAULT, 0),
+            &[],
+        );
+        let mut dsv = null_mut();
+        assert_eq!(
+            call!(gfx.device, DEV_CREATE_DSV, depth => P, null::<c_void>() => *const c_void, &mut dsv => *mut P; i32),
+            0
+        );
+        for ((_, rtv), color) in targets.iter().zip(&colors) {
+            call!(gfx.context, CTX_CLEAR_RENDER_TARGET_VIEW, *rtv => P, color => *const [f32; 4]; ());
+        }
+        let white = [1.0f32; 4];
+        call!(gfx.context, CTX_CLEAR_RENDER_TARGET_VIEW, small_rtv => P, &white => *const [f32; 4]; ());
+        call!(gfx.context, CTX_CLEAR_DEPTH_STENCIL_VIEW, dsv => P, 1u32 => u32, 0.25f32 => f32, 0u8 => u8; ());
+        // A draw of nothing, which starts no pass, and leaves them waiting.
+        let objects = gfx.geometry(gfx.context, &quad(-1.0, 1.0, 1.0, -1.0, 0.5, white));
+        let ps = gfx.shader(DEV_CREATE_PIXEL_SHADER, &color_shader());
+        call!(gfx.context, CTX_PS_SET_SHADER, ps => P, null::<P>() => *const P, 0u32 => u32; ());
+        call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &targets[0].1 => *const P, null_mut::<c_void>() => P; ());
+        gfx.viewport(gfx.context, 8, 8);
+        call!(gfx.context, CTX_DRAW, 0u32 => u32, 0u32 => u32; ());
+        for ((texture, _), color) in targets.iter().zip(&colors) {
+            let pixels = gfx.read(*texture, 8, 8, RGBA8, 4);
+            let want = color.map(|c| (c * 255.0) as u8);
+            assert_eq!(pixel(&pixels, 8, 4, 4), want);
+        }
+        let pixels = gfx.read(small, 4, 4, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 4, 2, 2), [255; 4]);
+        let pixels = gfx.read(depth, 8, 8, D32_FLOAT, 4);
+        let value = f32::from_le_bytes([pixels[0], pixels[1], pixels[2], pixels[3]]);
+        assert_eq!(value, 0.25);
+        for object in objects
+            .into_iter()
+            .chain([ps, dsv, depth, small_rtv, small])
+            .chain(targets.iter().flat_map(|&(t, v)| [v, t]))
+        {
+            release(object);
+        }
+    }
+}
+
 #[test]
 fn clears_wait_for_a_pass_that_draws_into_them() {
     let gfx = Gfx::new();
@@ -4913,5 +5006,144 @@ fn resource_min_lods_are_kept_but_dont_change_sampling() {
         for object in objects.into_iter().chain([srv, view, texture, image]) {
             release(object);
         }
+    }
+}
+
+/// Not a test: how long draws take, shaped like Just Cause 3's frames.
+/// cargo test --release --test d3d11 bench_draws -- --ignored --nocapture
+#[test]
+#[ignore]
+fn bench_draws() {
+    let gfx = Gfx::new();
+    unsafe {
+        let vs_code = format!(
+            "vertex vs_bench\nPOSITION 0 0\nCOLOR 0 1\ncb 0 64\ncb 1 64\n---\n{COMMON}\
+             struct In {{ float4 position [[attribute(0)]]; float4 color [[attribute(1)]]; }};\n\
+             vertex Out vs_bench(In input [[stage_in]], constant float4* a [[buffer(0)]], constant float4* b [[buffer(1)]]) {{ Out o; o.position = input.position + a[0] * 0.0 + b[1] * 0.0; o.color = input.color; return o; }}\n"
+        )
+        .into_bytes();
+        let ps_code = |tag: u32| {
+            format!(
+                "pixel ps_bench{tag}\ncb 0 16\n---\n{COMMON}\
+                 fragment float4 ps_bench{tag}(Out input [[stage_in]], constant float4& c [[buffer(0)]], texture2d<float> t0 [[texture(0)]], texture2d<float> t1 [[texture(1)]], texture2d<float> t2 [[texture(2)]], sampler s [[sampler(0)]]) {{\n\
+                 return c * {tag}.0 + t0.sample(s, input.color.xy) + t1.sample(s, input.color.xy) + t2.sample(s, input.color.xy); }}\n"
+            )
+            .into_bytes()
+        };
+        let targets: Vec<(P, P)> = (0..10).map(|_| gfx.target(64, 64, RGBA8)).collect();
+        let objects = gfx.geometry_with(
+            gfx.context,
+            &quad(-1.0, 1.0, 1.0, -1.0, 0.5, [0.5; 4]),
+            &vs_code,
+        );
+        let vbs: Vec<P> = (0..64)
+            .map(|i| {
+                let v = quad(-1.0, 1.0, 1.0 - i as f32 * 0.01, -1.0, 0.5, [0.5; 4]);
+                gfx.buffer(bytes_of(&v), BIND_VERTEX_BUFFER, USAGE_DEFAULT, 0)
+            })
+            .collect();
+        let indices: Vec<u16> = (0..6).collect();
+        let ib = gfx.buffer(bytes_of(&indices), BIND_INDEX_BUFFER, USAGE_DEFAULT, 0);
+        call!(gfx.context, CTX_IA_SET_INDEX_BUFFER, ib => P, R16_UINT => u32, 0u32 => u32; ());
+        let textures: Vec<(P, P)> = (0..64)
+            .map(|_| {
+                let t = gfx.texture(
+                    tex_desc(8, 8, RGBA8, BIND_SHADER_RESOURCE, USAGE_DEFAULT, 0),
+                    &[],
+                );
+                (t, srv_of(&gfx, t, None))
+            })
+            .collect();
+        let cbs: Vec<P> = (0..256)
+            .map(|_| gfx.buffer(&[0u8; 64], BIND_CONSTANT_BUFFER, USAGE_DYNAMIC, CPU_WRITE))
+            .collect();
+        let shared_cb = gfx.buffer(&[0u8; 64], BIND_CONSTANT_BUFFER, USAGE_DEFAULT, 0);
+        let ps_cb = gfx.buffer(&[0u8; 16], BIND_CONSTANT_BUFFER, USAGE_DEFAULT, 0);
+        let pss: Vec<P> = (1..=4)
+            .map(|t| gfx.shader(DEV_CREATE_PIXEL_SHADER, &ps_code(t)))
+            .collect();
+        call!(gfx.context, CTX_PS_SET_CONSTANT_BUFFERS, 0u32 => u32, 1u32 => u32, &ps_cb => *const P; ());
+        gfx.viewport(gfx.context, 64, 64);
+        let stride = size_of::<Vertex>() as u32;
+        let offset = 0u32;
+        let map = std::env::var("BENCH_MAP").map_or(true, |m| m != "0");
+        let frame = |draws: usize| {
+            for d in 0..draws {
+                if d % 200 == 0 {
+                    let view = targets[(d / 200) % targets.len()].1;
+                    call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &view => *const P, null_mut::<c_void>() => P; ());
+                }
+                if d % 20 == 0 {
+                    call!(gfx.context, CTX_PS_SET_SHADER, pss[(d / 20) % pss.len()] => P, null::<P>() => *const P, 0u32 => u32; ());
+                }
+                let cb = cbs[d % cbs.len()];
+                if map {
+                    let mut mapped = MappedSubresource {
+                        pData: null_mut(),
+                        RowPitch: 0,
+                        DepthPitch: 0,
+                    };
+                    call!(gfx.context, CTX_MAP, cb => P, 0u32 => u32, MAP_WRITE_DISCARD => u32, 0u32 => u32, &mut mapped => *mut MappedSubresource; i32);
+                    std::ptr::write_bytes(mapped.pData.cast::<u8>(), d as u8, 64);
+                    call!(gfx.context, CTX_UNMAP, cb => P, 0u32 => u32; ());
+                }
+                let vs_cbs = [cb, shared_cb];
+                call!(gfx.context, CTX_VS_SET_CONSTANT_BUFFERS, 0u32 => u32, 2u32 => u32, vs_cbs.as_ptr() => *const P; ());
+                let srvs = [
+                    textures[d % 64].1,
+                    textures[(d / 3) % 64].1,
+                    textures[(d / 7) % 64].1,
+                ];
+                call!(gfx.context, CTX_PS_SET_SHADER_RESOURCES, 0u32 => u32, 3u32 => u32, srvs.as_ptr() => *const P; ());
+                let vb = vbs[(d / 2) % 64];
+                call!(gfx.context, CTX_IA_SET_VERTEX_BUFFERS, 0u32 => u32, 1u32 => u32, &vb => *const P, &stride => *const u32, &offset => *const u32; ());
+                call!(gfx.context, CTX_DRAW_INDEXED, 6u32 => u32, 0u32 => u32, 0i32 => i32; ());
+            }
+            call!(gfx.context, CTX_FLUSH; ());
+        };
+        // Warm the pipelines.
+        frame(2000);
+        let _ = gfx.read(targets[0].0, 64, 64, RGBA8, 4);
+        let frames: usize = std::env::var("BENCH_FRAMES")
+            .ok()
+            .and_then(|f| f.parse().ok())
+            .unwrap_or(60);
+        let start = Instant::now();
+        for _ in 0..frames {
+            frame(2000);
+        }
+        let _ = gfx.read(targets[0].0, 64, 64, RGBA8, 4);
+        let took = start.elapsed();
+        let threads = |when: &str| {
+            let out = std::process::Command::new("ps")
+                .args(["-M", "-p", &std::process::id().to_string()])
+                .output()
+                .unwrap();
+            for line in String::from_utf8_lossy(&out.stdout).lines().skip(1) {
+                let f: Vec<&str> = line.split_whitespace().collect();
+                let secs = |t: &str| {
+                    let (m, s) = t.split_once(':').unwrap_or(("0", "0"));
+                    m.parse::<f64>().unwrap_or(0.0) * 60.0 + s.parse::<f64>().unwrap_or(0.0)
+                };
+                if f.len() > 3 && f[f.len() - 1].contains(':') {
+                    let cpu = secs(f[f.len() - 2]) + secs(f[f.len() - 1]);
+                    if cpu > 0.05 {
+                        println!(
+                            "THREAD {when} {:.3} us a draw",
+                            cpu * 1e6 / (frames * 2000) as f64
+                        );
+                    }
+                }
+            }
+        };
+        threads("after");
+        println!(
+            "BENCH {:.3} us a draw, {:.2} ms a 2000-draw frame",
+            took.as_secs_f64() * 1e6 / (frames * 2000) as f64,
+            took.as_secs_f64() * 1e3 / frames as f64
+        );
+        let _ = (
+            objects, vbs, ib, textures, cbs, pss, targets, shared_cb, ps_cb,
+        );
     }
 }
