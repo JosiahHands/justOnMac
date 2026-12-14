@@ -1320,7 +1320,7 @@ pub mod handles {
             if self.done.is_some() || self.deadline.is_some_and(|deadline| now >= deadline) {
                 return false;
             }
-            self.done = complete(locked, &self.objects, self.all, me, now);
+            self.done = complete(locked, &self.objects, self.all, me, now, None);
             self.done.is_some()
         }
     }
@@ -1443,6 +1443,7 @@ pub mod handles {
                 *set = false;
             }
         });
+        waitable.touch(&locked, now);
         drop(locked);
         for waiter in waiters {
             waiter.wake.notify_one();
@@ -1452,18 +1453,21 @@ pub mod handles {
 
     /// Ends a wait for `objects` if it can end now: takes their signals for
     /// thread `me`, and returns what the wait returns and which of them are
-    /// mutexes that `me` now owns.
+    /// mutexes that `me` now owns. With `until`, it's too late for objects
+    /// that changed after then: the wait only gets what was ready by then.
     fn complete(
         locked: &MutexGuard<()>,
         objects: &[Arc<dyn Object>],
         all: bool,
         me: u32,
         now: Instant,
+        until: Option<Instant>,
     ) -> Option<Done> {
         let ready = |i: &usize| {
-            objects[*i]
-                .waitable()
-                .is_none_or(|w| w.with(locked, |signal| signal.ready(me, now)))
+            objects[*i].waitable().is_none_or(|w| {
+                until.is_none_or(|until| w.changed(locked) <= until)
+                    && w.with(locked, |signal| signal.ready(me, now))
+            })
         };
         // A range rather than a list, as this runs with `SIGNALS` locked.
         let chosen = match all {
@@ -1474,11 +1478,13 @@ pub mod handles {
         let first = chosen.start;
         let mut owned = Vec::new();
         let mut abandoned = None;
+        let taken = Instant::now();
         for i in chosen {
             let Some(waitable) = objects[i].waitable() else {
                 continue;
             };
             let (now_owned, was_abandoned) = waitable.with(locked, |signal| signal.take(me));
+            waitable.touch(locked, taken);
             if now_owned {
                 owned.push(i);
             }
@@ -1496,9 +1502,11 @@ pub mod handles {
 
     /// A kernel object's signal and the threads waiting for it.
     pub struct Waitable {
-        // Both only change while `SIGNALS` is locked.
+        // These only change while `SIGNALS` is locked.
         signal: UnsafeCell<Signal>,
         waiters: UnsafeCell<Vec<Arc<Waiter>>>,
+        /// When the signal last changed, other than a timer going off.
+        changed: UnsafeCell<Instant>,
     }
 
     // SAFETY: the cells are only used while `SIGNALS` is locked.
@@ -1510,7 +1518,18 @@ pub mod handles {
             Waitable {
                 signal: UnsafeCell::new(signal),
                 waiters: UnsafeCell::new(Vec::new()),
+                changed: UnsafeCell::new(Instant::now()),
             }
+        }
+
+        fn changed(&self, _locked: &MutexGuard<()>) -> Instant {
+            // SAFETY: `SIGNALS` is locked.
+            unsafe { *self.changed.get() }
+        }
+
+        fn touch(&self, _locked: &MutexGuard<()>, now: Instant) {
+            // SAFETY: `SIGNALS` is locked.
+            unsafe { *self.changed.get() = now };
         }
 
         fn with<R>(&self, _locked: &MutexGuard<()>, work: impl FnOnce(&mut Signal) -> R) -> R {
@@ -1536,6 +1555,7 @@ pub mod handles {
             let locked = lock(&SIGNALS);
             let result = self.with(&locked, work);
             let now = Instant::now();
+            self.touch(&locked, now);
             // A timer that will go off later wakes its waiters, so they
             // sleep until then.
             let timed = self.with(&locked, |signal| signal.due().is_some());
@@ -1585,20 +1605,14 @@ pub mod handles {
             // Once registered, a signal before the deadline ends the wait
             // for it, and one after leaves it alone, so a thread that wakes
             // late doesn't take what came after it gave up. Timers go off by
-            // themselves, so one due by the deadline still counts.
+            // themselves, so one due by the deadline still counts, with what
+            // else was ready by then and hasn't changed since.
             if expired && registered {
                 let deadline = deadline.expect("expired");
-                let timer_in_time = waitables().any(|waitable| {
-                    waitable.with(&locked, |signal| {
-                        signal.due().is_some_and(|due| due <= deadline)
-                    })
-                });
-                if timer_in_time && let Some(done) = complete(&locked, objects, all, me, deadline) {
-                    break done;
-                }
-                break (WAIT_TIMEOUT, Vec::new());
+                let done = complete(&locked, objects, all, me, deadline, Some(deadline));
+                break done.unwrap_or((WAIT_TIMEOUT, Vec::new()));
             }
-            if let Some(done) = complete(&locked, objects, all, me, now) {
+            if let Some(done) = complete(&locked, objects, all, me, now, None) {
                 break done;
             }
             if expired {
@@ -6383,19 +6397,30 @@ fn memory_status() -> (u64, u64) {
     if failed {
         return (total, total / 2);
     }
+    (total, available_memory(total, page as u64, &stats))
+}
+
+/// How much of the Mac's memory is available, from its vm_statistics64.
+fn available_memory(total: u64, page: u64, stats: &[i32]) -> u64 {
     let count = |i: usize| stats[i] as u32 as u64;
-    let (free, inactive, wired, purgeable, speculative) =
-        (count(0), count(2), count(3), count(22), count(23));
+    // The free count includes the speculative pages already.
+    let (free, inactive, wired, purgeable) = (count(0), count(2), count(3), count(22));
     let (compressor, anonymous) = (count(32), count(35));
     // Like Activity Monitor: all but wired, compressed and programs' own
     // memory, so files macOS caches count, as Windows counts its standby
     // list. Just Cause 3 warns that memory is low below 6 GB.
-    let used = (wired + compressor + anonymous.saturating_sub(purgeable)) * page as u64;
-    let reclaimable = (free + inactive + purgeable + speculative) * page as u64;
-    (
-        total,
-        total.saturating_sub(used).max(reclaimable).min(total),
-    )
+    let used = (wired + compressor + anonymous.saturating_sub(purgeable)) * page;
+    let reclaimable = (free + inactive + purgeable) * page;
+    total.saturating_sub(used).max(reclaimable).min(total)
+}
+
+/// For tests.
+pub mod testing {
+    /// How much memory is available, from a vm_statistics64 as
+    /// host_statistics64 fills it.
+    pub fn available_memory(total: u64, page: u64, stats: &[i32]) -> u64 {
+        super::available_memory(total, page, stats)
+    }
 }
 
 unsafe extern "C" {

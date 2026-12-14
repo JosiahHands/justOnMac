@@ -7,7 +7,8 @@
 
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use just_on_mac::windows::audio::{com_classes, testing};
@@ -726,6 +727,71 @@ fn two_threads_playing_a_stream_never_play_a_frame_twice() {
     heard.sort_by(f32::total_cmp);
     heard.dedup();
     assert_eq!(heard.len(), count, "a frame played twice");
+
+    assert_eq!(com!(client, 11, () -> i32), 0);
+    release(render);
+    release(client);
+    release(device);
+}
+
+/// The padding never says more is waiting than the buffer holds, while one
+/// thread writes and another plays.
+#[test]
+fn padding_fits_in_the_buffer_while_the_stream_plays() {
+    let _guard = speakers(true);
+    let device = first_device();
+    let client = audio_client(device);
+    let format = mix_format(client);
+    assert_eq!(
+        com!(client, 3, (0 => u32, 0 => u32, 400_000 => i64, 0 => i64, format.as_ptr() => *const u8, null() => *const Guid) -> i32),
+        0
+    );
+    let mut size = 0u32;
+    assert_eq!(com!(client, 4, (&mut size => *mut u32) -> i32), 0);
+    let render = get_service(client, IID_IAUDIO_RENDER_CLIENT);
+    assert_eq!(com!(client, 10, () -> i32), 0);
+    let padding = move |client: usize| {
+        let client = client as *mut c_void;
+        let mut padding = 0u32;
+        assert_eq!(com!(client, 6, (&mut padding => *mut u32) -> i32), 0);
+        padding
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let (client_at, render_at) = (client as usize, render as usize);
+    // One thread keeps the buffer full, one plays, and one asks.
+    let writer = {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            let render = render_at as *mut c_void;
+            while !stop.load(Ordering::Relaxed) {
+                let free = size - padding(client_at).min(size);
+                let mut buffer: *mut u8 = null_mut();
+                if free > 0
+                    && com!(render, 3, (free => u32, &mut buffer as *mut *mut u8 => *mut *mut u8) -> i32)
+                        == 0
+                {
+                    assert_eq!(com!(render, 4, (free => u32, 0 => u32) -> i32), 0);
+                }
+            }
+        })
+    };
+    let player = {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                testing::play(7);
+            }
+        })
+    };
+    let start = Instant::now();
+    let mut most = 0;
+    while start.elapsed() < Duration::from_millis(300) {
+        most = most.max(padding(client_at));
+    }
+    stop.store(true, Ordering::Relaxed);
+    writer.join().unwrap();
+    player.join().unwrap();
+    assert!(most <= size, "{most} frames waiting in a buffer of {size}");
 
     assert_eq!(com!(client, 11, () -> i32), 0);
     release(render);
