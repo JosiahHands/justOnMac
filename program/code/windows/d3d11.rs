@@ -7608,6 +7608,7 @@ struct Side {
     encoder: Option<Mtl>,
     kind: u8,
     pass: Option<PassKey>,
+    pass_views: Option<PassViews>,
     bound: Box<Bound>,
     clears: Vec<PendingClear>,
     occlusion: Option<Ref<Query>>,
@@ -8052,7 +8053,7 @@ impl Exec {
         std::mem::swap(&mut self.encoder, &mut side.encoder);
         std::mem::swap(&mut self.kind, &mut side.kind);
         std::mem::swap(&mut self.pass, &mut side.pass);
-        self.pass_views = None;
+        std::mem::swap(&mut self.pass_views, &mut side.pass_views);
         std::mem::swap(&mut self.bound, &mut side.bound);
         std::mem::swap(&mut self.clears, &mut side.clears);
         std::mem::swap(&mut self.occlusion, &mut side.occlusion);

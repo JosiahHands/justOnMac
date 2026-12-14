@@ -4473,6 +4473,43 @@ fn clears_through_other_views_of_a_pass_keep_their_order() {
     }
 }
 
+/// A clear through another view of what an open pass draws into comes
+/// before the pass's later draws, after a geometry shader's draw too, which
+/// runs its shaders in other command buffers. This one's vertex shader can't
+/// write its vertices to a buffer, so it draws nothing in the pass.
+#[test]
+fn clears_after_geometry_draws_keep_their_order() {
+    let gfx = Gfx::new();
+    unsafe {
+        let red = [1.0f32, 0.0, 0.0, 1.0];
+        let green = [0.0f32, 1.0, 0.0, 1.0];
+        let mut vertices = quad(-1.0, 1.0, -0.75, 0.75, 0.5, green);
+        vertices.extend(quad(-0.5, 0.5, 0.5, -0.5, 0.5, green));
+        let mut objects = gfx.geometry(gfx.context, &vertices);
+        let gs = gfx.shader(
+            DEV_CREATE_GEOMETRY_SHADER,
+            first_triangle_in_red().as_bytes(),
+        );
+        let ps = gfx.shader(DEV_CREATE_PIXEL_SHADER, &color_shader());
+        call!(gfx.context, CTX_PS_SET_SHADER, ps => P, null::<P>() => *const P, 0u32 => u32; ());
+        let set_gs = |gs: P| call!(gfx.context, CTX_GS_SET_SHADER, gs => P, null::<P>() => *const P, 0u32 => u32; ());
+        gfx.viewport(gfx.context, 8, 8);
+        let (texture, both, first) = two_slices(&gfx);
+        call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &first => *const P, null_mut::<c_void>() => P; ());
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        set_gs(gs);
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+        set_gs(null_mut());
+        call!(gfx.context, CTX_CLEAR_RENDER_TARGET_VIEW, both => P, &red => *const [f32; 4]; ());
+        call!(gfx.context, CTX_DRAW, 6u32 => u32, 6u32 => u32; ());
+        let pixels = gfx.read_sub(texture, 0, 8, 8, RGBA8, 4, 1);
+        assert_eq!(pixel(&pixels, 8, 4, 4), [0, 255, 0, 255], "the draw after");
+        assert_eq!(pixel(&pixels, 8, 0, 0), [255, 0, 0, 255], "the clear after");
+        objects.extend([texture, both, first, gs, ps]);
+        objects.into_iter().for_each(|object| _ = release(object));
+    }
+}
+
 /// A depth value kept from an earlier clear of a target doesn't move past
 /// a clear of the same texture through another view.
 #[test]
