@@ -1121,7 +1121,7 @@ fn hold_then(
         let held = handles::hold();
         thread::sleep(time);
         let object = handles::get(object).unwrap();
-        object.waitable().unwrap().change_held(held, work);
+        object.waitable().unwrap().change_held(&held, work);
     })
 }
 
@@ -1231,7 +1231,7 @@ fn late_waits_skip_timers_due_after_them() {
         // As the hold ends, the watcher's wait sees the timer go off, but
         // takes nothing without the event.
         let object = handles::get(never).unwrap();
-        object.waitable().unwrap().change_held(held, |_| {});
+        object.waitable().unwrap().change_held(&held, |_| {});
     });
     assert_eq!(WaitForSingleObject(timer, 50), WAIT_TIMEOUT);
     holder.join().unwrap();
@@ -1250,16 +1250,17 @@ fn cancelled_timers_stay_set() {
     let timer = CreateWaitableTimerA(0, 0, ptr::null());
     let holder = thread::spawn(move || {
         once_waiting(&[(timer, 1)]);
-        // Due at 20 ms, in the wait, and again each second.
-        assert_eq!(SetWaitableTimer(timer, &-200_000, 1000, 0, 0, 0), 1);
+        let object = handles::get(timer).unwrap();
+        let waitable = object.waitable().unwrap();
+        // Set under the hold, as SetWaitableTimer sets it, so the wait can't
+        // take it in time: due at 20 ms, in the wait, and again each second.
         let held = handles::hold();
+        let at = Instant::now() + Duration::from_millis(20);
+        let every = Duration::from_secs(1);
+        waitable.change_held(&held, |signal| handles::set_timer(signal, at, every));
         thread::sleep(Duration::from_millis(100));
         // Cancelled before the wait looks again, as CancelWaitableTimer does.
-        let object = handles::get(timer).unwrap();
-        object
-            .waitable()
-            .unwrap()
-            .change_held(held, handles::cancel_timer);
+        waitable.change_held(&held, handles::cancel_timer);
     });
     assert_eq!(WaitForSingleObject(timer, 50), 0, "the late wait got it");
     holder.join().unwrap();

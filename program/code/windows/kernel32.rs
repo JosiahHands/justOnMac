@@ -1299,10 +1299,29 @@ pub mod handles {
     /// several objects can take them all at once.
     static SIGNALS: Mutex<()> = Mutex::new(());
 
-    /// Holds every kernel object's signal until the guard drops, so no wait
-    /// can look at them. Tests use it to make a thread wake late.
-    pub fn hold() -> MutexGuard<'static, ()> {
-        lock(&SIGNALS)
+    /// Every kernel object's signal, held by [`hold`] until it drops.
+    pub struct Held(MutexGuard<'static, ()>);
+
+    /// Holds every kernel object's signal, so no wait can look at them.
+    /// Tests use it to make a thread wake late.
+    pub fn hold() -> Held {
+        Held(lock(&SIGNALS))
+    }
+
+    /// Sets a timer to go off `at`, then every `period` if that isn't zero.
+    /// Returns whether it's a timer.
+    pub fn set_timer(signal: &mut Signal, at: Instant, every: Duration) -> bool {
+        match signal {
+            Signal::Timer {
+                set, due, period, ..
+            } => {
+                *set = false;
+                *due = Some(at);
+                *period = every;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Stops a timer going off again. One that went off stays set.
@@ -1600,49 +1619,62 @@ pub mod handles {
         /// job, and they'd queue for `SIGNALS`. They wake once it's
         /// unlocked, so they don't wake only to wait for it.
         pub fn change<R>(&self, work: impl FnOnce(&mut Signal) -> R) -> R {
-            self.change_held(lock(&SIGNALS), work)
+            let locked = lock(&SIGNALS);
+            let (result, wake) = self.change_locked(&locked, work);
+            drop(locked);
+            for waiter in wake {
+                waiter.wake.notify_one();
+            }
+            result
         }
 
         /// Changes the signal like [`Waitable::change`], with every signal
-        /// already held by [`hold`].
-        pub fn change_held<R>(
-            &self,
-            locked: MutexGuard<'static, ()>,
-            work: impl FnOnce(&mut Signal) -> R,
-        ) -> R {
-            // A timer that's due went off then, whatever this does to it.
-            if let Some(time) = self.with(&locked, |signal| signal.go_off(Instant::now())) {
-                self.touch(&locked, time);
+        /// held by [`hold`], which still holds them after. The threads it
+        /// wakes look once the hold ends.
+        pub fn change_held<R>(&self, held: &Held, work: impl FnOnce(&mut Signal) -> R) -> R {
+            let (result, wake) = self.change_locked(&held.0, work);
+            for waiter in wake {
+                waiter.wake.notify_one();
             }
-            let (result, changed) = self.with(&locked, |signal| {
+            result
+        }
+
+        /// Changes the signal, and ends the waits it lets end. Returns the
+        /// threads to wake.
+        fn change_locked<R>(
+            &self,
+            locked: &MutexGuard<'static, ()>,
+            work: impl FnOnce(&mut Signal) -> R,
+        ) -> (R, Vec<Arc<Waiter>>) {
+            // A timer that's due went off then, whatever this does to it.
+            if let Some(time) = self.with(locked, |signal| signal.go_off(Instant::now())) {
+                self.touch(locked, time);
+            }
+            let (result, changed) = self.with(locked, |signal| {
                 let before = signal.clone();
                 let result = work(signal);
                 (result, !signal.ready_as(&before))
             });
             let now = Instant::now();
             if changed {
-                self.touch(&locked, now);
+                self.touch(locked, now);
             }
             // A timer that will go off later wakes its waiters, so they
             // sleep until then.
-            let timed = self.with(&locked, |signal| signal.due().is_some());
+            let timed = self.with(locked, |signal| signal.due().is_some());
             let mut wake = Vec::new();
-            self.waiters(&locked, |waiters| {
+            self.waiters(locked, |waiters| {
                 for waiter in waiters.iter() {
-                    let ended = waiter.wait(&locked, |wait| {
+                    let ended = waiter.wait(locked, |wait| {
                         wait.as_mut()
-                            .is_some_and(|wait| wait.end(&locked, waiter.key, now))
+                            .is_some_and(|wait| wait.end(locked, waiter.key, now))
                     });
                     if ended || timed {
                         wake.push(waiter.clone());
                     }
                 }
             });
-            drop(locked);
-            for waiter in wake {
-                waiter.wake.notify_one();
-            }
-            result
+            (result, wake)
         }
 
         /// How many threads wait for it.
@@ -2221,17 +2253,10 @@ unsafe extern "win64" fn SetWaitableTimer(
         _ => (due as u64).saturating_sub(file_time_now()) * 100,
     };
     let at = Instant::now() + Duration::from_nanos(wait);
-    let changed = object.0.change(|signal| match signal {
-        Signal::Timer {
-            set, due, period, ..
-        } => {
-            *set = false;
-            *due = Some(at);
-            *period = Duration::from_millis(period_ms as u64);
-            true
-        }
-        _ => false,
-    });
+    let every = Duration::from_millis(period_ms as u64);
+    let changed = object
+        .0
+        .change(|signal| handles::set_timer(signal, at, every));
     match changed {
         true => TRUE,
         false => fail(ERROR_INVALID_HANDLE, FALSE),
