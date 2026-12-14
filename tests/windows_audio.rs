@@ -7,8 +7,7 @@
 
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use just_on_mac::windows::audio::{com_classes, testing};
@@ -734,10 +733,10 @@ fn two_threads_playing_a_stream_never_play_a_frame_twice() {
     release(device);
 }
 
-/// The padding never says more is waiting than the buffer holds, while one
-/// thread writes and another plays.
+/// The padding is what's waiting, even when the stream plays and the game
+/// writes while it's being counted.
 #[test]
-fn padding_fits_in_the_buffer_while_the_stream_plays() {
+fn padding_counts_what_waits_while_the_stream_plays() {
     let _guard = speakers(true);
     let device = first_device();
     let client = audio_client(device);
@@ -750,49 +749,32 @@ fn padding_fits_in_the_buffer_while_the_stream_plays() {
     assert_eq!(com!(client, 4, (&mut size => *mut u32) -> i32), 0);
     let render = get_service(client, IID_IAUDIO_RENDER_CLIENT);
     assert_eq!(com!(client, 10, () -> i32), 0);
-    let padding = move |client: usize| {
-        let client = client as *mut c_void;
+    let padding = || {
         let mut padding = 0u32;
         assert_eq!(com!(client, 6, (&mut padding => *mut u32) -> i32), 0);
         padding
     };
-    let stop = Arc::new(AtomicBool::new(false));
-    let (client_at, render_at) = (client as usize, render as usize);
-    // One thread keeps the buffer full, one plays, and one asks.
-    let writer = {
-        let stop = stop.clone();
-        std::thread::spawn(move || {
-            let render = render_at as *mut c_void;
-            while !stop.load(Ordering::Relaxed) {
-                let free = size - padding(client_at).min(size);
-                let mut buffer: *mut u8 = null_mut();
-                if free > 0
-                    && com!(render, 3, (free => u32, &mut buffer as *mut *mut u8 => *mut *mut u8) -> i32)
-                        == 0
-                {
-                    assert_eq!(com!(render, 4, (free => u32, 0 => u32) -> i32), 0);
-                }
-            }
-        })
+    let render_at = render as usize;
+    let write = move |frames: u32| {
+        let render = render_at as *mut c_void;
+        let mut buffer: *mut u8 = null_mut();
+        assert_eq!(
+            com!(render, 3, (frames => u32, &mut buffer as *mut *mut u8 => *mut *mut u8) -> i32),
+            0
+        );
+        assert_eq!(com!(render, 4, (frames => u32, 0 => u32) -> i32), 0);
     };
-    let player = {
-        let stop = stop.clone();
-        std::thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                testing::play(7);
-            }
-        })
-    };
-    let start = Instant::now();
-    let mut most = 0;
-    while start.elapsed() < Duration::from_millis(300) {
-        most = most.max(padding(client_at));
-    }
-    stop.store(true, Ordering::Relaxed);
-    writer.join().unwrap();
-    player.join().unwrap();
-    assert!(most <= size, "{most} frames waiting in a buffer of {size}");
-
+    let waiting = size / 2;
+    write(waiting);
+    assert_eq!(padding(), waiting);
+    // A quarter of the buffer plays and is written again while the padding
+    // is counted, which leaves as much waiting.
+    let moved = size / 4;
+    testing::between_counts(move || {
+        testing::play(moved as usize);
+        write(moved);
+    });
+    assert_eq!(padding(), waiting);
     assert_eq!(com!(client, 11, () -> i32), 0);
     release(render);
     release(client);

@@ -129,6 +129,13 @@ pub mod testing {
         FAKE_STARTS_FAIL.store(on, Ordering::SeqCst);
     }
 
+    /// Runs `work` once, inside the next look at how much a stream's buffer
+    /// holds, between its reads of the two counts.
+    pub fn between_counts(work: impl FnOnce() + Send + 'static) {
+        *lock(&BETWEEN_COUNTS) = Some(Box::new(work));
+        HAS_BETWEEN_COUNTS.store(true, Ordering::SeqCst);
+    }
+
     /// Plays `frames` frames of every started fake stream, oldest first.
     /// Each comes back as float stereo: left, right, left, right...
     pub fn play(frames: usize) -> Vec<Vec<f32>> {
@@ -1918,6 +1925,19 @@ struct Ring {
     reading: AtomicBool,
 }
 
+/// What [`testing::between_counts`] runs.
+static BETWEEN_COUNTS: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+static HAS_BETWEEN_COUNTS: AtomicBool = AtomicBool::new(false);
+
+#[cold]
+fn between_counts() {
+    let work = lock(&BETWEEN_COUNTS).take();
+    HAS_BETWEEN_COUNTS.store(false, Ordering::SeqCst);
+    if let Some(work) = work {
+        work();
+    }
+}
+
 /// The right to read a [`Ring`], until dropped.
 struct Reading<'a>(&'a Ring);
 
@@ -1972,6 +1992,9 @@ impl Ring {
     /// which makes them a pair that held at once.
     fn len(&self) -> usize {
         let mut written = self.written.load(Ordering::Acquire);
+        if HAS_BETWEEN_COUNTS.load(Ordering::Relaxed) {
+            between_counts();
+        }
         loop {
             let read = self.read.load(Ordering::Acquire);
             let again = self.written.load(Ordering::Acquire);
