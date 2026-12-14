@@ -1529,6 +1529,20 @@ pub fn metal_layer(hwnd: usize) -> Option<Id> {
     Some(layer as Id)
 }
 
+/// Like [`metal_layer`], but retained, so the caller has it even if the
+/// window goes. The caller releases it.
+pub fn retained_metal_layer(hwnd: usize) -> Option<Id> {
+    metal_layer(hwnd)?;
+    // Retained under the lock, while the window still holds it.
+    let state = state();
+    let layer = state.windows.get(&hwnd)?.layer;
+    if layer == 0 {
+        return None;
+    }
+    // SAFETY: the window holds the layer while the lock is held.
+    Some(unsafe { send!(layer as Id, "retain") })
+}
+
 /// Makes a window's CAMetalLayer if it has none yet. Returns it, and
 /// whether it's new.
 fn make_layer(hwnd: usize) -> Option<(usize, bool)> {

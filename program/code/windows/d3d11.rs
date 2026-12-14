@@ -78,8 +78,8 @@ use crate::objc::{Id, autoreleasepool, objc_getClass, objc_msgSend, sel_register
 
 // ---- What other files use ----
 
-/// Gives the `CAMetalLayer` that shows a window, by its HWND. user32.rs sets
-/// this. The layer must stay alive while the window does.
+/// Gives the `CAMetalLayer` that shows a window, by its HWND, retained for
+/// the caller, which releases it. user32.rs sets this.
 pub type LayerProvider = fn(hwnd: usize) -> *mut c_void;
 
 static LAYER_PROVIDER: RwLock<Option<LayerProvider>> = RwLock::new(None);
@@ -635,8 +635,9 @@ thread_local! {
     /// Whether this is a background compile thread, whose waits don't
     /// hold up a frame.
     static COMPILE_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Whether this is an encoding thread, which can't wait for itself.
-    static ENCODER_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// On an encoding thread, its worker's address, as it can't wait for
+    /// itself. 0 on other threads.
+    static ENCODER_THREAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Runs `work`, counting its time as waiting for a compile.
@@ -950,8 +951,39 @@ unsafe impl Sync for Unknown {}
 
 impl Drop for Unknown {
     fn drop(&mut self) {
+        // The game's code doesn't run on an encoding thread, which has no
+        // TEB and may hold the context's lock. The game's own threads
+        // release it later, in `release_game_objects`.
+        let worker = ENCODER_THREAD.get();
+        if worker != 0 {
+            // SAFETY: the thread holds its worker while it runs.
+            let worker = unsafe { &*(worker as *const Worker) };
+            lock(&worker.game_releases).push(self.0 as usize);
+            worker.releases_waiting.store(true, Release);
+            return;
+        }
         unsafe { release_unknown(self.0) };
     }
+}
+
+/// The game's objects that a context's encoding thread let go of, to
+/// release on the game's thread. This can free any of our objects, the
+/// context too, so it comes last in a call.
+fn release_game_objects(context: &Context) {
+    let Some(worker) = &context.worker else {
+        return;
+    };
+    let objects = take_game_releases(worker);
+    for object in objects {
+        unsafe { release_unknown(object as *mut c_void) };
+    }
+}
+
+fn take_game_releases(worker: &Worker) -> Vec<usize> {
+    if ENCODER_THREAD.get() != 0 || !worker.releases_waiting.swap(false, Acquire) {
+        return Vec::new();
+    }
+    std::mem::take(&mut *lock(&worker.game_releases))
 }
 
 /// The start of every COM object here.
@@ -964,6 +996,9 @@ struct Header {
     /// The interfaces it has, besides IUnknown.
     iids: &'static [Guid],
     private: Mutex<Vec<(Guid, Private)>>,
+    /// The references the game holds: those it was given, and those it
+    /// added through the object's methods, less those it released.
+    game: AtomicU32,
 }
 
 impl Header {
@@ -974,6 +1009,7 @@ impl Header {
             free: free_object::<T>,
             iids,
             private: Mutex::new(Vec::new()),
+            game: AtomicU32::new(0),
         }
     }
 }
@@ -1008,6 +1044,7 @@ impl<T> Ref<T> {
         if let Some(internal) = unsafe { internal_refs(object.cast()) } {
             *lock(internal) -= 1;
         }
+        unsafe { note_game_ref(object.cast(), true) };
         std::mem::forget(self);
         object
     }
@@ -1116,6 +1153,7 @@ unsafe extern "win64" fn query_interface(
         return E_POINTER;
     }
     if *iid == IID_IUNKNOWN || (*this).iids.contains(&*iid) {
+        note_game_ref(this, true);
         add_ref(this);
         *out = this.cast();
         return S_OK;
@@ -1126,6 +1164,47 @@ unsafe extern "win64" fn query_interface(
 
 unsafe extern "win64" fn add_ref(this: *mut Header) -> u32 {
     (*this).refs.fetch_add(1, Relaxed) + 1
+}
+
+/// AddRef, as the game calls it.
+unsafe extern "win64" fn game_add_ref(this: *mut Header) -> u32 {
+    note_game_ref(this, true);
+    add_ref(this)
+}
+
+/// Release, as the game calls it.
+unsafe extern "win64" fn game_release(this: *mut Header) -> u32 {
+    note_game_ref(this, false);
+    release(this)
+}
+
+/// Counts a reference the game gains or lets go of, and for a view, whether
+/// the game holds any view of its resource.
+unsafe fn note_game_ref(object: *mut Header, gained: bool) {
+    let game = &(*object).game;
+    let before = match gained {
+        true => game.fetch_add(1, Relaxed),
+        false => game
+            .try_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(1)))
+            .unwrap_or(0),
+    };
+    let vtbl = (*object).vtbl;
+    let is_view = [&SRV_VTBL, &RTV_VTBL, &DSV_VTBL, &UAV_VTBL]
+        .iter()
+        .any(|table| table.ptr() == vtbl);
+    if is_view {
+        let view = &*object.cast::<View>();
+        let views = &view.resource.game_views;
+        match (gained, before) {
+            (true, 0) => {
+                views.fetch_add(1, Relaxed);
+            }
+            (false, 1) => {
+                let _ = views.try_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(1)));
+            }
+            _ => {}
+        }
+    }
 }
 
 unsafe extern "win64" fn release(this: *mut Header) -> u32 {
@@ -1250,8 +1329,8 @@ macro_rules! child_methods {
     () => {
         [
             query_interface as *const c_void,
-            add_ref as *const c_void,
-            release as *const c_void,
+            game_add_ref as *const c_void,
+            game_release as *const c_void,
             child_get_device as *const c_void,
             child_get_private_data as *const c_void,
             child_set_private_data as *const c_void,
@@ -1698,7 +1777,8 @@ struct Gpu {
     trash: Mtl,
     /// Occlusion query results, 8 bytes each.
     visibility: Mtl,
-    next_visibility: AtomicU32,
+    /// Which of its slots are free.
+    visibility_slots: Mutex<VisibilitySlots>,
     /// Every shader the game made, by a hash of its bytecode, compiled or
     /// compiling.
     libraries: Mutex<HashMap<u64, Arc<Pending>>>,
@@ -1766,7 +1846,7 @@ impl Gpu {
             zeros,
             trash,
             visibility,
-            next_visibility: AtomicU32::new(0),
+            visibility_slots: Mutex::default(),
             libraries: Mutex::default(),
             pipelines: Mutex::default(),
             pipe_failures: Mutex::default(),
@@ -4106,6 +4186,13 @@ unsafe fn unbind_all(device: Ref<Device>) {
     };
     if let Some(worker) = context.worker.clone() {
         drop(std::mem::take(&mut *lock(&context.shadow)));
+        // Only the game's threads let go of the game's references, and the
+        // encoding thread can't wait for itself.
+        let on_worker = ENCODER_THREAD.get() == Arc::as_ptr(&worker) as usize;
+        let (device, here) = match on_worker {
+            true => (Some(device), None),
+            false => (None, Some(device)),
+        };
         context.run_once(move |imm| {
             let state = std::mem::take(&mut imm.st);
             let occlusion = imm.ex.as_mut().and_then(|ex| {
@@ -4119,10 +4206,14 @@ unsafe fn unbind_all(device: Ref<Device>) {
             drop(device);
         });
         drop(context);
-        // The game can get here from the encoding thread, when it lets go
-        // of an object that held one of its own. That thread runs this
-        // call after the one it's in, and can't wait for itself.
         worker.catch_up();
+        // Here, on the game's thread, as is the device's teardown.
+        let objects = take_game_releases(&worker);
+        drop(worker);
+        for object in objects {
+            release_unknown(object as *mut c_void);
+        }
+        drop(here);
         return;
     }
     // Something here may be releasing the device while it holds the lock.
@@ -4617,6 +4708,8 @@ pub struct Resource {
     /// The encoding thread's queue position of the last of those calls.
     last_queued: AtomicU64,
     eviction: AtomicU32,
+    /// How many of its views the game holds, for ResizeBuffers.
+    game_views: AtomicU32,
     /// SetResourceMinLOD's clamp, which only GetResourceMinLOD reads.
     min_lod: AtomicU32,
     /// A buffer's current Metal buffer, which only the encoding side
@@ -4642,6 +4735,10 @@ struct BufferMemory {
     /// last Map with WRITE_DISCARD gave it, which `current` becomes once
     /// the encoding thread gets to that Map.
     game_data: *mut u8,
+    /// The queue position of a command list run since then that may give
+    /// the buffer new memory with its own WRITE_DISCARD, or 0. The game's
+    /// next WRITE_NO_OVERWRITE gets that memory, once the list has run.
+    list_discard: u64,
 }
 
 unsafe impl Send for BufferMemory {}
@@ -4966,6 +5063,7 @@ unsafe fn new_buffer_resource(
         queued: AtomicU32::new(0),
         last_queued: AtomicU64::new(0),
         eviction: AtomicU32::new(0),
+        game_views: AtomicU32::new(0),
         min_lod: AtomicU32::new(0),
         buffer_id: AtomicPtr::new(buffer.id()),
         kind: Kind::Buffer(Mutex::new(BufferMemory {
@@ -4973,6 +5071,7 @@ unsafe fn new_buffer_resource(
             data,
             spare: VecDeque::new(),
             game_data: data,
+            list_discard: 0,
         })),
     }))
 }
@@ -5122,6 +5221,7 @@ unsafe fn new_texture_resource(
         queued: AtomicU32::new(0),
         last_queued: AtomicU64::new(0),
         eviction: AtomicU32::new(0),
+        game_views: AtomicU32::new(0),
         min_lod: AtomicU32::new(0),
         buffer_id: AtomicPtr::new(null_mut()),
         kind,
@@ -6737,6 +6837,46 @@ const QUERY_TIMESTAMP_DISJOINT: u32 = 3;
 const QUERY_PIPELINE_STATISTICS: u32 = 4;
 const QUERY_OCCLUSION_PREDICATE: u32 = 5;
 
+/// The slots of the occlusion results buffer. A query keeps its slots
+/// until the GPU is done with them and its answer is kept.
+#[derive(Default)]
+struct VisibilitySlots {
+    free: Vec<u32>,
+    /// Slots never used yet start here.
+    unused: u32,
+    /// Slots the GPU may still write, freed once it finishes the command
+    /// buffer given.
+    retired: VecDeque<(u64, Vec<u32>)>,
+}
+
+impl VisibilitySlots {
+    fn take(&mut self) -> Option<u32> {
+        if let Some(slot) = self.free.pop() {
+            return Some(slot);
+        }
+        (self.unused < VISIBILITY_SLOTS).then(|| {
+            self.unused += 1;
+            self.unused - 1
+        })
+    }
+
+    /// Frees slots once the GPU finishes the command buffer `serial`.
+    fn retire(&mut self, serial: u64, slots: Vec<u32>) {
+        if !slots.is_empty() {
+            self.retired.push_back((serial, slots));
+        }
+    }
+
+    fn collect(&mut self, completed: u64) {
+        while let Some((serial, _)) = self.retired.front()
+            && *serial <= completed
+        {
+            let (_, slots) = self.retired.pop_front().unwrap();
+            self.free.extend(slots);
+        }
+    }
+}
+
 #[derive(Default)]
 struct QueryState {
     /// The command buffer whose end gives the answer.
@@ -6744,7 +6884,7 @@ struct QueryState {
     ended: bool,
     /// Where Metal counted samples, one slot per render pass.
     slots: Vec<u32>,
-    /// Their sum once the GPU finished, as the slots go round again.
+    /// Their sum once the GPU finished, when the slots are freed.
     samples: Option<u64>,
     time: u64,
 }
@@ -6759,6 +6899,18 @@ pub struct Query {
     state: Mutex<QueryState>,
     /// Its Begin and End calls the encoding thread hasn't run yet.
     pending: AtomicU32,
+}
+
+impl Drop for Query {
+    fn drop(&mut self) {
+        let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let slots = std::mem::take(&mut state.slots);
+        // Passes in the command buffer after the last one sent may still
+        // count into them.
+        let gpu = &self.device.gpu;
+        let serial = gpu.sent.load(Acquire) + 1;
+        lock(&gpu.visibility_slots).retire(serial, slots);
+    }
 }
 
 static QUERY_IIDS: [Guid; 3] = [
@@ -7775,12 +7927,14 @@ impl Exec {
         {
             let (serial, query) = self.counting.pop_front().unwrap();
             let mut state = lock(&query.state);
-            // Unless it began again since.
+            // Unless it began again since, which retired its slots.
             if state.ended && state.serial == serial {
-                let counts = buffer_contents(self.gpu.visibility.id()).cast::<u64>();
-                state.samples = Some(state.slots.iter().map(|&s| *counts.add(s as usize)).sum());
+                state.samples = Some(visible_samples(&self.gpu, &state.slots));
+                let slots = std::mem::take(&mut state.slots);
+                lock(&self.gpu.visibility_slots).retire(serial, slots);
             }
         }
+        lock(&self.gpu.visibility_slots).collect(completed);
         completed
     }
 
@@ -8057,7 +8211,10 @@ impl Exec {
     /// Starts counting samples for an occlusion query in the open pass.
     unsafe fn count_samples(&mut self, query: &Query) {
         let Some(encoder) = &self.encoder else { return };
-        let slot = self.gpu.next_visibility.fetch_add(1, Relaxed) % VISIBILITY_SLOTS;
+        let Some(slot) = lock(&self.gpu.visibility_slots).take() else {
+            log_once("d3d11: occlusion queries ran out of result slots");
+            return;
+        };
         *buffer_contents(self.gpu.visibility.id())
             .cast::<u64>()
             .add(slot as usize) = 0;
@@ -10294,7 +10451,9 @@ impl Exec {
     unsafe fn begin_query(&mut self, query: &Ref<Query>) {
         let mut state = lock(&query.state);
         state.ended = false;
-        state.slots.clear();
+        // Passes up to this command buffer may still count into them.
+        let slots = std::mem::take(&mut state.slots);
+        lock(&self.gpu.visibility_slots).retire(self.serial, slots);
         state.samples = None;
         drop(state);
         if matches!(query.ty, QUERY_OCCLUSION | QUERY_OCCLUSION_PREDICATE) {
@@ -11552,6 +11711,11 @@ struct Worker {
     wanted: AtomicU64,
     /// Calls recorded up to each of the last Presents, oldest first.
     frames: Mutex<VecDeque<u64>>,
+    /// A call after which the thread sends its work to the GPU, or 0.
+    flush_at: AtomicU64,
+    /// The game's objects it let go of, which the game's threads release.
+    game_releases: Mutex<Vec<usize>>,
+    releases_waiting: AtomicBool,
 }
 
 #[derive(Default)]
@@ -11567,6 +11731,9 @@ struct Queue {
 /// How long the thread looks for more calls before it sleeps. Calls come
 /// microseconds apart while the game draws, and waking it costs more.
 const WORKER_SPIN: Duration = Duration::from_micros(200);
+
+/// How often a game thread waiting for the encoding thread looks again.
+const WAITER_RECHECK: Duration = Duration::from_micros(500);
 
 /// Times a game thread had to wait for the encoding thread since the last
 /// Present, for JUSTONMAC_LOG.
@@ -11586,6 +11753,9 @@ impl Worker {
             ran: AtomicU64::new(0),
             wanted: AtomicU64::new(u64::MAX),
             frames: Mutex::default(),
+            flush_at: AtomicU64::new(0),
+            game_releases: Mutex::default(),
+            releases_waiting: AtomicBool::new(false),
         });
         let serving = worker.clone();
         let started = std::thread::Builder::new()
@@ -11598,7 +11768,7 @@ impl Worker {
                 }
                 const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
                 unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
-                ENCODER_THREAD.set(true);
+                ENCODER_THREAD.set(Arc::as_ptr(&serving) as usize);
                 serving.serve(&imm)
             });
         match started {
@@ -11612,14 +11782,16 @@ impl Worker {
         }
     }
 
-    fn push(&self, call: impl FnOnce(&mut Imm) + Send + 'static) {
+    /// Queues a call, and returns its position: the calls run once it has.
+    fn push(&self, call: impl FnOnce(&mut Imm) + Send + 'static) -> u64 {
         let mut queue = lock(&self.queue);
         queue.calls.push(call);
-        self.queued.fetch_add(1, Release);
+        let at = self.queued.fetch_add(1, Release) + 1;
         if queue.sleeping {
             queue.sleeping = false;
             self.work.notify_one();
         }
+        at
     }
 
     fn stop(&self) {
@@ -11668,17 +11840,20 @@ impl Worker {
                         if result.is_err() {
                             log_once("d3d11: a call panicked on the encoding thread");
                         }
+                        ran += 1;
+                        let flush_at = self.flush_at.load(Relaxed);
+                        if flush_at != 0 && ran >= flush_at {
+                            let _ = self
+                                .flush_at
+                                .compare_exchange(flush_at, 0, Relaxed, Relaxed);
+                            imm.exec(|ex, _| unsafe { ex.flush() });
+                        }
                         // Counted as each runs, so a Present waiting for the
                         // frame before goes on without waiting for the rest.
-                        ran += 1;
                         self.ran.store(ran, Release);
-                        // A waiter that this misses wakes at the end of the
-                        // batch, so it looks only now and then.
-                        if ran.is_multiple_of(64) {
-                            std::sync::atomic::fence(SeqCst);
-                            if ran >= self.wanted.load(SeqCst) {
-                                self.wake_waiters();
-                            }
+                        // A waiter this misses looks again soon by itself.
+                        if ran >= self.wanted.load(Relaxed) {
+                            self.wake_waiters();
                         }
                     });
                 });
@@ -11700,10 +11875,10 @@ impl Worker {
 
     /// Waits until the thread has run `calls` calls.
     fn wait_for(&self, calls: u64) {
-        // Game code that the encoding thread runs, when it lets go of the
-        // last reference to an object the game gave it, may get here. The
-        // calls it would wait for come after the one it's in.
-        if ENCODER_THREAD.get() {
+        // The thread may let go of the last reference to its device, whose
+        // teardown gets here. The calls it would wait for come after the
+        // one it's in.
+        if ENCODER_THREAD.get() == self as *const Worker as usize {
             return;
         }
         let start = Instant::now();
@@ -11719,13 +11894,26 @@ impl Worker {
                 if self.ran.load(SeqCst) >= calls {
                     break;
                 }
+                // Not for long: the thread looks at `wanted` without a
+                // fence, so it can miss it.
                 queue = self
                     .caught_up
-                    .wait(queue)
-                    .unwrap_or_else(PoisonError::into_inner);
+                    .wait_timeout(queue, WAITER_RECHECK)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
             }
             return;
         }
+    }
+
+    /// Has the thread send its work to the GPU once it has run `call`.
+    /// Returns false if it may have run it already.
+    fn flush_after(&self, call: u64) -> bool {
+        if self.ran.load(Acquire) >= call {
+            return false;
+        }
+        self.flush_at.fetch_max(call, SeqCst);
+        self.ran.load(SeqCst) < call
     }
 
     /// Waits until the thread has run every call recorded so far.
@@ -11733,9 +11921,6 @@ impl Worker {
         self.wait_for(self.queued.load(Acquire));
     }
 
-    /// At a Present: lets the thread fall at most a frame behind, so the
-    /// game can't run ahead of what's shown.
-    /// Returns how long it waited.
     /// Lets the game run up to `ahead` frames in front of the thread, and
     /// returns how long it waited.
     fn end_frame(&self, ahead: usize) -> Duration {
@@ -11772,7 +11957,7 @@ impl Imm {
         let Imm { st, ex } = self;
         let Some(ex) = ex else { return };
         // The encoding thread has a pool around each batch of calls.
-        if ENCODER_THREAD.get() {
+        if ENCODER_THREAD.get() != 0 {
             work(ex, st)
         } else {
             autoreleasepool(|| work(ex, st))
@@ -11831,6 +12016,8 @@ pub struct Context {
     staging: Mutex<Vec<Ref<Resource>>>,
     /// The same for the queries its calls begin and end, once each call.
     queries: Mutex<Vec<Ref<Query>>>,
+    /// The same for the dynamic buffers it maps with WRITE_DISCARD.
+    discards: Mutex<Vec<Ref<Resource>>>,
     commands: Mutex<Vec<Command>>,
     maps: Mutex<HashMap<(usize, u32), DeferredMap>>,
 }
@@ -11859,6 +12046,7 @@ fn new_context(device: Ref<Device>, deferred: bool, flags: u32) -> Ref<Context> 
         shadow: Mutex::default(),
         staging: Mutex::default(),
         queries: Mutex::default(),
+        discards: Mutex::default(),
         commands: Mutex::default(),
         maps: Mutex::default(),
     })
@@ -11933,20 +12121,30 @@ impl Context {
     /// Deferred contexts have no Metal link, so only their bindings change.
     /// The immediate context's encoding thread runs its calls, in order.
     fn run(&self, call: impl Fn(&mut Imm) + Send + Sync + 'static) {
+        self.run_at(call);
+    }
+
+    /// Like `run`, and returns the call's position in the encoding thread's
+    /// queue, if it has one.
+    fn run_at(&self, call: impl Fn(&mut Imm) + Send + Sync + 'static) -> Option<u64> {
         if let Some(worker) = &self.worker {
-            return worker.push(call);
+            return Some(worker.push(call));
         }
         call(&mut lock(&self.imm));
         if self.deferred {
             lock(&self.commands).push(Box::new(call));
         }
+        None
     }
 
     /// Like `run`, for the immediate context's calls, which run once.
-    fn run_once(&self, call: impl FnOnce(&mut Imm) + Send + 'static) {
+    fn run_once(&self, call: impl FnOnce(&mut Imm) + Send + 'static) -> Option<u64> {
         match &self.worker {
-            Some(worker) => worker.push(call),
-            None => call(&mut lock(&self.imm)),
+            Some(worker) => Some(worker.push(call)),
+            None => {
+                call(&mut lock(&self.imm));
+                None
+            }
         }
     }
 
@@ -12018,14 +12216,14 @@ impl Context {
     fn ask_flush(&self) {
         let flush = |imm: &mut Imm| imm.exec(|ex, _| unsafe { ex.flush() });
         let Some(worker) = &self.worker else {
-            return self.run_once(flush);
+            self.run_once(flush);
+            return;
         };
         if self.flush_queued.load(Relaxed) >= worker.queued.load(Acquire) {
             return;
         }
-        self.run_once(flush);
-        self.flush_queued
-            .fetch_max(worker.queued.load(Acquire), Relaxed);
+        let at = worker.push(flush);
+        self.flush_queued.fetch_max(at, Relaxed);
     }
 
     /// The bindings and Metal link, once the encoding thread has run every
@@ -12534,13 +12732,26 @@ unsafe fn map_now(
                         }
                     };
                     m.game_data = buffer_contents(fresh.id());
+                    m.list_discard = 0;
                     let data = m.game_data;
                     drop(m);
                     let r = r.clone();
                     context.run_once(move |imm| imm.exec(|ex, _| ex.adopt(&r, fresh)));
                     data
                 }
-                MAP_WRITE_NO_OVERWRITE => lock(memory).game_data,
+                MAP_WRITE_NO_OVERWRITE => {
+                    let list = lock(memory).list_discard;
+                    if list != 0 {
+                        // Only the game's thread queues calls, so nothing
+                        // after the list changes the buffer's memory yet.
+                        FRAME_SYNCS.fetch_add(1, Relaxed);
+                        context.worker.as_ref()?.wait_for(list);
+                        let mut m = lock(memory);
+                        m.game_data = m.data;
+                        m.list_discard = 0;
+                    }
+                    lock(memory).game_data
+                }
                 _ => return Some(Err(E_INVALIDARG)),
             };
             Some(Ok(MappedSubresource {
@@ -12565,6 +12776,28 @@ unsafe fn map_now(
             }))
         }
         Kind::Staging(_) => None,
+    }
+}
+
+/// Notes dynamic buffers that a command list maps with WRITE_DISCARD: in
+/// a deferred context's next list, or for the immediate context, at the
+/// queue position `at` of the call that runs the list.
+fn note_discards(context: &Context, buffers: Vec<Ref<Resource>>, at: Option<u64>) {
+    if context.deferred {
+        let mut discards = lock(&context.discards);
+        for r in buffers {
+            if !discards.contains(&r) {
+                discards.push(r);
+            }
+        }
+        return;
+    }
+    let Some(at) = at else { return };
+    for r in buffers {
+        if let Kind::Buffer(memory) = &r.kind {
+            let mut m = lock(memory);
+            m.list_discard = m.list_discard.max(at);
+        }
     }
 }
 
@@ -12648,13 +12881,18 @@ unsafe fn map_staging_now(
     }
     let wait = flags & MAP_FLAG_DO_NOT_WAIT == 0;
     if r.queued.load(Acquire) > 0 {
-        if !wait {
+        // Sent to the GPU as soon as the thread has run the last call that
+        // uses it, rather than after what came since.
+        let last = r.last_queued.load(Relaxed);
+        if !worker.flush_after(last) {
             context.ask_flush();
+        }
+        if !wait {
             return Some(Err(DXGI_ERROR_WAS_STILL_DRAWING));
         }
         // Only until the thread has run the calls that use it.
         FRAME_SYNCS.fetch_add(1, Relaxed);
-        worker.wait_for(r.last_queued.load(Relaxed));
+        worker.wait_for(last);
         if r.queued.load(Acquire) > 0 {
             return None;
         }
@@ -12760,6 +12998,9 @@ unsafe extern "win64" fn ctx_unmap(this: *mut Context, resource: *mut Resource, 
         else {
             return;
         };
+        if discard && matches!(r.kind, Kind::Buffer(_)) {
+            note_discards(context, vec![r.clone()], None);
+        }
         context.exec(move |ex, _| ex.write_mapped(&r, sub, &data, discard, row, slice));
     } else if let Kind::Texture(texture) = &r.kind {
         // The memory goes with the call, as the game may map it again first.
@@ -12904,21 +13145,28 @@ unsafe extern "win64" fn ctx_end(this: *mut Context, query: *mut Query) {
 }
 
 /// A finished query's answer, written to `data`.
+/// The samples counted in occlusion result slots.
+unsafe fn visible_samples(gpu: &Gpu, slots: &[u32]) -> u64 {
+    let counts = buffer_contents(gpu.visibility.id()).cast::<u64>();
+    slots.iter().map(|&slot| *counts.add(slot as usize)).sum()
+}
+
 unsafe fn query_answer(gpu: &Gpu, query: &Query, data: *mut c_void, size: u32) -> i32 {
     if data.is_null() || size == 0 {
         return S_OK;
     }
-    let (slots, samples, time) = {
+    let (samples, time) = {
         let state = lock(&query.state);
-        (state.slots.clone(), state.samples, state.time)
+        // Read under the lock, while the query still has its slots.
+        let samples = state
+            .samples
+            .unwrap_or_else(|| visible_samples(gpu, &state.slots));
+        (samples, state.time)
     };
     let mut answer = [0u8; 88];
     match query.ty {
         QUERY_EVENT => answer[..4].copy_from_slice(&1u32.to_le_bytes()),
         QUERY_OCCLUSION | QUERY_OCCLUSION_PREDICATE => {
-            let counts = buffer_contents(gpu.visibility.id()).cast::<u64>();
-            let samples = samples
-                .unwrap_or_else(|| slots.iter().map(|&slot| *counts.add(slot as usize)).sum());
             if query.ty == QUERY_OCCLUSION {
                 answer[..8].copy_from_slice(&samples.to_le_bytes());
             } else {
@@ -13387,10 +13635,12 @@ unsafe extern "win64" fn ctx_execute_command_list(
         .iter()
         .filter_map(|q| QueryCall::new(context, q))
         .collect();
-    context.run(move |imm| {
+    let discards = list.discards.clone();
+    let at = context.run_at(move |imm| {
         let _ = (&uses, &calls);
         imm.execute(&list, restore != 0);
     });
+    note_discards(context, discards, at);
     drop(shadow);
 }
 
@@ -13594,13 +13844,10 @@ unsafe extern "win64" fn ctx_flush(this: *mut Context) {
     if context.deferred {
         return;
     }
-    context.run_once(|imm| imm.exec(|ex, _| ex.flush()));
-    // Returns once the work is sent, and what ClearState let go of is gone,
-    // though the GPU may still be running it.
-    if let Some(worker) = &context.worker {
-        FRAME_SYNCS.fetch_add(1, Relaxed);
-        worker.catch_up();
-    }
+    // As in Windows, this doesn't wait for the work to be sent. What the
+    // queue still holds is freed once the encoding thread is done with it.
+    context.ask_flush();
+    release_game_objects(context);
 }
 
 unsafe extern "win64" fn ctx_get_type(this: *mut Context) -> u32 {
@@ -13623,6 +13870,7 @@ unsafe extern "win64" fn ctx_finish_command_list(
     let commands = std::mem::take(&mut *lock(&context.commands));
     let staging = std::mem::take(&mut *lock(&context.staging));
     let queries = std::mem::take(&mut *lock(&context.queries));
+    let discards = std::mem::take(&mut *lock(&context.discards));
     lock(&context.maps).clear();
     if restore == 0 {
         lock(&context.imm).st = State::default();
@@ -13634,6 +13882,7 @@ unsafe extern "win64" fn ctx_finish_command_list(
         commands,
         staging,
         queries,
+        discards,
     });
     if out.is_null() {
         return S_OK;
@@ -13653,6 +13902,8 @@ pub struct CommandList {
     staging: Vec<Ref<Resource>>,
     /// The queries it begins and ends, once each call.
     queries: Vec<Ref<Query>>,
+    /// The dynamic buffers it maps with WRITE_DISCARD.
+    discards: Vec<Ref<Resource>>,
 }
 
 static COMMAND_LIST_IIDS: [Guid; 2] = [IID_D3D11_DEVICE_CHILD, IID_D3D11_COMMAND_LIST];
@@ -13791,6 +14042,9 @@ pub struct SwapChain {
     /// How long the last Present waited for the encoding thread, which the
     /// next frame's row in the frame log shows, as it held that frame up.
     behind_ns: AtomicU64,
+    /// How long the last Present took on the game's thread, which the
+    /// next frame's row adds to its time on the encoding thread.
+    present_ns: AtomicU64,
     frame_rate: Mutex<FrameRate>,
     /// The layer we set up, and how: (layer, pixel format, width, height).
     layer: Mutex<(usize, u64, u32, u32)>,
@@ -13826,12 +14080,11 @@ static SWAP_CHAIN_VTBL: Vtbl<18> = Vtbl([
     swap_chain_get_last_present_count as *const c_void,
 ]);
 
-fn window_layer(window: usize) -> Option<Id> {
+fn window_layer(window: usize) -> Option<Mtl> {
     let provider = (*LAYER_PROVIDER
         .read()
         .unwrap_or_else(PoisonError::into_inner))?;
-    let layer = provider(window);
-    (!layer.is_null()).then_some(layer)
+    Mtl::owned(provider(window))
 }
 
 /// A layer's size in pixels.
@@ -13889,8 +14142,8 @@ unsafe fn window_size(desc: &mut SwapChainDesc) {
     if desc.BufferDesc.Width != 0 && desc.BufferDesc.Height != 0 {
         return;
     }
-    let size =
-        window_layer(desc.OutputWindow).and_then(|layer| autoreleasepool(|| layer_size(layer)));
+    let size = window_layer(desc.OutputWindow)
+        .and_then(|layer| autoreleasepool(|| layer_size(layer.id())));
     let (width, height) = size.unwrap_or((1280, 720));
     if desc.BufferDesc.Width == 0 {
         desc.BufferDesc.Width = width;
@@ -13924,6 +14177,7 @@ unsafe fn new_swap_chain(
         buffer: Mutex::new(Some(buffer)),
         presents: AtomicU32::new(0),
         behind_ns: AtomicU64::new(0),
+        present_ns: AtomicU64::new(0),
         frame_rate: Mutex::new(FrameRate::default()),
         layer: Mutex::new((0, 0, 0, 0)),
         upscaling: Mutex::default(),
@@ -13948,8 +14202,9 @@ unsafe extern "win64" fn swap_chain_get_device(
 }
 
 /// Gets the window's layer ready to show this swap chain's frames.
-unsafe fn setup_layer(chain: &SwapChain, desc: &SwapChainDesc) -> Option<Id> {
-    let layer = window_layer(desc.OutputWindow)?;
+unsafe fn setup_layer(chain: &SwapChain, desc: &SwapChainDesc) -> Option<Mtl> {
+    let kept = window_layer(desc.OutputWindow)?;
+    let layer = kept.id();
     let pixel = layer_pixel(desc.BufferDesc.Format);
     let back = (desc.BufferDesc.Width, desc.BufferDesc.Height);
     // In full screen, a back buffer smaller than the layer is shown at the
@@ -13996,7 +14251,7 @@ unsafe fn setup_layer(chain: &SwapChain, desc: &SwapChainDesc) -> Option<Id> {
         let filter = if nearest { "nearest" } else { "linear" };
         msg!(layer, "setMagnificationFilter:", crate::objc::string(filter) => Id; ());
     }
-    Some(layer)
+    Some(kept)
 }
 
 /// The size of a swap chain's drawables: its back buffer's, or the
@@ -14027,6 +14282,20 @@ unsafe fn show_as_sdr(layer: Id, pixel: u64) {
 }
 
 unsafe extern "win64" fn swap_chain_present(this: *mut SwapChain, sync: u32, flags: u32) -> i32 {
+    let called = Instant::now();
+    // Kept past the Present, which may let go of the swap chain's device.
+    let context = (*this).device.context().clone();
+    let result = present(this, sync, flags, called);
+    let objects = context.worker.as_ref().map(|w| take_game_releases(w));
+    drop(context);
+    // Last, as this can free any of our objects.
+    for object in objects.into_iter().flatten() {
+        release_unknown(object as *mut c_void);
+    }
+    result
+}
+
+unsafe fn present(this: *mut SwapChain, sync: u32, flags: u32, called: Instant) -> i32 {
     let chain = &*this;
     // DXGI_PRESENT_TEST only asks whether the window is visible.
     if flags & 1 != 0 {
@@ -14036,41 +14305,63 @@ unsafe extern "win64" fn swap_chain_present(this: *mut SwapChain, sync: u32, fla
         return DXGI_ERROR_INVALID_CALL;
     };
     let desc = *lock(&chain.desc);
-    let latency = chain.device.latency.load(Relaxed);
     // Kept until the encoding thread has shown the frame, in case the
     // window goes first.
-    let layer = autoreleasepool(|| setup_layer(chain, &desc)).and_then(|layer| Mtl::retain(layer));
+    let layer = autoreleasepool(|| setup_layer(chain, &desc));
     chain.presents.fetch_add(1, Relaxed);
-    let behind_ns = chain.behind_ns.swap(0, Relaxed);
     let Some(chain) = Ref::from_raw(this) else {
         return S_OK;
     };
     let context = chain.device.context().clone();
+    // A second swap chain's frames don't count as the game's frames.
+    let followed = FRAME_CHAIN.load(Relaxed);
+    let followed = followed == 0 || followed == chain.ptr() as usize;
+    let latency = chain.device.latency.load(Relaxed);
+    let (ahead, on_gpu) = match &context.worker {
+        Some(_) => frames_in_flight(latency),
+        None => (0, latency.max(1)),
+    };
+    let waited_ns = chain.behind_ns.swap(0, Relaxed);
+    let game_ns = chain.present_ns.swap(0, Relaxed);
     let shown = chain.clone();
     context.run_once(move |imm| {
         let start = Instant::now();
-        imm.exec(|ex, _| {
-            ex.present(
-                &buffer,
-                layer.as_ref().map(Mtl::id),
-                &shown.upscaling,
-                sync,
-                latency,
-            )
+        // Its own pool, so drawables go back every frame.
+        autoreleasepool(|| {
+            imm.exec(|ex, _| {
+                ex.present(
+                    &buffer,
+                    layer.as_ref().map(Mtl::id),
+                    &shown.upscaling,
+                    sync,
+                    on_gpu,
+                )
+            })
         });
-        frame_done(&shown, start, behind_ns);
+        let present = start.elapsed() + Duration::from_nanos(game_ns);
+        frame_done(&shown, present, waited_ns);
     });
-    if let Some(worker) = &context.worker {
-        // One frame is often slow on its own, and a second in the queue
-        // takes it up, as long as the game allows that latency.
-        let behind = worker.end_frame(latency.clamp(1, FRAMES_AHEAD) as usize);
+    if let Some(worker) = context.worker.as_ref().filter(|_| followed) {
+        let behind = worker.end_frame(ahead as usize);
         chain.behind_ns.store(behind.as_nanos() as u64, Relaxed);
     }
+    chain
+        .present_ns
+        .store(called.elapsed().as_nanos() as u64, Relaxed);
     S_OK
 }
 
 /// The most frames the game can record ahead of the encoding thread.
 const FRAMES_AHEAD: u32 = 2;
+
+/// How many frames the game may record ahead of the encoding thread, and
+/// how many the GPU may have after that, so that together they keep to the
+/// game's maximum frame latency, 3 unless it sets another. Each is at
+/// least 1.
+pub fn frames_in_flight(latency: u32) -> (u32, u32) {
+    let ahead = latency.saturating_sub(1).clamp(1, FRAMES_AHEAD);
+    (ahead, latency.saturating_sub(ahead).max(1))
+}
 
 /// The swap chain whose frames the counts and the frame log follow, so a
 /// second one doesn't mix its frames in. 0 until one presents.
@@ -14083,8 +14374,9 @@ impl Drop for SwapChain {
     }
 }
 
-/// Logs a frame that was just shown, which took from `start`.
-fn frame_done(chain: &SwapChain, start: Instant, behind_ns: u64) {
+/// Logs a frame that was just shown, whose Present took `present`, on the
+/// game's thread and the encoding thread together.
+fn frame_done(chain: &SwapChain, present: Duration, behind_ns: u64) {
     let me = chain as *const SwapChain as usize;
     if let Err(followed) = FRAME_CHAIN.compare_exchange(0, me, Relaxed, Relaxed)
         && followed != me
@@ -14099,7 +14391,7 @@ fn frame_done(chain: &SwapChain, start: Instant, behind_ns: u64) {
     if let Some(log) = frame_log() {
         let now = Instant::now();
         let counts = crate::frames::Frame {
-            present_ms: now.saturating_duration_since(start).as_secs_f64() * 1000.0,
+            present_ms: present.as_secs_f64() * 1000.0,
             draws,
             wait_ms: wait_ns as f64 / 1e6,
             encoders: encoders[COUNT_RENDER] + encoders[COUNT_BLIT] + encoders[COUNT_COMPUTE],
@@ -14271,14 +14563,26 @@ unsafe extern "win64" fn swap_chain_resize_buffers(
     }
     desc.Flags = flags;
     window_size(&mut desc);
+    crate::log!(
+        "d3d11: ResizeBuffers to {} by {}",
+        desc.BufferDesc.Width,
+        desc.BufferDesc.Height
+    );
     let mut buffer = lock(&chain.buffer);
-    // Let the old back buffer go once the GPU is done with it. After the
-    // encoding thread catches up, only the game can still hold it.
+    // Let the old back buffer go once the GPU is done with it.
     chain.device.context().locked().exec(|ex, _| ex.flush());
+    // As in Windows, the game must let go of the old back buffer and its
+    // views first.
     if let Some(old) = &*buffer
-        && old.header().refs.load(Relaxed) > 1
+        && (old.header().game.load(Relaxed) > 0 || old.game_views.load(Relaxed) > 0)
     {
-        log_once("the game resized its swap chain while still using the old back buffer");
+        crate::log!(
+            "d3d11: ResizeBuffers fails, as the game still holds {} references to the old \
+             back buffer and {} of its views",
+            old.header().game.load(Relaxed),
+            old.game_views.load(Relaxed)
+        );
+        return DXGI_ERROR_INVALID_CALL;
     }
     match new_back_buffer(&chain.device, &desc) {
         Ok(new) => {

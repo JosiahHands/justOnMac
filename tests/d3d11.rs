@@ -2240,6 +2240,57 @@ fn maps_see_what_a_command_list_copied() {
     }
 }
 
+/// A command list's WRITE_DISCARD gives a busy buffer new memory, and a
+/// later WRITE_NO_OVERWRITE on the immediate context writes that memory.
+#[test]
+fn maps_after_a_command_list_discard_write_its_memory() {
+    let gfx = Gfx::new();
+    unsafe {
+        let mut deferred = null_mut();
+        assert_eq!(
+            call!(gfx.device, DEV_CREATE_DEFERRED_CONTEXT, 0u32 => u32, &mut deferred => *mut P; i32),
+            0
+        );
+        let vb = gfx.buffer(&[0u8; 32], BIND_VERTEX_BUFFER, USAGE_DYNAMIC, CPU_WRITE);
+        let map = |context: P, ty: u32, at: usize, value: u8| {
+            let mut mapped = MappedSubresource {
+                pData: null_mut(),
+                RowPitch: 0,
+                DepthPitch: 0,
+            };
+            assert_eq!(
+                call!(context, CTX_MAP, vb => P, 0u32 => u32, ty => u32, 0u32 => u32, &mut mapped => *mut MappedSubresource; i32),
+                0
+            );
+            std::ptr::write_bytes(mapped.pData.cast::<u8>().add(at), value, 16);
+            call!(context, CTX_UNMAP, vb => P, 0u32 => u32; ());
+        };
+        // A copy the GPU hasn't run yet keeps the buffer busy, so the
+        // list's discard has to give it new memory.
+        let other = gfx.buffer(&[0u8; 32], BIND_VERTEX_BUFFER, USAGE_DEFAULT, 0);
+        call!(gfx.context, CTX_COPY_RESOURCE, other => P, vb => P; ());
+        map(deferred, MAP_WRITE_DISCARD, 0, 7);
+        let mut list = null_mut();
+        assert_eq!(
+            call!(deferred, CTX_FINISH_COMMAND_LIST, 0i32 => i32, &mut list => *mut P; i32),
+            0
+        );
+        call!(gfx.context, CTX_EXECUTE_COMMAND_LIST, list => P, 0i32 => i32; ());
+        map(gfx.context, MAP_WRITE_NO_OVERWRITE, 16, 9);
+        let words = gfx.read_buffer(vb, 32);
+        assert_eq!(
+            words,
+            [0x07070707; 4]
+                .into_iter()
+                .chain([0x09090909; 4])
+                .collect::<Vec<_>>()
+        );
+        for object in [list, other, vb, deferred] {
+            release(object);
+        }
+    }
+}
+
 /// Direct3D's floats keep NaN and infinity, and HLSL relies on it: `isnan(x)`
 /// is `x != x`, `max` and `min` with a NaN give the other value, and
 /// `saturate` of a NaN is 0. Shaders build with Metal's fast math, so
@@ -2392,7 +2443,19 @@ fn objects_keep_private_data_and_their_device() {
 static LAYER: OnceLock<usize> = OnceLock::new();
 
 fn test_layer(_window: usize) -> *mut c_void {
-    *LAYER.get().unwrap() as *mut c_void
+    let layer = *LAYER.get().unwrap() as Id;
+    // Layer providers give a retained layer.
+    unsafe { send!(layer, "retain") }
+}
+
+/// The frames the game records ahead and the GPU's keep to the maximum
+/// frame latency, 3 by default.
+#[test]
+fn frames_in_flight_keep_to_the_frame_latency() {
+    assert_eq!(frames_in_flight(3), (2, 1));
+    assert_eq!(frames_in_flight(2), (1, 1));
+    assert_eq!(frames_in_flight(1), (1, 1));
+    assert_eq!(frames_in_flight(16), (2, 14));
 }
 
 #[test]
@@ -2479,8 +2542,17 @@ fn swap_chains_present_into_a_metal_layer() {
         assert_eq!(device, gfx.device);
         release(device);
 
-        // Resizing makes a new back buffer.
+        // Resizing makes a new back buffer, once the game has let go of
+        // the old one and its views.
+        const INVALID_CALL: i32 = 0x887A0001_u32 as i32;
+        let resize = || call!(chain, SWAP_RESIZE_BUFFERS, 0u32 => u32, 128u32 => u32, 96u32 => u32, 0u32 => u32, 0u32 => u32; i32);
+        release(back);
+        assert_eq!(resize(), INVALID_CALL, "the game holds a view");
+        let mut again = null_mut();
+        call!(rtv, VIEW_GET_RESOURCE, &mut again => *mut P; ());
         release(rtv);
+        assert_eq!(resize(), INVALID_CALL, "the game holds the buffer");
+        back = again;
         release(back);
         assert_eq!(
             call!(chain, SWAP_RESIZE_BUFFERS, 0u32 => u32, 128u32 => u32, 96u32 => u32, 0u32 => u32, 0u32 => u32; i32),
@@ -4177,13 +4249,17 @@ fn the_encoding_thread_can_free_the_device() {
         call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &rtv => *const P, null_mut::<c_void>() => P; ());
         release(rtv);
         release(texture);
-        // Unbinding it frees it on the encoding thread, which frees the
-        // device.
+        // Unbinding it frees it on the encoding thread. The holder, the
+        // game's object, is released on the game's thread at its next
+        // Flush or Present, which frees the device.
         call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 0u32 => u32, null::<P>() => *const P, null_mut::<c_void>() => P; ());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while refs(watch) != 1 {
             assert!(std::time::Instant::now() < deadline, "the device is freed");
             std::thread::sleep(std::time::Duration::from_millis(1));
+            if refs(watch) != 1 {
+                call!(gfx.context, CTX_FLUSH; ());
+            }
         }
     }
 }

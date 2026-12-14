@@ -162,7 +162,7 @@ macro_rules! variadic {
 pub fn connect() {
     // Swap chains draw into the Metal layer of the game's window.
     d3d11::set_layer_provider(|hwnd| {
-        user32::metal_layer(hwnd).map_or(std::ptr::null_mut(), |layer| layer.cast())
+        user32::retained_metal_layer(hwnd).map_or(std::ptr::null_mut(), |layer| layer.cast())
     });
     // DXGI changes the window, and the display mode for full screen.
     d3d11::set_target_handler(user32::set_swap_chain_target);
