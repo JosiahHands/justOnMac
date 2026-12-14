@@ -129,6 +129,21 @@ fn is_minimized(hwnd: usize) -> bool {
     check.is_some_and(|check| check(hwnd))
 }
 
+static LEAVING_CHECK: RwLock<Option<MinimizedCheck>> = RwLock::new(None);
+
+/// Tells swap chains how to know whether DXGI is taking a window out of
+/// full screen. Nothing else changes the window until it's done.
+pub fn set_leaving_check(check: MinimizedCheck) {
+    *LEAVING_CHECK
+        .write()
+        .unwrap_or_else(PoisonError::into_inner) = Some(check);
+}
+
+fn is_leaving(hwnd: usize) -> bool {
+    let check = *LEAVING_CHECK.read().unwrap_or_else(PoisonError::into_inner);
+    check.is_some_and(|check| check(hwnd))
+}
+
 /// Windows that DXGI took out of full screen when the game lost the focus.
 /// Their swap chains say they're windowed from then on, as on Windows.
 static LEFT_FULL_SCREEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -14903,6 +14918,12 @@ fn take_left(hwnd: usize, back: bool) -> bool {
     take.map(|index| left.swap_remove(index)).is_some()
 }
 
+/// Whether a frame for `hwnd` would bring it back to full screen: DXGI
+/// left it, and it's no longer minimised.
+fn coming_back(hwnd: usize) -> bool {
+    lock(&LEFT_FULL_SCREEN).contains(&hwnd) && !is_minimized(hwnd)
+}
+
 impl SwapChain {
     /// Catches up with DXGI having left full screen while the game was away,
     /// once the game asks about it.
@@ -14924,7 +14945,10 @@ impl SwapChain {
     /// it can't tell this from Windows.
     fn come_back(&self, desc: &SwapChainDesc) {
         // While another call changes the window, it stays left for later.
-        if !self.fullscreen.load(Relaxed) || self.changing.load(Acquire) {
+        if !self.fullscreen.load(Relaxed)
+            || self.changing.load(Acquire)
+            || !coming_back(desc.OutputWindow)
+        {
             return;
         }
         changing_target(self, || {
@@ -15255,6 +15279,11 @@ unsafe extern "win64" fn swap_chain_set_fullscreen_state(
     _output: *mut c_void,
 ) -> i32 {
     let chain = &*this;
+    // A call from the window procedure while DXGI takes the window out of
+    // full screen waits, rather than undoing that.
+    if is_leaving(lock(&chain.desc).OutputWindow) {
+        return DXGI_STATUS_MODE_CHANGE_IN_PROGRESS;
+    }
     chain.catch_up();
     let on = fullscreen != 0;
     changing_target(chain, || {
@@ -15281,7 +15310,7 @@ unsafe extern "win64" fn swap_chain_set_fullscreen_state(
 /// it, as DXGI does: the window then has only one change at a time, and DXGI
 /// keeps up with it.
 fn changing_target(chain: &SwapChain, change: impl FnOnce()) -> i32 {
-    if chain.changing.swap(true, Acquire) {
+    if is_leaving(lock(&chain.desc).OutputWindow) || chain.changing.swap(true, Acquire) {
         return DXGI_STATUS_MODE_CHANGE_IN_PROGRESS;
     }
     struct Done<'a>(&'a AtomicBool);

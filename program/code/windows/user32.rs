@@ -1170,6 +1170,11 @@ fn leaving(hwnd: usize) -> bool {
     lock_leaving().contains(&hwnd)
 }
 
+/// Whether DXGI is taking `hwnd` out of full screen.
+pub fn is_leaving_full_screen(hwnd: usize) -> bool {
+    leaving(hwnd)
+}
+
 /// Tells the window's swap chain that it left full screen.
 fn tell_left(hwnd: usize) {
     if let Some(handler) = FULL_SCREEN_LEFT.get() {

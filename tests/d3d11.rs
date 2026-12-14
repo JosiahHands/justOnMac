@@ -2658,12 +2658,22 @@ static TARGETS: Mutex<Vec<(usize, WindowTarget)>> = Mutex::new(Vec::new());
 static INTERRUPT: AtomicUsize = AtomicUsize::new(0);
 static INTERRUPTED: AtomicI32 = AtomicI32::new(0);
 
-/// What the next window change runs, as a game's window procedure would.
-static DURING_CHANGE: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+/// What the next change of a window runs, as a game's window procedure
+/// would, by window.
+type DuringChange = (usize, Box<dyn FnOnce() + Send>);
+static DURING_CHANGE: Mutex<Vec<DuringChange>> = Mutex::new(Vec::new());
+
+fn during_change(window: usize, work: impl FnOnce() + Send + 'static) {
+    DURING_CHANGE.lock().unwrap().push((window, Box::new(work)));
+}
 
 fn record_target(window: usize, target: WindowTarget) {
     TARGETS.lock().unwrap().push((window, target));
-    let during = DURING_CHANGE.lock().unwrap().take();
+    let during = {
+        let mut during = DURING_CHANGE.lock().unwrap();
+        let i = during.iter().position(|&(of, _)| of == window);
+        i.map(|i| during.remove(i).1)
+    };
     if let Some(during) = during {
         during();
     }
@@ -2927,6 +2937,13 @@ fn windowed_resize_target_resizes_the_window() {
 /// The test windows that are minimised.
 static MINIMIZED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
+/// The test windows that DXGI is taking out of full screen.
+static LEAVING: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+fn test_window_leaving(hwnd: usize) -> bool {
+    LEAVING.lock().unwrap().contains(&hwnd)
+}
+
 fn test_window_minimized(hwnd: usize) -> bool {
     MINIMIZED.lock().unwrap().contains(&hwnd)
 }
@@ -3026,6 +3043,75 @@ fn swap_chains_come_back_to_full_screen_in_the_mode_the_game_picked() {
     }
 }
 
+/// The game can't go back to full screen from its window procedure while
+/// DXGI takes the window out, as for the WM_SIZE of putting it back: it
+/// hears that a change is in progress, and the window stays left.
+#[test]
+fn swap_chains_wait_for_dxgi_to_leave_full_screen() {
+    let gfx = Gfx::new();
+    let window = 0x7015;
+    set_minimized_check(test_window_minimized);
+    set_leaving_check(test_window_leaving);
+    unsafe {
+        let objects = target_swap_chain(&gfx, window, true, 0);
+        let chain = objects[0];
+        assert_eq!(set_full_screen(chain, true), 0);
+        LEAVING.lock().unwrap().push(window);
+        left_full_screen(window);
+        let before = targets_of(window).len();
+        assert_eq!(
+            set_full_screen(chain, true),
+            DXGI_STATUS_MODE_CHANGE_IN_PROGRESS
+        );
+        assert_eq!(
+            resize_target(chain, 640, 480),
+            DXGI_STATUS_MODE_CHANGE_IN_PROGRESS
+        );
+        assert_eq!(targets_of(window).len(), before, "the window didn't change");
+        LEAVING.lock().unwrap().retain(|&w| w != window);
+        minimize(window, true);
+        assert!(!is_full_screen(chain), "it left");
+        minimize(window, false);
+        objects.into_iter().for_each(|object| _ = release(object));
+    }
+}
+
+/// A frame that brings nothing back doesn't hold up the game's own window
+/// changes from another thread.
+#[test]
+fn frames_dont_hold_up_window_changes() {
+    let gfx = Gfx::new();
+    let window = 0x7016;
+    set_minimized_check(test_window_minimized);
+    unsafe {
+        let objects = target_swap_chain(&gfx, window, true, 0);
+        let chain = objects[0];
+        assert_eq!(set_full_screen(chain, true), 0);
+        let at = chain as usize;
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = done.clone();
+        let presenter = thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                call!(at as P, SWAP_PRESENT, 0u32 => u32, 0u32 => u32; i32);
+            }
+        });
+        let start = Instant::now();
+        let mut refused = 0;
+        while start.elapsed() < Duration::from_millis(500) {
+            if set_full_screen(chain, true) != 0 {
+                refused += 1;
+            }
+        }
+        done.store(true, Ordering::Relaxed);
+        presenter.join().unwrap();
+        assert_eq!(
+            refused, 0,
+            "SetFullscreenState heard a change was in progress"
+        );
+        objects.into_iter().for_each(|object| _ = release(object));
+    }
+}
+
 /// A frame shown while another call changes the window can't bring it back
 /// to full screen, so the next frame does.
 #[test]
@@ -3040,11 +3126,11 @@ fn swap_chains_come_back_after_a_window_change() {
         // DXGI leaves full screen while the game resizes it, and the game's
         // window procedure shows a frame.
         let at = chain as usize;
-        *DURING_CHANGE.lock().unwrap() = Some(Box::new(move || {
+        during_change(window, move || {
             left_full_screen(window);
             let code = call!(at as P, SWAP_PRESENT, 0u32 => u32, 0u32 => u32; i32);
             assert_eq!(code, 0);
-        }));
+        });
         assert_eq!(resize_target(chain, 640, 480), 0);
         let before = targets_of(window).len();
         assert_eq!(call!(chain, SWAP_PRESENT, 0u32 => u32, 0u32 => u32; i32), 0);

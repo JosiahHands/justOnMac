@@ -168,6 +168,7 @@ pub fn connect() {
     d3d11::set_target_handler(user32::set_swap_chain_target);
     d3d11::set_full_screen_check(user32::is_full_screen);
     d3d11::set_minimized_check(user32::is_minimized);
+    d3d11::set_leaving_check(user32::is_leaving_full_screen);
     user32::set_full_screen_left(d3d11::left_full_screen);
     // Releases of the game's objects that ended encoding threads left.
     user32::set_message_check(d3d11::release_orphans);
