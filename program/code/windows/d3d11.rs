@@ -1137,6 +1137,25 @@ pub unsafe fn has_encoding_thread(context: *mut c_void) -> bool {
     unsafe { (*context.cast::<Context>()).worker.is_some() }
 }
 
+/// What [`when_frames_wait`] runs.
+static FRAME_WAIT: Mutex<Option<Box<dyn FnMut() + Send>>> = Mutex::new(None);
+static FRAME_WAIT_SET: AtomicBool = AtomicBool::new(false);
+
+/// Runs `work` each time a Present on the game's thread starts to wait for
+/// an earlier frame's GPU work. For tests.
+pub fn when_frames_wait(work: impl FnMut() + Send + 'static) {
+    *lock(&FRAME_WAIT) = Some(Box::new(work));
+    FRAME_WAIT_SET.store(true, Relaxed);
+}
+
+fn frame_waits() {
+    if FRAME_WAIT_SET.load(Relaxed)
+        && let Some(work) = lock(&FRAME_WAIT).as_mut()
+    {
+        work();
+    }
+}
+
 /// A hold on the GPU from [`hold_gpu`], until it opens. For tests.
 pub struct GpuGate(Mtl);
 
@@ -11044,6 +11063,10 @@ impl Exec {
         self.frames.push_back(frame);
         while self.frames.len() > latency.max(1) as usize {
             let oldest = self.frames.pop_front().unwrap_or(0);
+            // With an encoding thread, the game's wait is in `end_frame`.
+            if ENCODER_THREAD.get() == 0 {
+                frame_waits();
+            }
             self.wait(oldest);
         }
     }
@@ -12513,6 +12536,7 @@ impl Worker {
                 serial
             };
             if let Some(serial) = serial {
+                frame_waits();
                 unsafe { gpu.wait_sent(serial) };
             }
         }

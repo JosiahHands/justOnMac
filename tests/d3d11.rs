@@ -3088,7 +3088,7 @@ fn frames_dont_hold_up_window_changes() {
         let chain = objects[0];
         assert_eq!(set_full_screen(chain, true), 0);
         let at = chain as usize;
-        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
         let stop = done.clone();
         let presenter = thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
@@ -3182,6 +3182,16 @@ unsafe fn pace_gated_frames(threaded: &str) {
     });
     let gfx = Gfx::new();
     unsafe {
+        assert_eq!(d3d11::has_encoding_thread(gfx.context), threaded == "1");
+        // A Present's wait for the frame before opens that frame's gate.
+        static WAITED_FOR: Mutex<Option<d3d11::GpuGate>> = Mutex::new(None);
+        static OPENED: AtomicBool = AtomicBool::new(false);
+        d3d11::when_frames_wait(|| {
+            if let Some(gate) = WAITED_FOR.lock().unwrap().take() {
+                OPENED.store(true, Ordering::SeqCst);
+                gate.open();
+            }
+        });
         let mut dxgi = null_mut();
         call!(gfx.device, QUERY_INTERFACE, &IID_DXGI_DEVICE1 => *const [u8; 16], &mut dxgi => *mut P; i32);
         assert_eq!(
@@ -3216,26 +3226,25 @@ unsafe fn pace_gated_frames(threaded: &str) {
             call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
             let ended = event();
             call!(gfx.context, CTX_END, ended => P; ());
-            // Present waits for the frame before, whose gate opens a little
-            // later, and not for this one, whose gate stays shut.
-            let opened = Arc::new(AtomicBool::new(false));
+            // Present waits for the frame before, whose gate its wait
+            // opens, and not for this one, whose gate stays shut.
+            OPENED.store(false, Ordering::SeqCst);
             let before = last.take().map(|(query, gate)| {
-                let opened = opened.clone();
-                let opener = thread::spawn(move || {
-                    thread::sleep(Duration::from_millis(20));
-                    opened.store(true, Ordering::SeqCst);
-                    gate.open();
-                });
-                (query, opener)
+                *WAITED_FOR.lock().unwrap() = Some(gate);
+                query
             });
             assert_eq!(call!(chain, SWAP_PRESENT, 0u32 => u32, 0u32 => u32; i32), 0);
-            if let Some((before, opener)) = before {
+            if let Some(before) = before {
                 assert!(
-                    opened.load(Ordering::SeqCst) && done(before),
+                    OPENED.load(Ordering::SeqCst),
+                    "Present {frame} didn't wait for frame {}, threaded {threaded}",
+                    frame - 1
+                );
+                assert!(
+                    done(before),
                     "Present {frame} returned before frame {} was done on the GPU, threaded {threaded}",
                     frame - 1
                 );
-                opener.join().unwrap();
                 release(before);
             }
             last = Some((ended, gate));
