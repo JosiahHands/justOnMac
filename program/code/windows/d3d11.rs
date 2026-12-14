@@ -635,6 +635,8 @@ thread_local! {
     /// Whether this is a background compile thread, whose waits don't
     /// hold up a frame.
     static COMPILE_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether this is an encoding thread, which can't wait for itself.
+    static ENCODER_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Runs `work`, counting its time as waiting for a compile.
@@ -2820,7 +2822,10 @@ unsafe fn prebuild(work: Prebuild) {
     };
     let tessellation = hs.as_ref().and_then(|hs| hs.shader.tessellation.as_ref());
     let slot = gpu.pipe_slot(&key);
+    // Only the thread that tried counts a failure.
+    let mut tried = false;
     let made = slot.made.get_or_init(|| {
+        tried = true;
         make_pipeline(
             &gpu,
             &key,
@@ -2832,7 +2837,7 @@ unsafe fn prebuild(work: Prebuild) {
         )
         .map(Arc::new)
     });
-    if made.is_none() {
+    if made.is_none() && tried {
         gpu.pipe_failed(&key, &slot);
     }
 }
@@ -4046,36 +4051,49 @@ impl Device {
 /// which frees the device unless the game still holds one of its objects.
 /// Getting the device from that object works as before.
 unsafe extern "win64" fn device_release(this: *mut Device) -> u32 {
-    let internal = lock(&(*this).internal);
+    let mut internal = lock(&(*this).internal);
     let left = (*this).head.refs.fetch_sub(1, AcqRel) - 1;
-    let unowned = left == *internal;
+    // Once only our own references are left, it lets go of what the
+    // immediate context holds. A reference of its own keeps the device
+    // until then, as the encoding thread may let go of the others.
+    let keep = (left != 0 && left == *internal).then(|| {
+        add_ref(this.cast());
+        *internal += 1;
+        Ref(NonNull::new_unchecked(this))
+    });
     drop(internal);
     if left == 0 {
         ((*this).head.free)(this.cast());
-    } else if unowned {
-        unbind_all(this);
+    } else if let Some(keep) = keep {
+        unbind_all(keep);
     }
     left
 }
 
 /// Lets go of everything the immediate context holds, once the work it
-/// has recorded is sent to the GPU. That may free the device.
-unsafe fn unbind_all(device: *mut Device) {
-    let Some(context) = (*device).context.get() else {
+/// has recorded is sent to the GPU, then of `device`, which may free it.
+unsafe fn unbind_all(device: Ref<Device>) {
+    let Some(context) = device.context.get().cloned() else {
         return;
     };
-    // The encoding thread lets go after the calls before, which may free
-    // the device and its context before this returns.
     if let Some(worker) = context.worker.clone() {
         drop(std::mem::take(&mut *lock(&context.shadow)));
-        context.run_once(|imm| {
+        context.run_once(move |imm| {
             let state = std::mem::take(&mut imm.st);
             let occlusion = imm.ex.as_mut().and_then(|ex| {
                 autoreleasepool(|| ex.flush());
+                // They hold the device. Their answers come from their slots.
+                ex.counting.clear();
                 ex.occlusion.take()
             });
             drop((state, occlusion));
+            // Last, as it may free the device and its context.
+            drop(device);
         });
+        drop(context);
+        // The game can get here from the encoding thread, when it lets go
+        // of an object that held one of its own. That thread runs this
+        // call after the one it's in, and can't wait for itself.
         worker.catch_up();
         return;
     }
@@ -4087,10 +4105,12 @@ unsafe fn unbind_all(device: *mut Device) {
     let state = std::mem::take(&mut imm.st);
     let occlusion = imm.ex.as_mut().and_then(|ex| {
         autoreleasepool(|| ex.flush());
+        ex.counting.clear();
         ex.occlusion.take()
     });
     drop(imm);
-    drop((state, occlusion));
+    drop((state, occlusion, context));
+    drop(device);
 }
 
 unsafe extern "win64" fn device_query_interface(
@@ -4566,6 +4586,8 @@ pub struct Resource {
     /// Calls the encoding thread hasn't run yet that use it, counted for
     /// staging resources only (see `QueuedUse`).
     queued: AtomicU32,
+    /// The encoding thread's queue position of the last of those calls.
+    last_queued: AtomicU64,
     eviction: AtomicU32,
     /// SetResourceMinLOD's clamp, which only GetResourceMinLOD reads.
     min_lod: AtomicU32,
@@ -4914,6 +4936,7 @@ unsafe fn new_buffer_resource(
         written: AtomicU64::new(0),
         main_written: AtomicU64::new(0),
         queued: AtomicU32::new(0),
+        last_queued: AtomicU64::new(0),
         eviction: AtomicU32::new(0),
         min_lod: AtomicU32::new(0),
         buffer_id: AtomicPtr::new(buffer.id()),
@@ -5069,6 +5092,7 @@ unsafe fn new_texture_resource(
         written: AtomicU64::new(0),
         main_written: AtomicU64::new(0),
         queued: AtomicU32::new(0),
+        last_queued: AtomicU64::new(0),
         eviction: AtomicU32::new(0),
         min_lod: AtomicU32::new(0),
         buffer_id: AtomicPtr::new(null_mut()),
@@ -6689,6 +6713,8 @@ struct QueryState {
     ended: bool,
     /// Where Metal counted samples, one slot per render pass.
     slots: Vec<u32>,
+    /// Their sum once the GPU finished, as the slots go round again.
+    samples: Option<u64>,
     time: u64,
 }
 
@@ -7116,6 +7142,9 @@ struct Exec {
     /// Whether a side command buffer is in place, between two
     /// [`Exec::swap_side`]s.
     in_side: bool,
+    /// Occlusion queries that ended, with their command buffers, whose
+    /// counts to keep once the GPU finishes.
+    counting: VecDeque<(u64, Ref<Query>)>,
 }
 
 /// The side command buffer that runs vertex shaders into buffers.
@@ -7326,6 +7355,39 @@ impl GpuTimes {
 /// Raises a resource's serial to `to`. Only the encoding side writes them,
 /// so looking first saves writing memory the game's threads read, for each
 /// draw.
+/// The targets and size of the pass a draw goes into.
+fn pass_key(state: &State) -> PassKey {
+    let mut key = PassKey {
+        colors: [None; RT_SLOTS],
+        depth: None,
+        width: 0,
+        height: 0,
+    };
+    for (slot, view) in key.colors.iter_mut().zip(&state.rtvs) {
+        *slot = view.as_ref().map(|view| view.target());
+    }
+    key.depth = state.dsv.as_ref().map(|view| view.target());
+    let first = key
+        .colors
+        .iter()
+        .flatten()
+        .chain(key.depth.iter())
+        .next()
+        .copied();
+    match first {
+        Some(target) => {
+            key.width = target.width;
+            key.height = target.height;
+        }
+        None => {
+            let viewport = state.viewports.first().copied().unwrap_or_default();
+            key.width = (viewport.TopLeftX + viewport.Width).max(1.0) as u32;
+            key.height = (viewport.TopLeftY + viewport.Height).max(1.0) as u32;
+        }
+    }
+    key
+}
+
 fn raise(serial: &AtomicU64, to: u64) {
     if serial.load(Relaxed) < to {
         serial.store(to, Relaxed);
@@ -7425,6 +7487,7 @@ impl Exec {
             dump: None,
             burst: None,
             in_side: false,
+            counting: VecDeque::new(),
         }
     }
 
@@ -7647,7 +7710,19 @@ impl Exec {
 
     /// Notes which command buffers the GPU has finished.
     unsafe fn poll(&mut self) -> u64 {
-        self.gpu.poll()
+        let completed = self.gpu.poll();
+        while let Some((serial, _)) = self.counting.front()
+            && *serial <= completed
+        {
+            let (serial, query) = self.counting.pop_front().unwrap();
+            let mut state = lock(&query.state);
+            // Unless it began again since.
+            if state.ended && state.serial == serial {
+                let counts = buffer_contents(self.gpu.visibility.id()).cast::<u64>();
+                state.samples = Some(state.slots.iter().map(|&s| *counts.add(s as usize)).sum());
+            }
+        }
+        completed
     }
 
     unsafe fn done(&mut self, serial: u64) -> bool {
@@ -7730,6 +7805,9 @@ impl Exec {
         self.end_encoder();
         self.broke(Broke::Clear);
         for clear in &clears {
+            // Used by this command buffer, which may be later than the one
+            // the clear was asked in, so an upload waits for it.
+            self.mark(&clear.view.resource);
             self.wrote(&clear.view.resource);
             let mut key = PassKey {
                 colors: [None; RT_SLOTS],
@@ -7747,37 +7825,27 @@ impl Exec {
         }
     }
 
+    /// Sends what's encoded every so many draws, so the GPU starts on a
+    /// frame while the rest is encoded. Only before a draw that starts a
+    /// pass, and before it sets anything aside: sending drops the scratch
+    /// memory and buffers that a staged draw's steps share.
+    unsafe fn flush_if_due(&mut self, state: &State) {
+        if self.unsent_draws < flush_draws()
+            || self.in_side
+            || self.kind == ENC_RENDER && self.pass.as_ref() == Some(&pass_key(state))
+        {
+            return;
+        }
+        // Clears waiting for a pass that draws into them can go on waiting.
+        let later = std::mem::take(&mut self.clears);
+        self.flush();
+        self.clears = later;
+    }
+
     /// The render encoder for what `state` draws into, starting a pass if
     /// it changed.
     unsafe fn render(&mut self, state: &State) -> Id {
-        let mut key = PassKey {
-            colors: [None; RT_SLOTS],
-            depth: None,
-            width: 0,
-            height: 0,
-        };
-        for (slot, view) in key.colors.iter_mut().zip(&state.rtvs) {
-            *slot = view.as_ref().map(|view| view.target());
-        }
-        key.depth = state.dsv.as_ref().map(|view| view.target());
-        let first = key
-            .colors
-            .iter()
-            .flatten()
-            .chain(key.depth.iter())
-            .next()
-            .copied();
-        match first {
-            Some(target) => {
-                key.width = target.width;
-                key.height = target.height;
-            }
-            None => {
-                let viewport = state.viewports.first().copied().unwrap_or_default();
-                key.width = (viewport.TopLeftX + viewport.Width).max(1.0) as u32;
-                key.height = (viewport.TopLeftY + viewport.Height).max(1.0) as u32;
-            }
-        }
+        let key = pass_key(state);
         // Clears of other textures wait for a pass that draws into them,
         // so a draw that reads one runs them first, in a pass of their own.
         if self.kind == ENC_RENDER && self.pass.as_ref() == Some(&key) && !self.reads_cleared(state)
@@ -7806,11 +7874,6 @@ impl Exec {
         });
         self.clears = now;
         self.flush_clears();
-        // Sends what's encoded every so many draws, between passes, so the
-        // GPU starts on a frame while the rest is encoded.
-        if self.unsent_draws >= flush_draws() {
-            self.flush();
-        }
         self.clears = later;
         for view in state.rtvs.iter().flatten().chain(state.dsv.iter()) {
             self.mark(&view.resource);
@@ -8258,12 +8321,15 @@ impl Exec {
             return Some(pipe.clone());
         }
         let slot = self.gpu.pipe_slot(&key);
+        // Only the thread that tried counts a failure.
+        let mut tried = false;
         let pipe = match slot.made.get() {
             Some(pipe) => pipe.clone(),
             // Waits if a background thread is making it.
             None => compile_wait(|| {
                 slot.made
                     .get_or_init(|| {
+                        tried = true;
                         let tessellation = hs.and_then(|hs| hs.shader.tessellation.as_ref());
                         let elements = layout.map(|l| &l.elements[..]);
                         let pipe =
@@ -8277,7 +8343,9 @@ impl Exec {
             }),
         };
         let Some(pipe) = pipe else {
-            self.gpu.pipe_failed(&key, &slot);
+            if tried {
+                self.gpu.pipe_failed(&key, &slot);
+            }
             return None;
         };
         self.last_pipe = Some((key, pipe.clone(), overrides));
@@ -8405,6 +8473,7 @@ impl Exec {
     }
 
     unsafe fn draw(&mut self, state: &State, draw: Draw, indirect: Option<&Ref<Resource>>) {
+        self.flush_if_due(state);
         FRAME_DRAWS.fetch_add(1, Relaxed);
         self.unsent_draws += 1;
         let Some(vs) = state.stages[VS].shader.as_ref().and_then(|s| s.code()) else {
@@ -9505,8 +9574,9 @@ impl Exec {
                 None => return,
             },
         };
+        // Not `game_data`: only the game's Map changes what it writes, and
+        // it may already have newer memory than this replay.
         m.data = buffer_contents(fresh.id());
-        m.game_data = m.data;
         r.buffer_id.store(fresh.id(), Relaxed);
         let old = std::mem::replace(&mut m.current, fresh);
         m.spare.push_back((old, used));
@@ -10156,6 +10226,7 @@ impl Exec {
         let mut state = lock(&query.state);
         state.ended = false;
         state.slots.clear();
+        state.samples = None;
         drop(state);
         if matches!(query.ty, QUERY_OCCLUSION | QUERY_OCCLUSION_PREDICATE) {
             self.occlusion = Some(query.clone());
@@ -10178,7 +10249,12 @@ impl Exec {
         let mut state = lock(&query.state);
         state.serial = self.serial;
         state.ended = true;
+        state.samples = None;
         state.time = now_ns();
+        drop(state);
+        if matches!(query.ty, QUERY_OCCLUSION | QUERY_OCCLUSION_PREDICATE) {
+            self.counting.push_back((self.serial, query.clone()));
+        }
     }
 
     unsafe fn query_data(
@@ -11427,13 +11503,12 @@ const WORKER_SPIN: Duration = Duration::from_micros(200);
 /// Present, for JUSTONMAC_LOG.
 static FRAME_SYNCS: AtomicU32 = AtomicU32::new(0);
 
-/// How long the encoding thread had nothing to do, and how long Present
-/// waited for it, since the last Present, for the frame log.
+/// How long the encoding thread had nothing to do since the last Present,
+/// for the frame log.
 static FRAME_IDLE_NS: AtomicU64 = AtomicU64::new(0);
-static FRAME_BEHIND_NS: AtomicU64 = AtomicU64::new(0);
 
 impl Worker {
-    fn start(imm: Arc<Mutex<Imm>>) -> Arc<Worker> {
+    fn start(imm: Arc<Mutex<Imm>>) -> Option<Arc<Worker>> {
         let worker = Arc::new(Worker {
             queue: Mutex::default(),
             work: Condvar::new(),
@@ -11444,7 +11519,7 @@ impl Worker {
             last_frame: AtomicU64::new(0),
         });
         let serving = worker.clone();
-        std::thread::Builder::new()
+        let started = std::thread::Builder::new()
             .name("d3d11 encoder".into())
             .spawn(move || {
                 // The game's frame waits for this thread, so it shouldn't
@@ -11454,10 +11529,18 @@ impl Worker {
                 }
                 const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
                 unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
+                ENCODER_THREAD.set(true);
                 serving.serve(&imm)
-            })
-            .expect("the encoding thread starts");
-        worker
+            });
+        match started {
+            Ok(_) => Some(worker),
+            Err(error) => {
+                log_once(&format!(
+                    "d3d11: the encoding thread didn't start ({error}), so the game's threads encode"
+                ));
+                None
+            }
+        }
     }
 
     fn push(&self, call: impl FnOnce(&mut Imm) + Send + 'static) {
@@ -11539,6 +11622,12 @@ impl Worker {
 
     /// Waits until the thread has run `calls` calls.
     fn wait_for(&self, calls: u64) {
+        // Game code that the encoding thread runs, when it lets go of the
+        // last reference to an object the game gave it, may get here. The
+        // calls it would wait for come after the one it's in.
+        if ENCODER_THREAD.get() {
+            return;
+        }
         let start = Instant::now();
         while self.ran.load(Acquire) < calls {
             if start.elapsed() < WORKER_SPIN {
@@ -11568,11 +11657,12 @@ impl Worker {
 
     /// At a Present: lets the thread fall at most a frame behind, so the
     /// game can't run ahead of what's shown.
-    fn end_frame(&self) {
+    /// Returns how long it waited.
+    fn end_frame(&self) -> Duration {
         let previous = self.last_frame.swap(self.queued.load(Acquire), AcqRel);
         let start = Instant::now();
         self.wait_for(previous);
-        FRAME_BEHIND_NS.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+        start.elapsed()
     }
 }
 
@@ -11636,14 +11726,17 @@ pub struct Context {
     imm: Arc<Mutex<Imm>>,
     /// For the immediate context, the thread that runs its calls.
     worker: Option<Arc<Worker>>,
-    /// Whether a flush the game asked for waits for the encoding thread.
-    flush_asked: Arc<AtomicBool>,
+    /// With an encoding thread, its queue's length just after the last
+    /// flush the game asked for.
+    flush_queued: AtomicU64,
     /// With an encoding thread, the bindings as the game has set them,
     /// which may be ahead of the thread's. Getters read these.
     shadow: Mutex<State>,
     /// For a deferred context, the staging resources its calls use, which
     /// go with the command list.
     staging: Mutex<Vec<Ref<Resource>>>,
+    /// The same for the queries its calls begin and end, once each call.
+    queries: Mutex<Vec<Ref<Query>>>,
     commands: Mutex<Vec<Command>>,
     maps: Mutex<HashMap<(usize, u32), DeferredMap>>,
 }
@@ -11658,7 +11751,9 @@ fn new_context(device: Ref<Device>, deferred: bool, flags: u32) -> Ref<Context> 
         ex,
     }));
     let threaded = std::env::var("JUSTONMAC_D3D11_THREAD").map_or(true, |v| v != "0");
-    let worker = (!deferred && threaded).then(|| Worker::start(imm.clone()));
+    let worker = (!deferred && threaded)
+        .then(|| Worker::start(imm.clone()))
+        .flatten();
     Ref::new(Context {
         head: Header::new::<Context>(CONTEXT_VTBL.ptr(), &CONTEXT_IIDS),
         device: ManuallyDrop::new(device),
@@ -11666,9 +11761,10 @@ fn new_context(device: Ref<Device>, deferred: bool, flags: u32) -> Ref<Context> 
         flags,
         imm,
         worker,
-        flush_asked: Arc::default(),
+        flush_queued: AtomicU64::new(0),
         shadow: Mutex::default(),
         staging: Mutex::default(),
+        queries: Mutex::default(),
         commands: Mutex::default(),
         maps: Mutex::default(),
     })
@@ -11762,9 +11858,15 @@ impl Context {
 
     /// Changes the bindings: straight away in the game's copy, and in turn
     /// on the encoding thread.
+    ///
+    /// The game's copy stays locked until the call is queued, so threads
+    /// that use the context at once, which Direct3D doesn't allow, still
+    /// change both copies in the same order.
     fn set(&self, change: impl Fn(&mut State) + Send + Sync + 'static) {
         if self.worker.is_some() {
-            change(&mut lock(&self.shadow));
+            let mut shadow = lock(&self.shadow);
+            change(&mut shadow);
+            return self.run(move |imm| change(&mut imm.st));
         }
         self.run(move |imm| change(&mut imm.st));
     }
@@ -11782,6 +11884,7 @@ impl Context {
                 return;
             }
             change(&mut shadow);
+            return self.run(move |imm| change(&mut imm.st));
         }
         self.run(move |imm| change(&mut imm.st));
     }
@@ -11799,13 +11902,11 @@ impl Context {
         if self.worker.is_none() {
             return self.run(move |imm| copy(&mut imm.st, &data));
         }
-        {
-            let mut shadow = lock(&self.shadow);
-            if same(&shadow) {
-                return;
-            }
-            copy(&mut shadow, &data);
+        let mut shadow = lock(&self.shadow);
+        if same(&shadow) {
+            return;
         }
+        copy(&mut shadow, &data);
         self.run_once(move |imm| take(&mut imm.st, data));
     }
 
@@ -11819,16 +11920,18 @@ impl Context {
     }
 
     /// Has the encoding thread send what it has to the GPU, once however
-    /// often the game asks before it gets there.
+    /// often the game asks before it gets there, unless calls came since.
     fn ask_flush(&self) {
-        if self.flush_asked.swap(true, Relaxed) {
+        let flush = |imm: &mut Imm| imm.exec(|ex, _| unsafe { ex.flush() });
+        let Some(worker) = &self.worker else {
+            return self.run_once(flush);
+        };
+        if self.flush_queued.load(Relaxed) >= worker.queued.load(Acquire) {
             return;
         }
-        let asked = self.flush_asked.clone();
-        self.run_once(move |imm| {
-            asked.store(false, Relaxed);
-            imm.exec(|ex, _| unsafe { ex.flush() });
-        });
+        self.run_once(flush);
+        self.flush_queued
+            .fetch_max(worker.queued.load(Acquire), Relaxed);
     }
 
     /// The bindings and Metal link, once the encoding thread has run every
@@ -12416,8 +12519,12 @@ impl QueuedUse {
             }
             return None;
         }
-        context.worker.as_ref()?;
+        let worker = context.worker.as_ref()?;
         r.queued.fetch_add(1, Relaxed);
+        // The call is queued next, as only one thread may use the
+        // immediate context at a time.
+        r.last_queued
+            .fetch_max(worker.queued.load(Acquire) + 1, Relaxed);
         Some(QueuedUse(r.clone()))
     }
 }
@@ -12438,7 +12545,7 @@ unsafe fn map_staging_now(
     ty: u32,
     flags: u32,
 ) -> Option<Result<MappedSubresource, i32>> {
-    context.worker.as_ref()?;
+    let worker = context.worker.as_ref()?;
     if r.desc.usage != USAGE_STAGING
         || !matches!(ty, MAP_READ | MAP_WRITE | MAP_READ_WRITE)
         || matches!(r.kind, Kind::Texture(_))
@@ -12447,22 +12554,31 @@ unsafe fn map_staging_now(
     }
     let wait = flags & MAP_FLAG_DO_NOT_WAIT == 0;
     if r.queued.load(Acquire) > 0 {
-        if wait {
+        if !wait {
+            context.ask_flush();
+            return Some(Err(DXGI_ERROR_WAS_STILL_DRAWING));
+        }
+        // Only until the thread has run the calls that use it.
+        FRAME_SYNCS.fetch_add(1, Relaxed);
+        worker.wait_for(r.last_queued.load(Relaxed));
+        if r.queued.load(Acquire) > 0 {
             return None;
         }
-        context.ask_flush();
-        return Some(Err(DXGI_ERROR_WAS_STILL_DRAWING));
     }
     let gpu = &context.device.gpu;
     let used = r.used.load(Acquire);
     if !gpu.done(used) {
         // Not sent yet: the encoding thread has to send it.
         if used > gpu.sent.load(Acquire) {
-            if wait {
-                return None;
+            if !wait {
+                context.ask_flush();
+                return Some(Err(DXGI_ERROR_WAS_STILL_DRAWING));
             }
             context.ask_flush();
-            return Some(Err(DXGI_ERROR_WAS_STILL_DRAWING));
+            worker.wait_for(context.flush_queued.load(Relaxed));
+            if used > gpu.sent.load(Acquire) {
+                return None;
+            }
         }
         if !wait {
             return Some(Err(DXGI_ERROR_WAS_STILL_DRAWING));
@@ -12647,14 +12763,37 @@ unsafe extern "win64" fn ctx_ia_set_primitive_topology(this: *mut Context, topol
     (*this).set_unless(same, move |st| st.topology = topology);
 }
 
+/// Counts a query's Begin or End as pending while the immediate context's
+/// call for it waits for the encoding thread, until the call is dropped.
+struct QueryCall(Ref<Query>);
+
+impl QueryCall {
+    /// None for a deferred context: its calls count when a command list
+    /// with them is queued.
+    fn new(context: &Context, query: &Ref<Query>) -> Option<QueryCall> {
+        if context.deferred {
+            lock(&context.queries).push(query.clone());
+            return None;
+        }
+        query.pending.fetch_add(1, Relaxed);
+        Some(QueryCall(query.clone()))
+    }
+}
+
+impl Drop for QueryCall {
+    fn drop(&mut self) {
+        self.0.pending.fetch_sub(1, Release);
+    }
+}
+
 unsafe extern "win64" fn ctx_begin(this: *mut Context, query: *mut Query) {
     let Some(query) = Ref::from_raw(query) else {
         return;
     };
-    query.pending.fetch_add(1, Relaxed);
+    let call = QueryCall::new(&*this, &query);
     (*this).exec(move |ex, _| {
+        let _ = &call;
         ex.begin_query(&query);
-        query.pending.fetch_sub(1, Release);
     });
 }
 
@@ -12662,10 +12801,10 @@ unsafe extern "win64" fn ctx_end(this: *mut Context, query: *mut Query) {
     let Some(query) = Ref::from_raw(query) else {
         return;
     };
-    query.pending.fetch_add(1, Relaxed);
+    let call = QueryCall::new(&*this, &query);
     (*this).exec(move |ex, _| {
+        let _ = &call;
         ex.end_query(&query);
-        query.pending.fetch_sub(1, Release);
     });
 }
 
@@ -12674,16 +12813,17 @@ unsafe fn query_answer(gpu: &Gpu, query: &Query, data: *mut c_void, size: u32) -
     if data.is_null() || size == 0 {
         return S_OK;
     }
-    let (slots, time) = {
+    let (slots, samples, time) = {
         let state = lock(&query.state);
-        (state.slots.clone(), state.time)
+        (state.slots.clone(), state.samples, state.time)
     };
     let mut answer = [0u8; 88];
     match query.ty {
         QUERY_EVENT => answer[..4].copy_from_slice(&1u32.to_le_bytes()),
         QUERY_OCCLUSION | QUERY_OCCLUSION_PREDICATE => {
             let counts = buffer_contents(gpu.visibility.id()).cast::<u64>();
-            let samples: u64 = slots.iter().map(|&slot| *counts.add(slot as usize)).sum();
+            let samples = samples
+                .unwrap_or_else(|| slots.iter().map(|&slot| *counts.add(slot as usize)).sum());
             if query.ty == QUERY_OCCLUSION {
                 answer[..8].copy_from_slice(&samples.to_le_bytes());
             } else {
@@ -13133,8 +13273,12 @@ unsafe extern "win64" fn ctx_execute_command_list(
         return;
     };
     let context = &*this;
-    if restore == 0 && context.worker.is_some() {
-        *lock(&context.shadow) = State::default();
+    // Locked until the call is queued, as in `Context::set`.
+    let mut shadow = context.worker.as_ref().map(|_| lock(&context.shadow));
+    if restore == 0
+        && let Some(shadow) = &mut shadow
+    {
+        **shadow = State::default();
     }
     // Staging maps wait for the encoding thread while it hasn't run the
     // list, but only for what the list uses.
@@ -13143,10 +13287,16 @@ unsafe extern "win64" fn ctx_execute_command_list(
         .iter()
         .filter_map(|r| QueuedUse::new(context, r))
         .collect();
+    let calls: Vec<QueryCall> = list
+        .queries
+        .iter()
+        .filter_map(|q| QueryCall::new(context, q))
+        .collect();
     context.run(move |imm| {
-        let _ = &uses;
+        let _ = (&uses, &calls);
         imm.execute(&list, restore != 0);
     });
+    drop(shadow);
 }
 
 unsafe extern "win64" fn ctx_cs_set_uavs(
@@ -13345,8 +13495,16 @@ unsafe extern "win64" fn ctx_clear_state(this: *mut Context) {
 }
 
 unsafe extern "win64" fn ctx_flush(this: *mut Context) {
-    if !(*this).deferred {
-        (*this).run_once(|imm| imm.exec(|ex, _| ex.flush()));
+    let context = &*this;
+    if context.deferred {
+        return;
+    }
+    context.run_once(|imm| imm.exec(|ex, _| ex.flush()));
+    // Returns once the work is sent, and what ClearState let go of is gone,
+    // though the GPU may still be running it.
+    if let Some(worker) = &context.worker {
+        FRAME_SYNCS.fetch_add(1, Relaxed);
+        worker.catch_up();
     }
 }
 
@@ -13369,6 +13527,7 @@ unsafe extern "win64" fn ctx_finish_command_list(
     }
     let commands = std::mem::take(&mut *lock(&context.commands));
     let staging = std::mem::take(&mut *lock(&context.staging));
+    let queries = std::mem::take(&mut *lock(&context.queries));
     lock(&context.maps).clear();
     if restore == 0 {
         lock(&context.imm).st = State::default();
@@ -13379,6 +13538,7 @@ unsafe extern "win64" fn ctx_finish_command_list(
         flags: context.flags,
         commands,
         staging,
+        queries,
     });
     if out.is_null() {
         return S_OK;
@@ -13396,6 +13556,8 @@ pub struct CommandList {
     commands: Vec<Command>,
     /// The staging resources its calls use.
     staging: Vec<Ref<Resource>>,
+    /// The queries it begins and ends, once each call.
+    queries: Vec<Ref<Query>>,
 }
 
 static COMMAND_LIST_IIDS: [Guid; 2] = [IID_D3D11_DEVICE_CHILD, IID_D3D11_COMMAND_LIST];
@@ -13531,6 +13693,9 @@ pub struct SwapChain {
     /// Whether a call is changing the window, which others then leave alone.
     changing: AtomicBool,
     presents: AtomicU32,
+    /// How long the last Present waited for the encoding thread, which the
+    /// next frame's row in the frame log shows, as it held that frame up.
+    behind_ns: AtomicU64,
     frame_rate: Mutex<FrameRate>,
     /// The layer we set up, and how: (layer, pixel format, width, height).
     layer: Mutex<(usize, u64, u32, u32)>,
@@ -13663,6 +13828,7 @@ unsafe fn new_swap_chain(
         desc: Mutex::new(desc),
         buffer: Mutex::new(Some(buffer)),
         presents: AtomicU32::new(0),
+        behind_ns: AtomicU64::new(0),
         frame_rate: Mutex::new(FrameRate::default()),
         layer: Mutex::new((0, 0, 0, 0)),
         upscaling: Mutex::default(),
@@ -13776,27 +13942,32 @@ unsafe extern "win64" fn swap_chain_present(this: *mut SwapChain, sync: u32, fla
     };
     let desc = *lock(&chain.desc);
     let latency = chain.device.latency.load(Relaxed);
-    let layer = autoreleasepool(|| setup_layer(chain, &desc)).map(|layer| layer as usize);
+    // Kept until the encoding thread has shown the frame, in case the
+    // window goes first.
+    let layer = autoreleasepool(|| setup_layer(chain, &desc)).and_then(|layer| Mtl::retain(layer));
     chain.presents.fetch_add(1, Relaxed);
+    let behind_ns = chain.behind_ns.swap(0, Relaxed);
     let Some(chain) = Ref::from_raw(this) else {
         return S_OK;
     };
     let context = chain.device.context().clone();
+    let shown = chain.clone();
     context.run_once(move |imm| {
         let start = Instant::now();
         imm.exec(|ex, _| {
             ex.present(
                 &buffer,
-                layer.map(|l| l as Id),
-                &chain.upscaling,
+                layer.as_ref().map(Mtl::id),
+                &shown.upscaling,
                 sync,
                 latency,
             )
         });
-        frame_done(&chain, start);
+        frame_done(&shown, start, behind_ns);
     });
     if let Some(worker) = &context.worker {
-        worker.end_frame();
+        let behind = worker.end_frame();
+        chain.behind_ns.store(behind.as_nanos() as u64, Relaxed);
     }
     S_OK
 }
@@ -13813,7 +13984,7 @@ impl Drop for SwapChain {
 }
 
 /// Logs a frame that was just shown, which took from `start`.
-fn frame_done(chain: &SwapChain, start: Instant) {
+fn frame_done(chain: &SwapChain, start: Instant, behind_ns: u64) {
     let me = chain as *const SwapChain as usize;
     if let Err(followed) = FRAME_CHAIN.compare_exchange(0, me, Relaxed, Relaxed)
         && followed != me
@@ -13834,7 +14005,7 @@ fn frame_done(chain: &SwapChain, start: Instant) {
             encoders: encoders[COUNT_RENDER] + encoders[COUNT_BLIT] + encoders[COUNT_COMPUTE],
             gpu_ms: gpu_ns as f64 / 1e6,
             idle_ms: FRAME_IDLE_NS.swap(0, Relaxed) as f64 / 1e6,
-            behind_ms: FRAME_BEHIND_NS.swap(0, Relaxed) as f64 / 1e6,
+            behind_ms: behind_ns as f64 / 1e6,
             ..Default::default()
         };
         lock(log).present(now, counts);
@@ -14001,13 +14172,14 @@ unsafe extern "win64" fn swap_chain_resize_buffers(
     desc.Flags = flags;
     window_size(&mut desc);
     let mut buffer = lock(&chain.buffer);
+    // Let the old back buffer go once the GPU is done with it. After the
+    // encoding thread catches up, only the game can still hold it.
+    chain.device.context().locked().exec(|ex, _| ex.flush());
     if let Some(old) = &*buffer
         && old.header().refs.load(Relaxed) > 1
     {
         log_once("the game resized its swap chain while still using the old back buffer");
     }
-    // Let the old back buffer go once the GPU is done with it.
-    chain.device.context().locked().exec(|ex, _| ex.flush());
     match new_back_buffer(&chain.device, &desc) {
         Ok(new) => {
             *buffer = Some(new);

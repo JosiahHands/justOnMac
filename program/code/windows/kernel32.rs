@@ -1581,10 +1581,17 @@ pub mod handles {
                 break done;
             }
             let now = Instant::now();
+            let expired = deadline.is_some_and(|deadline| now >= deadline);
+            // Once registered, a signal before the deadline ends the wait
+            // for it, and one after leaves it alone, so a thread that wakes
+            // late doesn't take what came after it gave up.
+            if expired && registered {
+                break (WAIT_TIMEOUT, Vec::new());
+            }
             if let Some(done) = complete(&locked, objects, all, me, now) {
                 break done;
             }
-            if deadline.is_some_and(|deadline| now >= deadline) {
+            if expired {
                 break (WAIT_TIMEOUT, Vec::new());
             }
             if !registered {

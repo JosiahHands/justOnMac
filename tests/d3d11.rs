@@ -1306,6 +1306,56 @@ fn passes_after_many_draws_keep_their_order() {
     }
 }
 
+/// A geometry shader's draw that starts a pass after many draws, where the
+/// commands go to the GPU, still draws.
+#[test]
+fn geometry_draws_after_many_draws_draw() {
+    let gfx = Gfx::new();
+    unsafe {
+        let (a, a_view) = gfx.target(8, 8, RGBA8);
+        let (b, b_view) = gfx.target(8, 8, RGBA8);
+        gfx.viewport(gfx.context, 8, 8);
+        let mut vertices = vec![Vertex {
+            position: [9.0; 4],
+            color: [0.0; 4],
+        }];
+        vertices.extend(quad(-1.0, 1.0, 1.0, -1.0, 0.5, [0.0, 0.0, 1.0, 1.0]));
+        let mut objects = gfx.geometry_with(gfx.context, &vertices, &staged_vertex_shader());
+        let indices: [u16; 6] = [0, 1, 2, 3, 4, 5];
+        let ib = gfx.buffer(bytes_of(&indices), BIND_INDEX_BUFFER, USAGE_DEFAULT, 0);
+        call!(gfx.context, CTX_IA_SET_INDEX_BUFFER, ib => P, R16_UINT => u32, 0u32 => u32; ());
+        let ps = gfx.shader(DEV_CREATE_PIXEL_SHADER, &color_shader());
+        call!(gfx.context, CTX_PS_SET_SHADER, ps => P, null::<P>() => *const P, 0u32 => u32; ());
+        // Blue into A many times over.
+        call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &a_view => *const P, null_mut::<c_void>() => P; ());
+        for _ in 0..300 {
+            call!(gfx.context, CTX_DRAW_INDEXED, 6u32 => u32, 0u32 => u32, 1i32 => i32; ());
+        }
+        // Then the first triangle in red into B, a few times, through the
+        // geometry shader.
+        let code = first_triangle_in_red();
+        let gs = gfx.shader(DEV_CREATE_GEOMETRY_SHADER, code.as_bytes());
+        call!(gfx.context, CTX_GS_SET_SHADER, gs => P, null::<P>() => *const P, 0u32 => u32; ());
+        call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &b_view => *const P, null_mut::<c_void>() => P; ());
+        for _ in 0..3 {
+            call!(gfx.context, CTX_DRAW_INDEXED, 6u32 => u32, 0u32 => u32, 1i32 => i32; ());
+        }
+        let pixels = gfx.read(a, 8, 8, RGBA8, 4);
+        assert_eq!(pixel(&pixels, 8, 6, 6), [0, 0, 255, 255], "A");
+        let pixels = gfx.read(b, 8, 8, RGBA8, 4);
+        assert_eq!(
+            pixel(&pixels, 8, 1, 1),
+            [255, 0, 0, 255],
+            "B's first triangle"
+        );
+        assert_eq!(pixel(&pixels, 8, 6, 6), [0, 0, 0, 0], "B's second");
+        objects.extend([ib, gs, ps, a_view, a, b_view, b]);
+        for object in objects {
+            release(object);
+        }
+    }
+}
+
 #[test]
 fn polled_readbacks_see_the_newest_copy() {
     const DO_NOT_WAIT: u32 = 0x100000;
@@ -1980,6 +2030,55 @@ fn queries_answer_after_the_gpu_finishes() {
     }
 }
 
+/// Queries a command list ends answer however often the list runs.
+#[test]
+fn queries_in_command_lists_answer() {
+    let gfx = Gfx::new();
+    unsafe {
+        let mut deferred = null_mut();
+        assert_eq!(
+            call!(gfx.device, DEV_CREATE_DEFERRED_CONTEXT, 0u32 => u32, &mut deferred => *mut P; i32),
+            0
+        );
+        let desc = [0u32, 0u32];
+        let mut event = null_mut();
+        assert_eq!(
+            call!(gfx.device, DEV_CREATE_QUERY, &desc => *const [u32; 2], &mut event => *mut P; i32),
+            0
+        );
+        call!(deferred, CTX_END, event => P; ());
+        let mut list = null_mut();
+        assert_eq!(
+            call!(deferred, CTX_FINISH_COMMAND_LIST, 0i32 => i32, &mut list => *mut P; i32),
+            0
+        );
+        let answers = || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut done = 0u32;
+            while call!(gfx.context, CTX_GET_DATA, event => P, (&mut done as *mut u32).cast::<c_void>() => P, 4u32 => u32, 0u32 => u32; i32)
+                != 0
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the event never finished"
+                );
+                std::thread::yield_now();
+            }
+            assert_eq!(done, 1);
+        };
+        for _ in 0..2 {
+            call!(gfx.context, CTX_EXECUTE_COMMAND_LIST, list => P, 0i32 => i32; ());
+            answers();
+        }
+        // And again from the immediate context.
+        call!(gfx.context, CTX_END, event => P; ());
+        answers();
+        for object in [list, event, deferred] {
+            release(object);
+        }
+    }
+}
+
 #[test]
 fn deferred_contexts_replay_their_commands() {
     let gfx = Gfx::new();
@@ -2097,6 +2196,7 @@ fn deferred_updates_read_from_the_source_given() {
 #[test]
 fn maps_see_what_a_command_list_copied() {
     const DO_NOT_WAIT: u32 = 0x100000;
+    const WAS_STILL_DRAWING: i32 = 0x887A000A_u32 as i32;
     let gfx = Gfx::new();
     unsafe {
         let mut deferred = null_mut();
@@ -2119,10 +2219,15 @@ fn maps_see_what_a_command_list_copied() {
                 RowPitch: 0,
                 DepthPitch: 0,
             };
-            while call!(gfx.context, CTX_MAP, staging => P, 0u32 => u32, MAP_READ => u32, flags => u32, &mut mapped => *mut MappedSubresource; i32)
-                != 0
-            {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let result = call!(gfx.context, CTX_MAP, staging => P, 0u32 => u32, MAP_READ => u32, flags => u32, &mut mapped => *mut MappedSubresource; i32);
+                if result == 0 {
+                    break;
+                }
                 assert_ne!(flags, 0, "a waiting map works");
+                assert_eq!(result, WAS_STILL_DRAWING, "round {round}");
+                assert!(std::time::Instant::now() < deadline, "the copy finishes");
             }
             let read = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), 8);
             assert_eq!(read, &[round; 8], "round {round}");
@@ -4018,6 +4123,69 @@ fn watch_device(device: P) -> &'static Counted {
     };
     assert_eq!(result, 0);
     watch
+}
+
+/// A COM object that lets go of a device and its context when it's freed.
+#[repr(C)]
+struct DeviceHolder {
+    vtbl: *const [usize; 3],
+    refs: std::sync::atomic::AtomicU32,
+    device: P,
+    context: P,
+}
+
+unsafe extern "win64" fn holder_release(this: *mut DeviceHolder) -> u32 {
+    unsafe {
+        let left = (*this)
+            .refs
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed)
+            - 1;
+        if left == 0 {
+            release((*this).context);
+            release((*this).device);
+        }
+        left
+    }
+}
+
+/// The encoding thread can let go of the last reference to an object whose
+/// private data lets go of the device, and so runs the device's teardown.
+#[test]
+fn the_encoding_thread_can_free_the_device() {
+    let gfx = Gfx::new();
+    let refs = |watch: &Counted| watch.refs.load(std::sync::atomic::Ordering::Relaxed);
+    unsafe {
+        let watch = watch_device(gfx.device);
+        let (texture, rtv) = gfx.target(4, 4, RGBA8);
+        let vtbl: &'static [usize; 3] = Box::leak(Box::new([
+            renamer_query as *const () as usize,
+            counted_add_ref as *const () as usize,
+            holder_release as *const () as usize,
+        ]));
+        let holder: &'static DeviceHolder = Box::leak(Box::new(DeviceHolder {
+            vtbl,
+            refs: 1.into(),
+            device: gfx.device,
+            context: gfx.context,
+        }));
+        let guid = guid_of("0c1b8f2e-7d1a-4f0e-9a52-3b5d7e9f1a05");
+        let object = holder as *const DeviceHolder as P;
+        call!(texture, CHILD_SET_PRIVATE_DATA_INTERFACE, &guid => *const [u8; 16], object => P; i32);
+        // Only the texture holds the holder, and only what's bound holds
+        // the texture.
+        release(object);
+        call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &rtv => *const P, null_mut::<c_void>() => P; ());
+        release(rtv);
+        release(texture);
+        // Unbinding it frees it on the encoding thread, which frees the
+        // device.
+        call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 0u32 => u32, null::<P>() => *const P, null_mut::<c_void>() => P; ());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while refs(watch) != 1 {
+            assert!(std::time::Instant::now() < deadline, "the device is freed");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
 }
 
 #[test]
