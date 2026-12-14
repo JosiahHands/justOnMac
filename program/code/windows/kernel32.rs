@@ -1190,7 +1190,7 @@ pub mod handles {
     }
 
     /// What a kernel object's waiters wait for.
-    #[derive(Debug)]
+    #[derive(Debug, Clone, PartialEq)]
     pub enum Signal {
         Event {
             manual: bool,
@@ -1219,24 +1219,28 @@ pub mod handles {
     }
 
     impl Signal {
-        fn ready(&mut self, me: u32, now: Instant) -> bool {
+        fn ready(&self, me: u32) -> bool {
             match self {
-                Signal::Event { set, .. } => *set,
+                Signal::Event { set, .. } | Signal::Timer { set, .. } => *set,
                 Signal::Mutex { owner, .. } => *owner == 0 || *owner == me,
                 Signal::Semaphore { count, .. } => *count > 0,
                 Signal::Ended(ended) => *ended,
-                Signal::Timer {
-                    set, due, period, ..
-                } => {
-                    if let Some(time) = *due
-                        && now >= time
-                    {
-                        *set = true;
-                        *due = (!period.is_zero()).then(|| time + *period);
-                    }
-                    *set
-                }
             }
+        }
+
+        /// Sets a timer that's due by `now`, and returns when it went off
+        /// if it wasn't set already.
+        fn go_off(&mut self, now: Instant) -> Option<Instant> {
+            let Signal::Timer {
+                set, due, period, ..
+            } = self
+            else {
+                return None;
+            };
+            let time = (*due).filter(|&time| now >= time)?;
+            let was_set = std::mem::replace(set, true);
+            *due = (!period.is_zero()).then(|| time + *period);
+            (!was_set).then_some(time)
         }
 
         /// Takes the signal for thread `me`, which it's ready for. Returns
@@ -1465,8 +1469,12 @@ pub mod handles {
     ) -> Option<Done> {
         let ready = |i: &usize| {
             objects[*i].waitable().is_none_or(|w| {
+                // A timer changes when it's due, whoever notices.
+                if let Some(time) = w.with(locked, |signal| signal.go_off(now)) {
+                    w.touch(locked, time);
+                }
                 until.is_none_or(|until| w.changed(locked) <= until)
-                    && w.with(locked, |signal| signal.ready(me, now))
+                    && w.with(locked, |signal| signal.ready(me))
             })
         };
         // A range rather than a list, as this runs with `SIGNALS` locked.
@@ -1483,8 +1491,15 @@ pub mod handles {
             let Some(waitable) = objects[i].waitable() else {
                 continue;
             };
-            let (now_owned, was_abandoned) = waitable.with(locked, |signal| signal.take(me));
-            waitable.touch(locked, taken);
+            let (now_owned, was_abandoned, changed) = waitable.with(locked, |signal| {
+                let before = signal.clone();
+                let (owned, abandoned) = signal.take(me);
+                (owned, abandoned, *signal != before)
+            });
+            // Taking a manual-reset event or timer leaves it as it was.
+            if changed {
+                waitable.touch(locked, taken);
+            }
             if now_owned {
                 owned.push(i);
             }
@@ -1505,7 +1520,7 @@ pub mod handles {
         // These only change while `SIGNALS` is locked.
         signal: UnsafeCell<Signal>,
         waiters: UnsafeCell<Vec<Arc<Waiter>>>,
-        /// When the signal last changed, other than a timer going off.
+        /// When the signal last changed. A timer changes when it's due.
         changed: UnsafeCell<Instant>,
     }
 
@@ -1528,8 +1543,12 @@ pub mod handles {
         }
 
         fn touch(&self, _locked: &MutexGuard<()>, now: Instant) {
-            // SAFETY: `SIGNALS` is locked.
-            unsafe { *self.changed.get() = now };
+            // SAFETY: `SIGNALS` is locked. A timer set to go off in the past
+            // doesn't move it back.
+            unsafe {
+                let changed = &mut *self.changed.get();
+                *changed = (*changed).max(now);
+            }
         }
 
         fn with<R>(&self, _locked: &MutexGuard<()>, work: impl FnOnce(&mut Signal) -> R) -> R {
@@ -1553,9 +1572,15 @@ pub mod handles {
         /// unlocked, so they don't wake only to wait for it.
         pub fn change<R>(&self, work: impl FnOnce(&mut Signal) -> R) -> R {
             let locked = lock(&SIGNALS);
-            let result = self.with(&locked, work);
+            let (result, changed) = self.with(&locked, |signal| {
+                let before = signal.clone();
+                let result = work(signal);
+                (result, *signal != before)
+            });
             let now = Instant::now();
-            self.touch(&locked, now);
+            if changed {
+                self.touch(&locked, now);
+            }
             // A timer that will go off later wakes its waiters, so they
             // sleep until then.
             let timed = self.with(&locked, |signal| signal.due().is_some());

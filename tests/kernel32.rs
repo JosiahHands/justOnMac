@@ -1144,6 +1144,87 @@ fn late_waits_only_take_what_was_signalled_in_time() {
     }
 }
 
+/// Holds every kernel object's signals from another thread from `after`
+/// until `until`, through `object`, which it leaves as it was, so a waiting
+/// thread wakes late. Before letting go, the change looks at the waits for
+/// `object`, as any change does.
+fn hold_unchanged(object: Handle, after: Duration, until: Duration) -> thread::JoinHandle<()> {
+    let start = Instant::now();
+    thread::spawn(move || {
+        thread::sleep(after);
+        let object = handles::get(object).unwrap();
+        object.waitable().unwrap().change(|_| {
+            thread::sleep(until.saturating_sub(start.elapsed()));
+        });
+    })
+}
+
+/// A thread that wakes after its wait gave up still gets a manual-reset
+/// event set in time that something left as it was since: a change that
+/// didn't change it, or another thread taking it.
+#[test]
+fn late_waits_get_what_was_left_as_it_was() {
+    let event = CreateEventW(0, 1, 1, ptr::null());
+    let timer = CreateWaitableTimerA(0, 0, ptr::null());
+    let both = [event, timer];
+    let ms = Duration::from_millis;
+    let at = |ms: i64| -ms * 10_000;
+    assert_eq!(SetWaitableTimer(timer, &at(50), 0, 0, 0, 0), 1);
+    let hold = hold_unchanged(event, ms(20), ms(100));
+    assert_eq!(
+        WaitForMultipleObjects(2, both.as_ptr(), 1, 50),
+        0,
+        "after a change"
+    );
+    hold.join().unwrap();
+    // Another thread waits for the event and a timer due at 90 ms, and
+    // gets them as the hold ends, before this one looks again.
+    let other = CreateWaitableTimerA(0, 0, ptr::null());
+    assert_eq!(SetWaitableTimer(other, &at(90), 0, 0, 0, 0), 1);
+    assert_eq!(SetWaitableTimer(timer, &at(50), 0, 0, 0, 0), 1);
+    let taker = thread::spawn(move || {
+        let pair = [event, other];
+        WaitForMultipleObjects(2, pair.as_ptr(), 1, 1000)
+    });
+    let hold = hold_unchanged(event, ms(20), ms(100));
+    assert_eq!(
+        WaitForMultipleObjects(2, both.as_ptr(), 1, 50),
+        0,
+        "after a take"
+    );
+    hold.join().unwrap();
+    assert_eq!(taker.join().unwrap(), 0);
+    for handle in [event, timer, other] {
+        CloseHandle(handle);
+    }
+}
+
+/// A timer that went off after a wait gave up doesn't end it, though
+/// another thread saw it go off before the waiting thread looked again.
+#[test]
+fn late_waits_skip_timers_due_after_them() {
+    let timer = CreateWaitableTimerA(0, 0, ptr::null());
+    let never = CreateEventW(0, 1, 0, ptr::null());
+    // Due at 80 ms, after the 50 ms wait, which looks again at 100 ms.
+    let due = -800_000i64;
+    assert_eq!(SetWaitableTimer(timer, &due, 0, 0, 0, 0), 1);
+    // As the hold ends, this thread's wait sees the timer go off, but
+    // takes nothing without the event.
+    let watcher = thread::spawn(move || {
+        let pair = [timer, never];
+        WaitForMultipleObjects(2, pair.as_ptr(), 1, 300)
+    });
+    let ms = Duration::from_millis;
+    let hold = hold_unchanged(never, ms(20), ms(100));
+    assert_eq!(WaitForSingleObject(timer, 50), WAIT_TIMEOUT);
+    hold.join().unwrap();
+    assert_eq!(watcher.join().unwrap(), WAIT_TIMEOUT);
+    assert_eq!(WaitForSingleObject(timer, 0), 0, "it's still set");
+    for handle in [timer, never] {
+        CloseHandle(handle);
+    }
+}
+
 /// Available memory counts free pages, which include the speculative ones,
 /// once.
 #[test]
