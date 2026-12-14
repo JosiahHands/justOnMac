@@ -15046,8 +15046,9 @@ unsafe fn present(this: *mut SwapChain, sync: u32, flags: u32, called: Instant) 
     };
     let context = chain.device.context().clone();
     // A flip model swap chain's Present unbinds the back buffer, so games
-    // can resize it without unbinding it.
-    if desc.SwapEffect >= 3 {
+    // can resize it without unbinding it. One that doesn't count as a new
+    // frame, with DXGI_PRESENT_DO_NOT_SEQUENCE, leaves it.
+    if desc.SwapEffect >= 3 && flags & 2 == 0 {
         let r = Ref::ptr(&buffer) as usize;
         context.set(move |st| st.unbind_writes(r));
     }

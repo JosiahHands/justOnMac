@@ -2798,6 +2798,13 @@ fn resize_buffers_waits_only_for_what_still_uses_the_back_buffer() {
         call!(gfx.context, CTX_CLEAR_RENDER_TARGET_VIEW, rtv => P, &black => *const [f32; 4]; ());
         release(rtv);
         assert_eq!(resize(chain), INVALID_CALL, "bound until Present");
+        // One with DXGI_PRESENT_DO_NOT_SEQUENCE leaves it bound.
+        const DO_NOT_SEQUENCE: u32 = 2;
+        assert_eq!(
+            call!(chain, SWAP_PRESENT, 0u32 => u32, DO_NOT_SEQUENCE => u32; i32),
+            0
+        );
+        assert_eq!(resize(chain), INVALID_CALL, "still bound");
         assert_eq!(call!(chain, SWAP_PRESENT, 0u32 => u32, 0u32 => u32; i32), 0);
         let mut bound = null_mut();
         call!(gfx.context, CTX_OM_GET_RENDER_TARGETS, 1u32 => u32, &mut bound => *mut P, null_mut::<P>() => *mut P; ());
