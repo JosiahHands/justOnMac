@@ -17,22 +17,24 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs, thread};
 
 use crate::{LAUNCHER_TOOL, Result, failed, mac};
 
-static STOP: AtomicBool = AtomicBool::new(false);
+/// The last signal asking the launcher to stop, or 0.
+static STOP: AtomicI32 = AtomicI32::new(0);
 
-extern "C" fn stop_requested(_: c_int) {
-    STOP.store(true, Ordering::Relaxed);
+extern "C" fn stop_requested(number: c_int) {
+    STOP.store(number, Ordering::Relaxed);
 }
 
 unsafe extern "C" {
     fn signal(signal: c_int, handler: extern "C" fn(c_int)) -> usize;
     fn kill(pid: c_int, signal: c_int) -> c_int;
     fn getppid() -> c_int;
+    fn _exit(status: c_int) -> !;
     fn localtime_r(time: *const i64, result: *mut Tm) -> *mut Tm;
 }
 
@@ -67,6 +69,7 @@ fn local(time: SystemTime) -> SystemTime {
 const SIGHUP: c_int = 1;
 const SIGINT: c_int = 2;
 const SIGTERM: c_int = 15;
+const SIGKILL: c_int = 9;
 
 /// Returns this tool's folder if Steam is running this program as the tool.
 pub fn tool_folder(exe: &Path) -> Option<PathBuf> {
@@ -451,27 +454,68 @@ fn start(
         .stdin(Stdio::null())
         .stdout(output)
         .stderr(errors);
+    run_game(&mut command, |game| {
+        let _ = mac::keep_awake(game.id() as c_int);
+    })
+    .map_err(|error| failed("run", program, error))
+}
+
+/// Starts the game and waits for it. A signal asking this program to stop
+/// goes on to the game, and SIGKILL follows if it hasn't ended 5 seconds
+/// later. The game ends with this program too, as it watches it.
+pub fn run_game(command: &mut Command, started: impl FnOnce(&Child)) -> io::Result<i32> {
     listen_for_stop();
     let mut game = command
-        .spawn()
-        .map_err(|error| failed("run", program, error))?;
-    let _ = mac::keep_awake(game.id() as c_int);
+        .env(LAUNCHER, std::process::id().to_string())
+        .spawn()?;
+    started(&game);
     let mut stopping: Option<Instant> = None;
     loop {
-        if STOP.swap(false, Ordering::Relaxed) {
+        let number = STOP.swap(0, Ordering::Relaxed);
+        if number != 0 {
             // SAFETY: this process hasn't been waited for, so its number
             // can't belong to another one.
-            unsafe { kill(game.id() as c_int, SIGTERM) };
-            stopping = Some(Instant::now());
+            unsafe { kill(game.id() as c_int, number) };
+            stopping.get_or_insert_with(Instant::now);
         }
         if stopping.is_some_and(|time| time.elapsed() > Duration::from_secs(5)) {
-            let _ = game.kill();
+            unsafe { kill(game.id() as c_int, SIGKILL) };
             stopping = None;
         }
-        if let Some(status) = check(&mut game)? {
+        if let Some(status) = game.try_wait()? {
             return Ok(exit_code(status));
         }
         thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The variable that tells the game which process started it and waits
+/// for it: that process's number.
+const LAUNCHER: &str = "JUSTONMAC_LAUNCHER";
+
+/// Ends this program once the launcher that started it, `parent`, has
+/// closed, however it closed, so the game never outlives it. Fails if it
+/// has closed already.
+pub fn end_with_launcher(parent: i32) -> io::Result<()> {
+    mac::when_closed(parent, || {
+        eprintln!("justOnMac: the launcher closed, so the game does too");
+        // SAFETY: _exit ends the process straight away. The game's threads
+        // may hold locks that an orderly exit would wait for.
+        unsafe { _exit(128 + SIGHUP) }
+    })
+}
+
+/// Ends this program with the launcher that started it, if one did, as the
+/// environment says. If the parent isn't that launcher any more, it closed.
+pub fn end_with_its_launcher(env: &BTreeMap<OsString, OsString>, parent: i32) -> Result<()> {
+    let Some(launcher) = var(env, LAUNCHER) else {
+        return Ok(());
+    };
+    let closed = |error| format!("The launcher has closed: {error}");
+    match launcher.to_str().and_then(|pid| pid.parse::<i32>().ok()) {
+        Some(pid) if pid == parent => end_with_launcher(parent).map_err(closed),
+        Some(_) => Err(closed(io::Error::from_raw_os_error(3))),
+        None => Ok(()),
     }
 }
 
@@ -692,10 +736,14 @@ pub unsafe fn run_windows_program(args: &[OsString]) -> Result<i32> {
     let env: BTreeMap<OsString, OsString> = env::vars_os().collect();
     let mut drive_c = var(&env, "JUSTONMAC_DRIVE_C").map(PathBuf::from);
     // SAFETY: getppid has no requirements.
-    let held = parent_holds_lock(&env, unsafe { getppid() } as u32);
+    let parent = unsafe { getppid() };
+    let held = parent_holds_lock(&env, parent as u32);
     // SAFETY: the caller promises there are no other threads yet. Programs
-    // the game starts don't share its lock.
-    unsafe { env::remove_var(LOCK_HOLDER) };
+    // the game starts don't share its lock or its launcher.
+    unsafe {
+        env::remove_var(LOCK_HOLDER);
+        env::remove_var(LAUNCHER);
+    }
     // Held until the game ends, as this process waits for it or is it.
     let mut _lock = None;
     if let Some(drive) = drive_c.as_ref().filter(|_| !held) {
@@ -758,6 +806,7 @@ pub unsafe fn run_windows_program(args: &[OsString]) -> Result<i32> {
             .iter()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
+        end_with_its_launcher(&env, parent)?;
         crate::windows::loader::run(program, &args, drives)
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -772,10 +821,8 @@ pub unsafe fn run_windows_program(args: &[OsString]) -> Result<i32> {
         if let Some(app) = &app {
             command.env("SteamAppId", app).env("SteamGameId", app);
         }
-        let status = command
-            .status()
-            .map_err(|error| failed("run", program, error))?;
-        Ok(exit_code(status))
+        end_with_its_launcher(&env, parent)?;
+        run_game(&mut command, |_| {}).map_err(|error| failed("run", program, error))
     }
 }
 
@@ -784,12 +831,6 @@ fn listen_for_stop() {
         // SAFETY: the handler only sets an atomic value, which is allowed.
         unsafe { signal(number, stop_requested) };
     }
-}
-
-fn check(child: &mut Child) -> Result<Option<ExitStatus>> {
-    child
-        .try_wait()
-        .map_err(|error| format!("Could not wait for the game: {error}"))
 }
 
 /// Shells use 128 plus the signal's number.

@@ -1166,3 +1166,135 @@ fn logs_frames_and_their_rates() {
     assert!(frames::stats(&frames, 10.0, None).is_none());
     fs::remove_dir_all(&folder).unwrap();
 }
+
+// ---- The game and its launcher ----
+
+/// What this test program is when it runs itself: a launcher or a game.
+const ROLE: &str = "JUSTONMAC_TEST_ROLE";
+
+/// The file the game makes once it watches its launcher.
+const READY: &str = "JUSTONMAC_TEST_READY";
+
+unsafe extern "C" {
+    fn kill(pid: i32, signal: i32) -> i32;
+    fn getppid() -> i32;
+}
+
+/// Runs this test program as `role`, for the test `test`.
+fn as_role(test: &str, role: &str) -> Command {
+    let mut command = Command::new(env::current_exe().unwrap());
+    command
+        .args([test, "--exact", "--nocapture", "--test-threads=1"])
+        .env(ROLE, role);
+    command
+}
+
+/// The part of a test that the program plays when it runs itself. The
+/// launcher starts the game and says its number. The game ends with the
+/// launcher that started it, or straight away if it has gone, and otherwise
+/// waits a minute.
+fn play_role(test: &str) -> bool {
+    match env::var(ROLE).as_deref() {
+        Ok("launcher") => {
+            let mut game = as_role(test, "game");
+            game.stdout(process::Stdio::null());
+            let code = launcher::run_game(&mut game, |game| {
+                println!("game {}", game.id());
+            })
+            .unwrap();
+            process::exit(code);
+        }
+        Ok("game") => {
+            assert!(env::var_os("JUSTONMAC_LAUNCHER").is_some());
+            let env = env::vars_os().collect();
+            if launcher::end_with_its_launcher(&env, unsafe { getppid() }).is_err() {
+                process::exit(3);
+            }
+            fs::write(env::var_os(READY).unwrap(), "").unwrap();
+            thread::sleep(std::time::Duration::from_secs(60));
+            process::exit(0);
+        }
+        _ => false,
+    }
+}
+
+/// Starts a launcher, and returns it and its game's number once the game
+/// watches it. The caller waits for the launcher.
+#[allow(clippy::zombie_processes)]
+fn start_launcher(test: &str) -> (process::Child, i32) {
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
+    let ready = env::temp_dir().join(format!("justonmac-ready-{}-{count}", process::id()));
+    let _ = fs::remove_file(&ready);
+    let mut launcher = as_role(test, "launcher")
+        .env(READY, &ready)
+        .stdout(process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = std::time::Instant::now();
+    while !ready.exists() {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "the game didn't start"
+        );
+        thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let _ = fs::remove_file(&ready);
+    let mut out = std::io::BufReader::new(launcher.stdout.take().unwrap());
+    let mut line = String::new();
+    loop {
+        line.clear();
+        assert_ne!(
+            std::io::BufRead::read_line(&mut out, &mut line).unwrap(),
+            0,
+            "no game"
+        );
+        // After the test harness's "test ... ", which has no line end.
+        if let Some((_, pid)) = line.trim().rsplit_once("game ") {
+            break (launcher, pid.parse().unwrap());
+        }
+    }
+}
+
+/// Whether the process `pid` ends within 5 seconds.
+fn ends(pid: i32) -> bool {
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(5) {
+        if unsafe { kill(pid, 0) } != 0 {
+            return true;
+        }
+        thread::sleep(std::time::Duration::from_millis(10));
+    }
+    false
+}
+
+/// A signal asking the launcher to stop goes on to the game, as Steam's
+/// Stop button and scripts count on.
+#[test]
+fn the_launcher_passes_stops_on_to_the_game() {
+    const TEST: &str = "the_launcher_passes_stops_on_to_the_game";
+    if play_role(TEST) {
+        return;
+    }
+    for signal in [1, 2, 15] {
+        let (mut launcher, game) = start_launcher(TEST);
+        assert_eq!(unsafe { kill(launcher.id() as i32, signal) }, 0);
+        let status = launcher.wait().unwrap();
+        assert_eq!(status.code(), Some(128 + signal), "signal {signal}");
+        assert!(ends(game), "the game outlived signal {signal}");
+    }
+}
+
+/// The game ends when its launcher does, even when nothing could tell it,
+/// as with SIGKILL.
+#[test]
+fn the_game_ends_with_its_launcher() {
+    const TEST: &str = "the_game_ends_with_its_launcher";
+    if play_role(TEST) {
+        return;
+    }
+    let (mut launcher, game) = start_launcher(TEST);
+    launcher.kill().unwrap();
+    launcher.wait().unwrap();
+    assert!(ends(game), "the game outlived its launcher");
+}

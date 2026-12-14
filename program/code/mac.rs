@@ -304,11 +304,33 @@ const AWAKE_REASON: &str = "justOnMac is keeping the Mac awake while the game is
 /// closes, like `caffeinate -d -i -w pid`. Unlike `caffeinate`, it also stops
 /// when this program closes.
 pub fn keep_awake(pid: i32) -> Result<(), String> {
-    let cant = |error: io::Error| format!("Could not keep the Mac awake: {error}");
+    let mut assertions = Vec::new();
+    for kind in ["PreventUserIdleDisplaySleep", "PreventUserIdleSystemSleep"] {
+        let mut id = 0;
+        // SAFETY: both strings are NSStrings, which are also CFStrings.
+        let made = autoreleasepool(|| unsafe {
+            IOPMAssertionCreateWithName(string(kind), 255, string(AWAKE_REASON), &mut id)
+        });
+        if made != 0 {
+            release_assertions(&assertions);
+            return Err(format!("Could not keep the Mac awake. Error {made:#x}."));
+        }
+        assertions.push(id);
+    }
+    let held = assertions.clone();
+    when_closed(pid, move || release_assertions(&held)).map_err(|error| {
+        release_assertions(&assertions);
+        format!("Could not keep the Mac awake: {error}")
+    })
+}
+
+/// Runs `then` on a thread of its own once the program `pid` closes. It
+/// fails for a program that has closed already.
+pub fn when_closed(pid: i32, then: impl FnOnce() + Send + 'static) -> io::Result<()> {
     // SAFETY: kqueue takes no arguments. The result is checked before use.
     let queue = unsafe { kqueue() };
     if queue < 0 {
-        return Err(cant(io::Error::last_os_error()));
+        return Err(io::Error::last_os_error());
     }
     // SAFETY: the number is a new file descriptor that nothing else owns.
     let queue = unsafe { OwnedFd::from_raw_fd(queue) };
@@ -332,20 +354,7 @@ pub fn keep_awake(pid: i32) -> Result<(), String> {
         )
     };
     if watched != 0 {
-        return Err(cant(io::Error::last_os_error()));
-    }
-    let mut assertions = Vec::new();
-    for kind in ["PreventUserIdleDisplaySleep", "PreventUserIdleSystemSleep"] {
-        let mut id = 0;
-        // SAFETY: both strings are NSStrings, which are also CFStrings.
-        let made = autoreleasepool(|| unsafe {
-            IOPMAssertionCreateWithName(string(kind), 255, string(AWAKE_REASON), &mut id)
-        });
-        if made != 0 {
-            release_assertions(&assertions);
-            return Err(format!("Could not keep the Mac awake. Error {made:#x}."));
-        }
-        assertions.push(id);
+        return Err(io::Error::last_os_error());
     }
     thread::spawn(move || {
         let mut event = Event {
@@ -372,7 +381,7 @@ pub fn keep_awake(pid: i32) -> Result<(), String> {
                 break;
             }
         }
-        release_assertions(&assertions);
+        then();
     });
     Ok(())
 }
