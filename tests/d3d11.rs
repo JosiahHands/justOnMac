@@ -12,8 +12,9 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use just_on_mac::objc::{self, Id};
@@ -3011,14 +3012,14 @@ fn swap_chains_come_back_to_full_screen_in_the_mode_the_game_picked() {
     }
 }
 
-/// With a frame latency of 1, the frame before is done on the GPU once a
-/// Present returns, with or without the encoding thread. The thread is
+/// With a frame latency of 1, a Present returns once the frame before is
+/// done on the GPU, and not before, with or without the encoding thread. The thread is
 /// chosen as a context is made, so each way runs in its own process.
 #[test]
 fn present_keeps_to_the_frame_latency() {
     const CHILD: &str = "JUSTONMAC_TEST_PACING";
     if let Ok(threaded) = std::env::var(CHILD) {
-        unsafe { pace_heavy_frames(&threaded) };
+        unsafe { pace_gated_frames(&threaded) };
         return;
     }
     for threaded in ["1", "0"] {
@@ -3041,7 +3042,13 @@ fn present_keeps_to_the_frame_latency() {
     }
 }
 
-unsafe fn pace_heavy_frames(threaded: &str) {
+unsafe fn pace_gated_frames(threaded: &str) {
+    // A Present that waits for the wrong frame never returns.
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(20));
+        eprintln!("a Present waited for a frame the GPU was held from");
+        std::process::exit(3);
+    });
     let gfx = Gfx::new();
     unsafe {
         let mut dxgi = null_mut();
@@ -3052,8 +3059,7 @@ unsafe fn pace_heavy_frames(threaded: &str) {
         );
         let objects = target_swap_chain(&gfx, 0x7012, true, 0);
         let chain = objects[0];
-        // Frames that keep the GPU busy far longer than they take to make.
-        let size = 4096;
+        let size = 64;
         let (target, rtv) = gfx.target(size, size, RGBA8);
         let mut geometry = gfx.geometry(gfx.context, &quad(-1.0, 1.0, 1.0, -1.0, 0.5, [1.0; 4]));
         let ps = gfx.shader(DEV_CREATE_PIXEL_SHADER, &color_shader());
@@ -3072,26 +3078,42 @@ unsafe fn pace_heavy_frames(threaded: &str) {
             call!(gfx.context, CTX_GET_DATA, query => P, (&mut done as *mut u32).cast::<c_void>() => P, 4u32 => u32, DONOTFLUSH => u32; i32)
                 == 0
         };
-        let mut last: Option<P> = None;
+        let mut last: Option<(P, d3d11::GpuGate)> = None;
         for frame in 0..6 {
-            for _ in 0..60 {
-                call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
-            }
+            // The GPU holds each frame until its gate opens.
+            let gate = d3d11::hold_gpu(gfx.context);
+            call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
             let ended = event();
             call!(gfx.context, CTX_END, ended => P; ());
+            // Present waits for the frame before, whose gate opens a little
+            // later, and not for this one, whose gate stays shut.
+            let opened = Arc::new(AtomicBool::new(false));
+            let before = last.take().map(|(query, gate)| {
+                let opened = opened.clone();
+                let opener = thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(20));
+                    opened.store(true, Ordering::SeqCst);
+                    gate.open();
+                });
+                (query, opener)
+            });
             assert_eq!(call!(chain, SWAP_PRESENT, 0u32 => u32, 0u32 => u32; i32), 0);
-            if let Some(before) = last.replace(ended) {
+            if let Some((before, opener)) = before {
                 assert!(
-                    done(before),
-                    "frame {} was still on the GPU when Present {frame} returned, threaded {threaded}",
+                    opened.load(Ordering::SeqCst) && done(before),
+                    "Present {frame} returned before frame {} was done on the GPU, threaded {threaded}",
                     frame - 1
                 );
+                opener.join().unwrap();
                 release(before);
             }
+            last = Some((ended, gate));
         }
+        let (ended, gate) = last.unwrap();
+        gate.open();
         // Gets the last frame done before letting go.
         let _ = gfx.read(target, 1, 1, RGBA8, 4);
-        geometry.extend([ps, rtv, target, last.unwrap(), dxgi]);
+        geometry.extend([ps, rtv, target, ended, dxgi]);
         geometry.into_iter().for_each(|object| _ = release(object));
         objects.into_iter().for_each(|object| _ = release(object));
     }

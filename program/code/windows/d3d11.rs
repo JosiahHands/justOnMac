@@ -1119,6 +1119,36 @@ pub fn has_encoding_thread(context: *mut c_void) -> bool {
     unsafe { (*context.cast::<Context>()).worker.is_some() }
 }
 
+/// A hold on the GPU from [`hold_gpu`], until it opens. For tests.
+pub struct GpuGate(Mtl);
+
+impl GpuGate {
+    /// Lets the GPU go on.
+    pub fn open(&self) {
+        unsafe { msg!(self.0.id(), "setSignaledValue:", 1u64 => u64; ()) };
+    }
+}
+
+/// Makes the GPU wait, before what the immediate context `context` sends
+/// after this, until the gate opens. For tests.
+///
+/// # Safety
+/// `context` is an immediate ID3D11DeviceContext.
+pub unsafe fn hold_gpu(context: *mut c_void) -> GpuGate {
+    let context = unsafe { &*context.cast::<Context>() };
+    let device = context.device.gpu.device;
+    let event = Mtl::owned(unsafe { msg!(device, "newSharedEvent") }).expect("an event");
+    let gate = event.clone();
+    context.run_once(move |imm| {
+        imm.exec(|ex, _| unsafe {
+            ex.flush_clears();
+            ex.end_encoder();
+            msg!(ex.commands(), "encodeWaitForEvent:value:", gate.id() => Id, 1u64 => u64; ());
+        })
+    });
+    GpuGate(event)
+}
+
 /// The game's objects that encoding threads let go of as they ended, for
 /// the next game thread that looks.
 static ORPHANED_RELEASES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
