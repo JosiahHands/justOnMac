@@ -80,10 +80,29 @@ log_draws() {
   [[ "$draws" =~ ^[0-9]+$ ]] && echo "$draws" || echo 0
 }
 
+# The lock says who holds it. One whose holder has gone is taken over,
+# through a rename, so only one script can take it. A lock without a
+# number, as other tools take it, is waited for.
 until mkdir "$lock" 2> /dev/null; do
+  holder="$(cat "$lock/pid" 2> /dev/null || true)"
+  if [[ -n "$holder" ]] && ! kill -0 "$holder" 2> /dev/null; then
+    stale="$lock.stale.$$"
+    if mv "$lock" "$stale" 2> /dev/null; then
+      if [[ "$(cat "$stale/pid" 2> /dev/null || true)" == "$holder" ]]; then
+        echo "took over $lock from $holder, which has gone"
+        rm -rf "$stale"
+      else
+        # Another script took it over first. Its lock goes back.
+        mv "$stale" "$lock" 2> /dev/null || rm -rf "$stale"
+      fi
+    fi
+    sleep 1
+    continue
+  fi
   echo "waiting for another game to finish ($lock)"
   sleep 15
 done
+echo $$ > "$lock/pid"
 pid=""
 # Whether the game ends within $1 quarter seconds.
 ends_within() {
@@ -105,29 +124,58 @@ stop_game() {
   fi
   pid=""
 }
-# The lock stays held while a game it can't stop may still run.
+
+# The game starts through LaunchServices, from a small app made for the
+# run, which brings it to the front: macOS may not let a program started
+# from a shell come forward while another app, such as Finder, is. Each
+# run has its own app and token, so a late start from another run can't
+# take this one's.
+run="$$-$RANDOM"
+app="$out/launch-$run.app"
+go="$out/go-$run"
+# The app's number, from its claim on the token.
+claimant() {
+  local claim
+  for claim in "$out/claim-$run."*; do
+    [[ -e "$claim" ]] && echo "${claim##*.}" && return
+  done
+  return 0
+}
+# Takes the token back if the app hasn't claimed it, or else waits for
+# the app's number, so a start can't run without the lock.
+cancel_launch() {
+  [[ -n "$pid" || -e "$out/cancelled-$run" ]] && return
+  mv "$go" "$out/cancelled-$run" 2> /dev/null && return
+  for _ in {1..40}; do
+    pid="$(claimant)"
+    [[ -n "$pid" ]] && return
+    sleep 0.25
+  done
+}
+# The lock stays held while a game it can't stop may still run, and says
+# so with the game's number.
+launched=""
 finish() {
+  [[ -n "$launched" ]] && cancel_launch
   if stop_game; then
+    rm -f "$lock/pid"
     rmdir "$lock" 2> /dev/null || true
   else
+    echo "$pid" > "$lock/pid"
     echo "the game ($pid) didn't stop, so $lock stays" >&2
   fi
 }
 trap finish EXIT
 
-# The game starts through LaunchServices, from a small app made for the
-# run, which brings it to the front: macOS may not let a program started
-# from a shell come forward while another app, such as Finder, is.
-app="$out/launch.app"
-rm -rf "$app" "$out/pid" "$out/go" "$out/started" "$out/cancelled"
+rm -rf "$out"/launch*.app "$out/pid" "$out"/go* "$out"/claim-* "$out"/cancelled*
 mkdir -p "$app/Contents/MacOS"
-cat > "$app/Contents/Info.plist" << 'PLIST'
+cat > "$app/Contents/Info.plist" << PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>CFBundleExecutable</key><string>launch</string>
-  <key>CFBundleIdentifier</key><string>dev.justonmac.fps</string>
+  <key>CFBundleIdentifier</key><string>dev.justonmac.fps.r$run</string>
   <key>CFBundlePackageType</key><string>APPL</string>
 </dict>
 </plist>
@@ -136,13 +184,12 @@ PLIST
 files="$(ulimit -n)"
 most="$(sysctl -n kern.maxfilesperproc)"
 [[ "$files" == unlimited || "$files" -gt "$most" ]] && files="$most"
-# The app starts the game only if it takes `go` before this script takes
-# it back, so a start that comes too late never runs without the lock.
+# The app starts the game only if it claims the token, naming itself,
+# before this script takes it back.
 {
   echo '#!/bin/bash'
-  printf 'mv %q %q 2> /dev/null || exit 0\n' "$out/go" "$out/started"
+  printf 'mv %q %q.$$ 2> /dev/null || exit 0\n' "$go" "$out/claim-$run"
   printf 'exec > %q 2>&1\n' "$out/game.log"
-  printf 'echo $$ > %q\n' "$out/pid"
   printf 'ulimit -n %q\n' "$files"
   printf 'cd %q || exit 1\n' "$game"
   while IFS= read -r variable; do
@@ -153,24 +200,17 @@ most="$(sysctl -n kern.maxfilesperproc)"
   printf 'exec %q --windows %q\n' "$bin" "$game/JustCause3.exe"
 } > "$app/Contents/MacOS/launch"
 chmod +x "$app/Contents/MacOS/launch"
-touch "$out/go"
+touch "$go"
+launched=1
 open -n "$app"
-# Waits for the app for up to a minute, then takes `go` back. If the app
-# took it first, it's writing the game's number.
+# Waits for the app for up to a minute, then takes the token back.
 for _ in {1..240}; do
-  [[ -s "$out/pid" ]] && break
+  pid="$(claimant)"
+  [[ -n "$pid" ]] && break
   sleep 0.25
 done
-if [[ ! -s "$out/pid" ]] && mv "$out/go" "$out/cancelled" 2> /dev/null; then
-  echo "the game didn't start" >&2
-  exit 1
-fi
-for _ in {1..40}; do
-  [[ -s "$out/pid" ]] && break
-  sleep 0.25
-done
-pid="$(cat "$out/pid" 2> /dev/null || true)"
-[[ -n "$pid" ]] || { echo "the game didn't say its number; see $out/game.log" >&2; exit 1; }
+[[ -n "$pid" ]] || cancel_launch
+[[ -n "$pid" ]] || { echo "the game didn't start" >&2; exit 1; }
 
 echo "waiting for the first frame"
 until [[ -n "$(log_time)" && "$(log_time)" != seconds* ]]; do
