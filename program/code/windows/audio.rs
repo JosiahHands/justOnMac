@@ -47,6 +47,7 @@
 // names keep their own spelling.
 #![allow(unsafe_op_in_unsafe_fn, non_snake_case, clippy::too_many_arguments)]
 
+use std::cell::UnsafeCell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::mem::offset_of;
@@ -155,14 +156,25 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Locks `mutex` if no other thread has it. CoreAudio's thread uses this
-/// instead of waiting for the game's threads, and skips its work if it
-/// can't.
+/// Locks `mutex` if no other thread has it, or gets it within half a
+/// millisecond. CoreAudio's thread uses this instead of waiting for the
+/// game's threads, and skips its work if it can't. The game's threads only
+/// hold these locks to copy a little, so a short wait nearly always gets the
+/// lock, where skipping would play a click of silence.
 fn try_lock<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
-    match mutex.try_lock() {
-        Ok(guard) => Some(guard),
-        Err(TryLockError::Poisoned(error)) => Some(error.into_inner()),
-        Err(TryLockError::WouldBlock) => None,
+    let mut since = None;
+    loop {
+        match mutex.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(TryLockError::Poisoned(error)) => return Some(error.into_inner()),
+            Err(TryLockError::WouldBlock) => {
+                let start = *since.get_or_insert_with(now_ns);
+                if now_ns().saturating_sub(start) > 500_000 {
+                    return None;
+                }
+                std::hint::spin_loop();
+            }
+        }
     }
 }
 
@@ -1848,7 +1860,7 @@ struct Stream {
     format: Format,
     /// How many frames the buffer holds.
     frames: usize,
-    ring: Mutex<Ring>,
+    ring: Ring,
     /// What `GetBuffer` gives out, until `ReleaseBuffer` copies it in.
     scratch: Mutex<Scratch>,
     /// Frames played since the start or the last reset.
@@ -1859,6 +1871,12 @@ struct Stream {
     event: AtomicUsize,
     /// Whether CoreAudio took frames since the event was last set.
     rendered: AtomicBool,
+    /// For JUSTONMAC_LOG: frames CoreAudio wanted but the game hadn't
+    /// written, once the stream had started playing.
+    short: AtomicU64,
+    /// For JUSTONMAC_LOG: when the stream was last logged, and the frames
+    /// played by then.
+    logged: Mutex<(u64, u64)>,
 }
 
 struct Scratch {
@@ -1867,50 +1885,81 @@ struct Scratch {
     given: Option<usize>,
 }
 
-/// Bytes in a circle, oldest first.
+/// Bytes in a circle, oldest first, that one thread writes and CoreAudio
+/// reads without a lock. With a lock, CoreAudio had to play silence whenever
+/// a game thread held it, which clicks.
+///
+/// Only one thread at a time may call [`Ring::push`]: `ReleaseBuffer` holds
+/// the stream's scratch lock. Only CoreAudio's render, or a thread that
+/// knows the stream is stopped, may call [`Ring::at`], [`Ring::pop`] and
+/// [`Ring::clear`].
 struct Ring {
-    data: Vec<u8>,
-    start: usize,
-    len: usize,
+    data: Box<[UnsafeCell<u8>]>,
+    /// Bytes ever written and ever read. The ring holds the difference.
+    written: AtomicUsize,
+    read: AtomicUsize,
 }
+
+// The writer only touches bytes the reader has finished with, and the
+// reader only bytes the writer has finished, as the counts say.
+unsafe impl Sync for Ring {}
 
 impl Ring {
     fn new(size: usize) -> Ring {
         Ring {
-            data: vec![0; size],
-            start: 0,
-            len: 0,
+            data: (0..size).map(|_| UnsafeCell::new(0)).collect(),
+            written: AtomicUsize::new(0),
+            read: AtomicUsize::new(0),
         }
     }
 
-    fn free(&self) -> usize {
-        self.data.len() - self.len
+    fn start(&self) -> *mut u8 {
+        UnsafeCell::raw_get(self.data.as_ptr())
     }
 
-    fn push(&mut self, bytes: &[u8]) {
+    /// The bytes waiting to play.
+    fn len(&self) -> usize {
+        let read = self.read.load(Ordering::Acquire);
+        self.written.load(Ordering::Acquire).wrapping_sub(read)
+    }
+
+    fn free(&self) -> usize {
+        self.data.len() - self.len()
+    }
+
+    /// Adds what fits of `bytes`.
+    fn push(&self, bytes: &[u8]) {
         let size = self.data.len();
+        let written = self.written.load(Ordering::Relaxed);
         let bytes = &bytes[..bytes.len().min(self.free())];
-        let end = (self.start + self.len) % size.max(1);
+        let end = written % size.max(1);
         let first = bytes.len().min(size - end);
-        self.data[end..end + first].copy_from_slice(&bytes[..first]);
-        self.data[..bytes.len() - first].copy_from_slice(&bytes[first..]);
-        self.len += bytes.len();
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), self.start().add(end), first);
+            ptr::copy_nonoverlapping(bytes[first..].as_ptr(), self.start(), bytes.len() - first);
+        }
+        self.written
+            .store(written.wrapping_add(bytes.len()), Ordering::Release);
     }
 
     /// The byte `offset` after the oldest one.
     fn at(&self, offset: usize) -> *const u8 {
-        self.data[(self.start + offset) % self.data.len()..].as_ptr()
+        let read = self.read.load(Ordering::Relaxed);
+        unsafe {
+            self.start()
+                .add(read.wrapping_add(offset) % self.data.len())
+        }
     }
 
-    fn pop(&mut self, bytes: usize) {
-        let bytes = bytes.min(self.len);
-        self.start = (self.start + bytes) % self.data.len().max(1);
-        self.len -= bytes;
+    fn pop(&self, bytes: usize) {
+        let bytes = bytes.min(self.len());
+        let read = self.read.load(Ordering::Relaxed);
+        self.read.store(read.wrapping_add(bytes), Ordering::Release);
     }
 
-    fn clear(&mut self) {
-        self.start = 0;
-        self.len = 0;
+    fn clear(&self) {
+        let written = self.written.load(Ordering::Acquire);
+        self.read.store(written, Ordering::Release);
     }
 }
 
@@ -1918,11 +1967,12 @@ impl Source for Stream {
     fn render(&self, out: &mut [f32]) {
         let block = self.format.block;
         let played = {
-            // A game thread is writing: this time, play nothing.
-            let Some(mut ring) = try_lock(&self.ring) else {
-                return;
-            };
-            let frames = (ring.len / block).min(out.len() / 2);
+            let ring = &self.ring;
+            let frames = (ring.len() / block).min(out.len() / 2);
+            if frames < out.len() / 2 && self.played.load(Ordering::Relaxed) > 0 {
+                let missing = out.len() / 2 - frames;
+                self.short.fetch_add(missing as u64, Ordering::Relaxed);
+            }
             for (frame, pair) in out
                 .as_chunks_mut::<2>()
                 .0
@@ -1953,6 +2003,28 @@ impl Source for Stream {
             self.rendered.store(true, Ordering::Release);
             wake_jobs();
         }
+    }
+}
+
+impl Stream {
+    /// Every 10 seconds, logs how fast the stream plays and how often it ran
+    /// dry, which is what crackles and drop-outs sound like.
+    fn log(&self, padding: u32) {
+        let now = now_ns();
+        let played = self.played.load(Ordering::Relaxed);
+        let mut logged = lock(&self.logged);
+        let seconds = now.saturating_sub(logged.0) as f64 / 1e9;
+        if seconds < 10.0 {
+            return;
+        }
+        let rate = played.saturating_sub(logged.1) as f64 / seconds;
+        *logged = (now, played);
+        crate::log!(
+            "audio: {} Hz stream played {rate:.0} frames a second, {padding} waiting; \
+             {} frames short so far",
+            self.format.rate,
+            self.short.load(Ordering::Relaxed),
+        );
     }
 }
 
@@ -2049,7 +2121,7 @@ unsafe extern "win64" fn client_initialize(
     let frames = (duration * format.rate as u128).div_ceil(10_000_000) as usize;
     let bytes = frames * format.block;
     let stream = Arc::new(Stream {
-        ring: Mutex::new(Ring::new(bytes)),
+        ring: Ring::new(bytes),
         scratch: Mutex::new(Scratch {
             data: vec![0; bytes].into_boxed_slice(),
             given: None,
@@ -2060,6 +2132,8 @@ unsafe extern "win64" fn client_initialize(
         muted: AtomicBool::new(false),
         event: AtomicUsize::new(0),
         rendered: AtomicBool::new(false),
+        short: AtomicU64::new(0),
+        logged: Mutex::new((now_ns(), 0)),
         format,
     });
     let output = match Output::open(&client.device, stream.format.rate, stream.clone()) {
@@ -2107,7 +2181,10 @@ unsafe extern "win64" fn client_get_current_padding(this: *mut c_void, padding: 
     }
     match client_stream(this) {
         Ok(stream) => {
-            *padding = (lock(&stream.ring).len / stream.format.block) as u32;
+            *padding = (stream.ring.len() / stream.format.block) as u32;
+            if crate::windows::loader::logging() {
+                stream.log(*padding);
+            }
             S_OK
         }
         Err(error) => error,
@@ -2206,7 +2283,7 @@ unsafe extern "win64" fn client_reset(this: *mut c_void) -> i32 {
     if lock(&stream.scratch).given.is_some() {
         return AUDCLNT_E_BUFFER_OPERATION_PENDING;
     }
-    lock(&stream.ring).clear();
+    stream.ring.clear();
     stream.played.store(0, Ordering::Relaxed);
     S_OK
 }
@@ -2318,7 +2395,7 @@ unsafe extern "win64" fn render_client_get_buffer(
         return AUDCLNT_E_OUT_OF_ORDER;
     }
     let frames = frames as usize;
-    if frames > lock(&stream.ring).free() / stream.format.block {
+    if frames > stream.ring.free() / stream.format.block {
         return AUDCLNT_E_BUFFER_TOO_LARGE;
     }
     scratch.data[..frames * stream.format.block].fill(stream.format.silence());
@@ -2345,7 +2422,7 @@ unsafe extern "win64" fn render_client_release_buffer(
     if flags & AUDCLNT_BUFFERFLAGS_SILENT != 0 {
         bytes.fill(stream.format.silence());
     }
-    lock(&stream.ring).push(bytes);
+    stream.ring.push(bytes);
     S_OK
 }
 

@@ -609,6 +609,66 @@ fn wasapi_events_are_set_after_each_render() {
 }
 
 #[test]
+fn wasapi_plays_without_gaps_while_the_game_writes() {
+    let _guard = speakers(true);
+    let device = first_device();
+    let client = audio_client(device);
+    let format = mix_format(client);
+    assert_eq!(
+        com!(client, 3, (0 => u32, 0 => u32, 400_000 => i64, 0 => i64, format.as_ptr() => *const u8, null() => *const Guid) -> i32),
+        0
+    );
+    let render = get_service(client, IID_IAUDIO_RENDER_CLIENT) as usize;
+    assert_eq!(com!(client, 10, () -> i32), 0);
+
+    // Like FMOD's feeder thread: a ramp that never reaches 0, written in
+    // small parts whenever there's room.
+    const FRAMES: usize = 200_000;
+    let writer = std::thread::spawn(move || {
+        let render = render as *mut c_void;
+        let mut next = 0;
+        while next < FRAMES {
+            let count = 48.min(FRAMES - next) as u32;
+            let mut buffer: *mut f32 = null_mut();
+            let result = com!(render, 3, (count => u32, &mut buffer as *mut *mut f32 as *mut *mut u8 => *mut *mut u8) -> i32);
+            if result != 0 {
+                std::thread::yield_now();
+                continue;
+            }
+            let buffer = unsafe { std::slice::from_raw_parts_mut(buffer, count as usize * 2) };
+            for (index, sample) in buffer.iter_mut().enumerate() {
+                *sample = 1.0 + ((next + index / 2) % 1000) as f32;
+            }
+            assert_eq!(com!(render, 4, (count => u32, 0 => u32) -> i32), 0);
+            next += count as usize;
+        }
+    });
+
+    // Like CoreAudio: whenever enough is waiting, play it. None of it may be
+    // silence, and it must be the ramp in order.
+    let mut played = 0;
+    while played < FRAMES {
+        let waiting = padding(client) as usize;
+        if waiting < 32.min(FRAMES - played) {
+            std::thread::yield_now();
+            continue;
+        }
+        let frames = waiting.min(32);
+        let out = &testing::play(frames)[0];
+        for (index, pair) in out.chunks(2).enumerate() {
+            let expected = 1.0 + ((played + index) % 1000) as f32;
+            assert_eq!(pair, [expected, expected], "frame {}", played + index);
+        }
+        played += frames;
+    }
+    writer.join().unwrap();
+
+    release(render as *mut c_void);
+    release(client);
+    release(device);
+}
+
+#[test]
 fn outputs_that_cant_start_fail_to_open() {
     let _guard = speakers(true);
     testing::fail_starts(true);
