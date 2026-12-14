@@ -1176,7 +1176,11 @@ impl Output {
             self.set_fake_started(true);
             return true;
         }
-        unsafe { core_audio::AudioOutputUnitStart(self.unit) == 0 }
+        let status = unsafe { core_audio::AudioOutputUnitStart(self.unit) };
+        if status != 0 {
+            crate::log!("audio: CoreAudio wouldn't start an output ({status})");
+        }
+        status == 0
     }
 
     /// Stops playing, and says whether it did. Once it has, CoreAudio is
