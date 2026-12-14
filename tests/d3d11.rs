@@ -4596,6 +4596,38 @@ fn the_encoding_thread_can_free_the_device() {
     }
 }
 
+/// What the encoding thread unbinds is let go of once it has nothing more
+/// to do, even if the game never calls Present or Flush again.
+#[test]
+fn the_encoding_thread_lets_go_of_what_it_unbound_when_idle() {
+    let gfx = Gfx::new();
+    unsafe {
+        let (texture, rtv) = gfx.target(4, 4, RGBA8);
+        release(rtv);
+        let srv = srv_of(&gfx, texture, None);
+        // References to the texture, counting the view's.
+        let refs = || {
+            call!(texture, ADD_REF; u32);
+            release(texture)
+        };
+        let alone = refs() - 1;
+        call!(gfx.context, CTX_PS_SET_SHADER_RESOURCES, 0u32 => u32, 1u32 => u32, &srv => *const P; ());
+        call!(gfx.context, CTX_FLUSH; ());
+        release(srv);
+        let none: P = null_mut();
+        call!(gfx.context, CTX_PS_SET_SHADER_RESOURCES, 0u32 => u32, 1u32 => u32, &none => *const P; ());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while refs() != alone {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the view is let go of"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        release(texture);
+    }
+}
+
 #[test]
 fn what_is_bound_doesnt_keep_the_device_alive() {
     let refs = |watch: &Counted| watch.refs.load(std::sync::atomic::Ordering::Relaxed);

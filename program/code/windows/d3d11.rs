@@ -12063,6 +12063,10 @@ struct Queue {
 /// microseconds apart while the game draws, and waking it costs more.
 const WORKER_SPIN: Duration = Duration::from_micros(200);
 
+/// How long the thread waits with nothing to do before it lets go of the
+/// references it unbound itself, as the game's threads haven't.
+const IDLE_LET_GO: Duration = Duration::from_millis(100);
+
 /// How often a game thread waiting for the encoding thread looks again.
 const WAITER_RECHECK: Duration = Duration::from_micros(500);
 
@@ -12152,10 +12156,30 @@ impl Worker {
                         return;
                     }
                     queue.sleeping = true;
-                    queue = self
+                    if lock(&self.graves).is_empty() {
+                        queue = self
+                            .work
+                            .wait(queue)
+                            .unwrap_or_else(PoisonError::into_inner);
+                        continue;
+                    }
+                    let (again, waited) = self
                         .work
-                        .wait(queue)
+                        .wait_timeout(queue, IDLE_LET_GO)
                         .unwrap_or_else(PoisonError::into_inner);
+                    queue = again;
+                    if waited.timed_out() && queue.calls.count == 0 {
+                        // The game went quiet after it last took them, and
+                        // no Present or Flush may come for a long time.
+                        queue.sleeping = false;
+                        drop(queue);
+                        let graves: Vec<Grave> = lock(&self.graves).drain(..).collect();
+                        // Unlocked, as letting go may queue calls.
+                        drop(graves);
+                        // What that buried in turn waits for the next look.
+                        self.send_graves();
+                        queue = lock(&self.queue);
+                    }
                 }
                 std::mem::swap(&mut queue.calls, &mut calls);
             }
