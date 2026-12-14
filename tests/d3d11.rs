@@ -2843,8 +2843,8 @@ fn swap_chains_go_windowed_and_occluded_when_the_game_loses_the_focus() {
         assert!(is_full_screen(chain));
         // On Windows, DXGI leaves full screen by itself and minimises the
         // window, and the game finds out from GetFullscreenState.
-        left_full_screen(window);
         minimize(window, true);
+        left_full_screen(window);
         assert!(!is_full_screen(chain));
         let mut desc = SwapChainDesc::default();
         call!(chain, SWAP_GET_DESC, &mut desc => *mut SwapChainDesc; i32);
@@ -2863,13 +2863,10 @@ fn swap_chains_go_windowed_and_occluded_when_the_game_loses_the_focus() {
         assert!(is_full_screen(chain));
 
         // A game that never asks, and comes back, is put back in full
-        // screen by its next frame: it never knew it had left.
-        left_full_screen(window);
+        // screen by its next frame: it never knew it had left. It may not
+        // have shown a frame while away.
         minimize(window, true);
-        assert_eq!(
-            call!(chain, SWAP_PRESENT, 0u32 => u32, 0u32 => u32; i32),
-            DXGI_STATUS_OCCLUDED
-        );
+        left_full_screen(window);
         minimize(window, false);
         let before = targets_of(window).len();
         call!(chain, SWAP_PRESENT, 0u32 => u32, 0u32 => u32; i32);
@@ -2896,14 +2893,11 @@ fn swap_chains_come_back_to_full_screen_in_the_mode_the_game_picked() {
             call!(chain, SWAP_GET_LAST_PRESENT_COUNT, &mut count => *mut u32; i32);
             count
         };
-        // While DXGI is still leaving full screen, before the window is
-        // minimised, frames don't bring it back.
+        // Frames while minimised count as presents, and don't bring the
+        // window back.
+        minimize(window, true);
         left_full_screen(window);
         let before = targets_of(window).len();
-        assert_eq!(call!(chain, SWAP_PRESENT, 0u32 => u32, 0u32 => u32; i32), 0);
-        assert_eq!(targets_of(window).len(), before);
-        // Frames while minimised count as presents.
-        minimize(window, true);
         let count = presents();
         for _ in 0..5 {
             assert_eq!(
@@ -2912,6 +2906,7 @@ fn swap_chains_come_back_to_full_screen_in_the_mode_the_game_picked() {
             );
         }
         assert_eq!(presents(), count + 5);
+        assert_eq!(targets_of(window).len(), before);
         // Back, it goes to the display mode ResizeTarget picked.
         minimize(window, false);
         assert_eq!(call!(chain, SWAP_PRESENT, 0u32 => u32, 0u32 => u32; i32), 0);

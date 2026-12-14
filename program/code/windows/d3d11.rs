@@ -129,25 +129,16 @@ fn is_minimized(hwnd: usize) -> bool {
     check.is_some_and(|check| check(hwnd))
 }
 
-/// Windows that DXGI took out of full screen when the game lost the focus,
-/// and whether a Present has seen them minimised since. Their swap chains
-/// say they're windowed from then on, as on Windows.
-static LEFT_FULL_SCREEN: Mutex<Vec<(usize, bool)>> = Mutex::new(Vec::new());
+/// Windows that DXGI took out of full screen when the game lost the focus.
+/// Their swap chains say they're windowed from then on, as on Windows.
+static LEFT_FULL_SCREEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
-/// Notes that DXGI took a window out of full screen. user32.rs calls this.
+/// Notes that DXGI took a window out of full screen. user32.rs calls this
+/// once the window is minimised.
 pub fn left_full_screen(hwnd: usize) {
     let mut left = lock(&LEFT_FULL_SCREEN);
-    if !left.iter().any(|&(left, _)| left == hwnd) {
-        left.push((hwnd, false));
-    }
-}
-
-/// Notes that a Present found a window minimised, so the game was away.
-fn mark_away(hwnd: usize) {
-    for (left, away) in lock(&LEFT_FULL_SCREEN).iter_mut() {
-        if *left == hwnd {
-            *away = true;
-        }
+    if !left.contains(&hwnd) {
+        left.push(hwnd);
     }
 }
 
@@ -14668,7 +14659,7 @@ unsafe fn new_swap_chain(
         return Err(E_INVALIDARG);
     }
     let buffer = new_back_buffer(&device, &desc)?;
-    lock(&LEFT_FULL_SCREEN).retain(|&(hwnd, _)| hwnd != desc.OutputWindow);
+    lock(&LEFT_FULL_SCREEN).retain(|&hwnd| hwnd != desc.OutputWindow);
     if desc.Windowed == 0 {
         let (width, height) = (desc.BufferDesc.Width, desc.BufferDesc.Height);
         change_target(desc.OutputWindow, full_screen(&desc, width, height));
@@ -14709,13 +14700,13 @@ unsafe extern "win64" fn swap_chain_get_device(
 }
 
 /// Takes `hwnd` off the windows DXGI left full screen for, if it's there,
-/// and if `away`, only once a Present has seen it minimised.
-fn take_left(hwnd: usize, away: bool) -> bool {
+/// and if `back`, only if it isn't minimised: the window may have been
+/// minimised and left since the Present looked.
+fn take_left(hwnd: usize, back: bool) -> bool {
     let mut left = lock(&LEFT_FULL_SCREEN);
-    let index = left
-        .iter()
-        .position(|&(left, seen)| left == hwnd && (seen || !away));
-    index.map(|index| left.swap_remove(index)).is_some()
+    let index = left.iter().position(|&left| left == hwnd);
+    let take = index.filter(|_| !back || !is_minimized(hwnd));
+    take.map(|index| left.swap_remove(index)).is_some()
 }
 
 impl SwapChain {
@@ -14738,7 +14729,6 @@ impl SwapChain {
     /// in full screen while its window isn't, for good. As it never asked,
     /// it can't tell this from Windows.
     fn come_back(&self, desc: &SwapChainDesc) {
-        // Only once the game was away: DXGI may still be leaving.
         if !self.fullscreen.load(Relaxed) || !take_left(desc.OutputWindow, true) {
             return;
         }
@@ -14849,9 +14839,6 @@ unsafe fn present(this: *mut SwapChain, sync: u32, flags: u32, called: Instant) 
     // A minimised window shows nothing, and Windows says so.
     let occluded = is_minimized(desc.OutputWindow);
     // DXGI_PRESENT_TEST only asks whether the window is visible.
-    if occluded {
-        mark_away(desc.OutputWindow);
-    }
     if flags & 1 != 0 {
         return if occluded { DXGI_STATUS_OCCLUDED } else { S_OK };
     }

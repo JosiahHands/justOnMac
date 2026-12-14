@@ -1137,22 +1137,37 @@ fn leave_full_screen() {
     }
 }
 
-/// Takes one window out of full screen, on its own thread.
+/// Takes one window out of full screen, on its own thread. A player who
+/// came back before the window's thread got to it stays in full screen.
 fn leave_full_screen_for(hwnd: usize) {
-    if !lock_before_full_screen().contains_key(&hwnd) {
+    if state().app_active || !lock_before_full_screen().contains_key(&hwnd) {
         return;
     }
     set_swap_chain_target(hwnd, WindowTarget::Windowed);
+    LEAVING.set(hwnd);
     unsafe { ShowWindow(hwnd, 7) };
-    // Only now, with the window minimised, can the swap chain hear: a frame
-    // from another thread in between would put it back in full screen.
-    if let Some(handler) = FULL_SCREEN_LEFT.get() {
-        handler(hwnd);
+    // ShowWindow tells the swap chain once the window is minimised, unless
+    // it already was.
+    if LEAVING.replace(0) == hwnd {
+        tell_left(hwnd);
     }
     // Switching the display mode back takes Windows a moment, and Just
     // Cause 3 counts on that time passing: its next frame is the one that
     // notes it's minimised, and it only does so after long enough.
     thread::sleep(MODE_SWITCH);
+}
+
+thread_local! {
+    /// The window this thread is taking out of full screen.
+    static LEAVING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Tells the window's swap chain that it left full screen. Only once it's
+/// minimised: a frame from another thread before then would put it back.
+fn tell_left(hwnd: usize) {
+    if let Some(handler) = FULL_SCREEN_LEFT.get() {
+        handler(hwnd);
+    }
 }
 
 /// A message of this file's own that has a window's thread take it out of
@@ -2096,6 +2111,11 @@ unsafe extern "win64" fn ShowWindow(hwnd: usize, command: i32) -> i32 {
         resized
     };
     sync(hwnd);
+    // The swap chain hears before the game's WM_SIZE, which may present.
+    if minimize && resized && LEAVING.get() == hwnd {
+        LEAVING.set(0);
+        tell_left(hwnd);
+    }
     if resized {
         send_size_and_move(hwnd);
     }
