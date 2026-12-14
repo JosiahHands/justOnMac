@@ -2448,14 +2448,15 @@ fn test_layer(_window: usize) -> *mut c_void {
     unsafe { send!(layer, "retain") }
 }
 
-/// The frames the game records ahead and the GPU's keep to the maximum
-/// frame latency, 3 by default.
+/// The unfinished frames, the encoding thread's and the GPU's together,
+/// keep to the maximum frame latency, 3 by default. The encoding thread's
+/// own limit is one past that, so the game's wait comes first.
 #[test]
 fn frames_in_flight_keep_to_the_frame_latency() {
-    assert_eq!(frames_in_flight(3), (2, 1));
-    assert_eq!(frames_in_flight(2), (1, 1));
-    assert_eq!(frames_in_flight(1), (1, 1));
-    assert_eq!(frames_in_flight(16), (2, 14));
+    assert_eq!(frames_in_flight(3), (3, 4));
+    assert_eq!(frames_in_flight(1), (1, 2));
+    assert_eq!(frames_in_flight(0), (1, 2));
+    assert_eq!(frames_in_flight(16), (16, 17));
 }
 
 #[test]
@@ -2543,17 +2544,30 @@ fn swap_chains_present_into_a_metal_layer() {
         release(device);
 
         // Resizing makes a new back buffer, once the game has let go of
-        // the old one and its views.
+        // the old one and its views, unbound them, and let go of command
+        // lists that use them.
         const INVALID_CALL: i32 = 0x887A0001_u32 as i32;
         let resize = || call!(chain, SWAP_RESIZE_BUFFERS, 0u32 => u32, 128u32 => u32, 96u32 => u32, 0u32 => u32, 0u32 => u32; i32);
         release(back);
         assert_eq!(resize(), INVALID_CALL, "the game holds a view");
+        call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &rtv => *const P, null_mut::<c_void>() => P; ());
+        let mut deferred = null_mut();
+        call!(gfx.device, DEV_CREATE_DEFERRED_CONTEXT, 0u32 => u32, &mut deferred => *mut P; i32);
+        let black = [0.0f32, 0.0, 0.0, 1.0];
+        call!(deferred, CTX_CLEAR_RENDER_TARGET_VIEW, rtv => P, &black => *const [f32; 4]; ());
+        let mut list = null_mut();
+        call!(deferred, CTX_FINISH_COMMAND_LIST, 0i32 => i32, &mut list => *mut P; i32);
+        release(deferred);
         let mut again = null_mut();
         call!(rtv, VIEW_GET_RESOURCE, &mut again => *mut P; ());
         release(rtv);
         assert_eq!(resize(), INVALID_CALL, "the game holds the buffer");
         back = again;
         release(back);
+        assert_eq!(resize(), INVALID_CALL, "its view is bound");
+        call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 0u32 => u32, null::<P>() => *const P, null_mut::<c_void>() => P; ());
+        assert_eq!(resize(), INVALID_CALL, "a command list uses it");
+        release(list);
         assert_eq!(
             call!(chain, SWAP_RESIZE_BUFFERS, 0u32 => u32, 128u32 => u32, 96u32 => u32, 0u32 => u32, 0u32 => u32; i32),
             0
@@ -2801,11 +2815,19 @@ fn windowed_resize_target_resizes_the_window() {
     }
 }
 
-/// Whether the test window 0x7006 is minimised.
-static MINIMIZED: AtomicUsize = AtomicUsize::new(0);
+/// The test windows that are minimised.
+static MINIMIZED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 fn test_window_minimized(hwnd: usize) -> bool {
-    hwnd == 0x7006 && MINIMIZED.load(Ordering::SeqCst) != 0
+    MINIMIZED.lock().unwrap().contains(&hwnd)
+}
+
+fn minimize(hwnd: usize, on: bool) {
+    let mut minimized = MINIMIZED.lock().unwrap();
+    minimized.retain(|&window| window != hwnd);
+    if on {
+        minimized.push(hwnd);
+    }
 }
 
 #[test]
@@ -2821,7 +2843,7 @@ fn swap_chains_go_windowed_and_occluded_when_the_game_loses_the_focus() {
         // On Windows, DXGI leaves full screen by itself and minimises the
         // window, and the game finds out from GetFullscreenState.
         left_full_screen(window);
-        MINIMIZED.store(1, Ordering::SeqCst);
+        minimize(window, true);
         assert!(!is_full_screen(chain));
         let mut desc = SwapChainDesc::default();
         call!(chain, SWAP_GET_DESC, &mut desc => *mut SwapChainDesc; i32);
@@ -2833,7 +2855,7 @@ fn swap_chains_go_windowed_and_occluded_when_the_game_loses_the_focus() {
                 DXGI_STATUS_OCCLUDED
             );
         }
-        MINIMIZED.store(0, Ordering::SeqCst);
+        minimize(window, false);
         assert_eq!(call!(chain, SWAP_PRESENT, 0u32 => u32, 1u32 => u32; i32), 0);
         // The game goes back to full screen when it's back.
         assert_eq!(set_full_screen(chain, true), 0);
@@ -2842,18 +2864,60 @@ fn swap_chains_go_windowed_and_occluded_when_the_game_loses_the_focus() {
         // A game that never asks, and comes back, is put back in full
         // screen by its next frame: it never knew it had left.
         left_full_screen(window);
-        MINIMIZED.store(1, Ordering::SeqCst);
+        minimize(window, true);
         assert_eq!(
             call!(chain, SWAP_PRESENT, 0u32 => u32, 0u32 => u32; i32),
             DXGI_STATUS_OCCLUDED
         );
-        MINIMIZED.store(0, Ordering::SeqCst);
+        minimize(window, false);
         let before = targets_of(window).len();
         call!(chain, SWAP_PRESENT, 0u32 => u32, 0u32 => u32; i32);
         let targets = targets_of(window);
         assert_eq!(targets.len(), before + 1);
         assert!(matches!(targets.last(), Some(WindowTarget::FullScreen(_))));
         assert!(is_full_screen(chain));
+        objects.into_iter().for_each(|object| _ = release(object));
+    }
+}
+
+#[test]
+fn swap_chains_come_back_to_full_screen_in_the_mode_the_game_picked() {
+    let gfx = Gfx::new();
+    let window = 0x7007;
+    set_minimized_check(test_window_minimized);
+    unsafe {
+        let objects = target_swap_chain(&gfx, window, true, 2);
+        let chain = objects[0];
+        assert_eq!(set_full_screen(chain, true), 0);
+        assert_eq!(resize_target(chain, 640, 480), 0);
+        let presents = || {
+            let mut count = 0u32;
+            call!(chain, SWAP_GET_LAST_PRESENT_COUNT, &mut count => *mut u32; i32);
+            count
+        };
+        // While DXGI is still leaving full screen, before the window is
+        // minimised, frames don't bring it back.
+        left_full_screen(window);
+        let before = targets_of(window).len();
+        assert_eq!(call!(chain, SWAP_PRESENT, 0u32 => u32, 0u32 => u32; i32), 0);
+        assert_eq!(targets_of(window).len(), before);
+        // Frames while minimised count as presents.
+        minimize(window, true);
+        let count = presents();
+        for _ in 0..5 {
+            assert_eq!(
+                call!(chain, SWAP_PRESENT, 0u32 => u32, 0u32 => u32; i32),
+                DXGI_STATUS_OCCLUDED
+            );
+        }
+        assert_eq!(presents(), count + 5);
+        // Back, it goes to the display mode ResizeTarget picked.
+        minimize(window, false);
+        assert_eq!(call!(chain, SWAP_PRESENT, 0u32 => u32, 0u32 => u32; i32), 0);
+        assert_eq!(
+            targets_of(window).last(),
+            Some(&WindowTarget::FullScreen(Some((640, 480))))
+        );
         objects.into_iter().for_each(|object| _ = release(object));
     }
 }

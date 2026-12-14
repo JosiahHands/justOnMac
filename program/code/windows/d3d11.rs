@@ -129,15 +129,25 @@ fn is_minimized(hwnd: usize) -> bool {
     check.is_some_and(|check| check(hwnd))
 }
 
-/// Windows that DXGI took out of full screen when the game lost the focus.
-/// Their swap chains say they're windowed from then on, as on Windows.
-static LEFT_FULL_SCREEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// Windows that DXGI took out of full screen when the game lost the focus,
+/// and whether a Present has seen them minimised since. Their swap chains
+/// say they're windowed from then on, as on Windows.
+static LEFT_FULL_SCREEN: Mutex<Vec<(usize, bool)>> = Mutex::new(Vec::new());
 
 /// Notes that DXGI took a window out of full screen. user32.rs calls this.
 pub fn left_full_screen(hwnd: usize) {
     let mut left = lock(&LEFT_FULL_SCREEN);
-    if !left.contains(&hwnd) {
-        left.push(hwnd);
+    if !left.iter().any(|&(left, _)| left == hwnd) {
+        left.push((hwnd, false));
+    }
+}
+
+/// Notes that a Present found a window minimised, so the game was away.
+fn mark_away(hwnd: usize) {
+    for (left, away) in lock(&LEFT_FULL_SCREEN).iter_mut() {
+        if *left == hwnd {
+            *away = true;
+        }
     }
 }
 
@@ -4742,6 +4752,11 @@ pub struct Resource {
     eviction: AtomicU32,
     /// How many of its views the game holds, for ResizeBuffers.
     game_views: AtomicU32,
+    /// Whether it's a swap chain's back buffer.
+    back_buffer: AtomicBool,
+    /// For a back buffer, how many deferred contexts and command lists use
+    /// it, which ResizeBuffers counts as references, as Windows does.
+    list_uses: AtomicU32,
     /// SetResourceMinLOD's clamp, which only GetResourceMinLOD reads.
     min_lod: AtomicU32,
     /// A buffer's current Metal buffer, which only the encoding side
@@ -5096,6 +5111,8 @@ unsafe fn new_buffer_resource(
         last_queued: AtomicU64::new(0),
         eviction: AtomicU32::new(0),
         game_views: AtomicU32::new(0),
+        back_buffer: AtomicBool::new(false),
+        list_uses: AtomicU32::new(0),
         min_lod: AtomicU32::new(0),
         buffer_id: AtomicPtr::new(buffer.id()),
         kind: Kind::Buffer(Mutex::new(BufferMemory {
@@ -5254,6 +5271,8 @@ unsafe fn new_texture_resource(
         last_queued: AtomicU64::new(0),
         eviction: AtomicU32::new(0),
         game_views: AtomicU32::new(0),
+        back_buffer: AtomicBool::new(false),
+        list_uses: AtomicU32::new(0),
         min_lod: AtomicU32::new(0),
         buffer_id: AtomicPtr::new(null_mut()),
         kind,
@@ -6899,13 +6918,17 @@ impl VisibilitySlots {
         }
     }
 
+    /// Frees the slots of every command buffer up to `completed`. They
+    /// aren't retired in order of serial, so it looks at them all.
     fn collect(&mut self, completed: u64) {
-        while let Some((serial, _)) = self.retired.front()
-            && *serial <= completed
-        {
-            let (_, slots) = self.retired.pop_front().unwrap();
-            self.free.extend(slots);
-        }
+        let free = &mut self.free;
+        self.retired.retain_mut(|(serial, slots)| {
+            let done = *serial <= completed;
+            if done {
+                free.append(slots);
+            }
+            !done
+        });
     }
 }
 
@@ -7135,6 +7158,20 @@ fn reads(state: &State, r: &Resource) -> bool {
 }
 
 impl State {
+    /// Whether a view of `r` is bound anywhere.
+    fn holds(&self, r: &Resource) -> bool {
+        let stages = self
+            .stages
+            .iter()
+            .flat_map(|stage| stage.srvs.iter().chain(&stage.uavs));
+        let mut views = stages
+            .chain(&self.rtvs)
+            .chain([&self.dsv])
+            .chain(&self.ps_uavs)
+            .flatten();
+        views.any(|view| ptr::eq(&*view.resource, r))
+    }
+
     /// Whether a shader resource view overlaps a view bound for writing,
     /// by draws or by compute shaders. Direct3D binds nothing in its place
     /// then, whichever stage it's for.
@@ -10576,7 +10613,7 @@ impl Exec {
         scaling: &Mutex<Upscaling>,
         sync: u32,
         latency: u32,
-    ) {
+    ) -> u64 {
         self.flush_clears();
         self.end_encoder();
         if let (Some(layer), Some(texture)) = (layer, back.texture()) {
@@ -10622,14 +10659,32 @@ impl Exec {
             times.frame_ends(frame);
         }
         self.flush();
-        // Don't let the CPU get more than a few frames ahead of the GPU.
+        self.limit_frames(frame, latency);
+        self.dump_frame();
+        self.burst_frame(back);
+        frame
+    }
+
+    /// Ends a frame that isn't shown, as a minimised window's: its work
+    /// goes to the GPU, and it counts as a frame toward the latency.
+    unsafe fn hidden_frame(&mut self, latency: u32) -> u64 {
+        self.flush_clears();
+        self.end_encoder();
+        self.commands();
+        let frame = self.serial;
+        self.flush();
+        self.limit_frames(frame, latency);
+        frame
+    }
+
+    /// Doesn't let this thread get more than `latency` frames ahead of the
+    /// GPU.
+    unsafe fn limit_frames(&mut self, frame: u64, latency: u32) {
         self.frames.push_back(frame);
         while self.frames.len() > latency.max(1) as usize {
             let oldest = self.frames.pop_front().unwrap_or(0);
             self.wait(oldest);
         }
-        self.dump_frame();
-        self.burst_frame(back);
     }
 }
 
@@ -11741,8 +11796,11 @@ struct Worker {
     /// How many calls a game thread asleep in `wait_for` wants run, or
     /// u64::MAX, so the thread can wake it as soon as they have.
     wanted: AtomicU64,
-    /// Calls recorded up to each of the last Presents, oldest first.
+    /// The queue positions of the last Presents, oldest first.
     frames: Mutex<VecDeque<u64>>,
+    /// The queue positions of Presents the thread has run, with the command
+    /// buffers that end their frames, oldest first.
+    shown: Mutex<VecDeque<(u64, u64)>>,
     /// A call after which the thread sends its work to the GPU, or 0.
     flush_at: AtomicU64,
     /// The game's objects it let go of, which the game's threads release.
@@ -11785,6 +11843,7 @@ impl Worker {
             ran: AtomicU64::new(0),
             wanted: AtomicU64::new(u64::MAX),
             frames: Mutex::default(),
+            shown: Mutex::default(),
             flush_at: AtomicU64::new(0),
             game_releases: Mutex::default(),
             releases_waiting: AtomicBool::new(false),
@@ -11873,16 +11932,21 @@ impl Worker {
                             log_once("d3d11: a call panicked on the encoding thread");
                         }
                         ran += 1;
-                        let flush_at = self.flush_at.load(Relaxed);
-                        if flush_at != 0 && ran >= flush_at {
-                            let _ = self
-                                .flush_at
-                                .compare_exchange(flush_at, 0, Relaxed, Relaxed);
-                            imm.exec(|ex, _| unsafe { ex.flush() });
-                        }
                         // Counted as each runs, so a Present waiting for the
                         // frame before goes on without waiting for the rest.
-                        self.ran.store(ran, Release);
+                        // Stored before `flush_at` is read, as `flush_after`
+                        // does the opposite: one of the two sees the other.
+                        self.ran.store(ran, SeqCst);
+                        let flush_at = self.flush_at.load(SeqCst);
+                        if flush_at != 0
+                            && ran >= flush_at
+                            && self
+                                .flush_at
+                                .compare_exchange(flush_at, 0, SeqCst, Relaxed)
+                                .is_ok()
+                        {
+                            imm.exec(|ex, _| unsafe { ex.flush() });
+                        }
                         // A waiter this misses looks again soon by itself.
                         if ran >= self.wanted.load(Relaxed) {
                             self.wake_waiters();
@@ -11953,14 +12017,23 @@ impl Worker {
         self.wait_for(self.queued.load(Acquire));
     }
 
-    /// Lets the game run up to `ahead` frames in front of the thread, and
-    /// returns how long it waited.
-    fn end_frame(&self, ahead: usize) -> Duration {
+    /// Notes, on the thread, that the Present it's running ended its frame
+    /// with command buffer `serial`.
+    fn frame_sent(&self, serial: u64) {
+        // `ran` counts the calls before this one.
+        let at = self.ran.load(Relaxed) + 1;
+        lock(&self.shown).push_back((at, serial));
+    }
+
+    /// Ends the frame of the Present at queue position `at`: waits until
+    /// no more than `limit` frames are unfinished, on this thread or the
+    /// GPU, and returns how long that took.
+    fn end_frame(&self, at: u64, limit: usize, gpu: &Gpu) -> Duration {
         let oldest = {
             let mut frames = lock(&self.frames);
-            frames.push_back(self.queued.load(Acquire));
+            frames.push_back(at);
             let mut oldest = None;
-            while frames.len() > ahead {
+            while frames.len() > limit {
                 oldest = frames.pop_front();
             }
             oldest
@@ -11968,6 +12041,22 @@ impl Worker {
         let start = Instant::now();
         if let Some(oldest) = oldest {
             self.wait_for(oldest);
+            let serial = {
+                let mut shown = lock(&self.shown);
+                let mut serial = None;
+                while let Some(&(position, sent)) = shown.front()
+                    && position <= oldest
+                {
+                    shown.pop_front();
+                    if position == oldest {
+                        serial = Some(sent);
+                    }
+                }
+                serial
+            };
+            if let Some(serial) = serial {
+                unsafe { gpu.wait_sent(serial) };
+            }
         }
         start.elapsed()
     }
@@ -12050,6 +12139,8 @@ pub struct Context {
     queries: Mutex<Vec<Ref<Query>>>,
     /// The same for the dynamic buffers it maps with WRITE_DISCARD.
     discards: Mutex<Vec<Ref<Resource>>>,
+    /// The same for the back buffers its calls use.
+    back_buffers: Mutex<Vec<BackBufferUse>>,
     commands: Mutex<Vec<Command>>,
     maps: Mutex<HashMap<(usize, u32), DeferredMap>>,
 }
@@ -12079,6 +12170,7 @@ fn new_context(device: Ref<Device>, deferred: bool, flags: u32) -> Ref<Context> 
         staging: Mutex::default(),
         queries: Mutex::default(),
         discards: Mutex::default(),
+        back_buffers: Mutex::default(),
         commands: Mutex::default(),
         maps: Mutex::default(),
     })
@@ -12522,7 +12614,9 @@ unsafe extern "win64" fn set_srvs<const S: usize>(
         same_slots(&st.stages[S].srvs, start, count, list, want)
     };
     let readable = |st: &State, view: &Ref<View>| !st.writing(view);
-    set_list(&*this, same, start, refs(list, count), srvs::<S>, readable);
+    let list = refs(list, count);
+    note_views(&*this, list.iter());
+    set_list(&*this, same, start, list, srvs::<S>, readable);
 }
 
 unsafe extern "win64" fn set_samplers<const S: usize>(
@@ -12833,6 +12927,50 @@ fn note_discards(context: &Context, buffers: Vec<Ref<Resource>>, at: Option<u64>
     }
 }
 
+/// A deferred context's or command list's use of a back buffer, counted
+/// while it lasts.
+struct BackBufferUse(Ref<Resource>);
+
+impl BackBufferUse {
+    fn new(r: Ref<Resource>) -> BackBufferUse {
+        r.list_uses.fetch_add(1, Relaxed);
+        BackBufferUse(r)
+    }
+}
+
+impl Clone for BackBufferUse {
+    fn clone(&self) -> BackBufferUse {
+        BackBufferUse::new(self.0.clone())
+    }
+}
+
+impl Drop for BackBufferUse {
+    fn drop(&mut self) {
+        self.0.list_uses.fetch_sub(1, Relaxed);
+    }
+}
+
+/// Notes that a deferred context's calls use `r`, if it's a back buffer.
+/// The command list they go into then holds it.
+fn note_back_buffer(context: &Context, r: &Ref<Resource>) {
+    if !context.deferred || !r.back_buffer.load(Relaxed) {
+        return;
+    }
+    let mut uses = lock(&context.back_buffers);
+    if !uses.iter().any(|u| u.0 == *r) {
+        uses.push(BackBufferUse::new(r.clone()));
+    }
+}
+
+/// The same for views.
+fn note_views<'a>(context: &Context, views: impl IntoIterator<Item = &'a Option<Ref<View>>>) {
+    if context.deferred {
+        for view in views.into_iter().flatten() {
+            note_back_buffer(context, &view.resource);
+        }
+    }
+}
+
 /// A staging resource's memory for subresource `sub`, once the GPU is done
 /// with it.
 unsafe fn staging_memory(r: &Resource, sub: u32) -> Result<MappedSubresource, i32> {
@@ -12868,6 +13006,7 @@ struct QueuedUse(Ref<Resource>);
 
 impl QueuedUse {
     fn new(context: &Context, r: &Ref<Resource>) -> Option<QueuedUse> {
+        note_back_buffer(context, r);
         if r.desc.usage != USAGE_STAGING {
             return None;
         }
@@ -13279,6 +13418,7 @@ unsafe extern "win64" fn ctx_om_set_render_targets(
 ) {
     let rtvs = refs(rtvs, count.min(RT_SLOTS as u32));
     let dsv = Ref::from_raw(dsv);
+    note_views(&*this, rtvs.iter().chain([&dsv]));
     (*this).set(move |st| {
         st.rtvs = nones();
         set_slots(&mut st.rtvs, 0, &rtvs);
@@ -13301,7 +13441,11 @@ unsafe extern "win64" fn ctx_om_set_render_targets_and_uavs(
     let targets =
         (count != KEEP).then(|| (refs(rtvs, count.min(RT_SLOTS as u32)), Ref::from_raw(dsv)));
     let uavs = (uav_count != KEEP).then(|| refs(uavs, uav_count.min(UAV_SLOTS as u32)));
+    if let Some((rtvs, dsv)) = &targets {
+        note_views(&*this, rtvs.iter().chain([dsv]));
+    }
     if let Some(uavs) = &uavs {
+        note_views(&*this, uavs.iter());
         set_counters(&*this, uavs, initial_counts);
     }
     (*this).set(move |st| {
@@ -13542,6 +13686,7 @@ unsafe extern "win64" fn ctx_clear_render_target_view(
     let Some(view) = Ref::from_raw(view) else {
         return;
     };
+    note_back_buffer(&*this, &view.resource);
     let color = if color.is_null() { [0.0; 4] } else { *color };
     (*this).exec_predicated(move |ex, _| ex.clear_target(&view, Some(color), None, None));
 }
@@ -13554,6 +13699,7 @@ unsafe extern "win64" fn ctx_clear_uav_uint(
     let Some(view) = Ref::from_raw(view) else {
         return;
     };
+    note_back_buffer(&*this, &view.resource);
     let values = if values.is_null() { [0; 4] } else { *values };
     let floats = values.map(|v| v as f32);
     (*this).exec_predicated(move |ex, _| ex.clear_uav(&view, floats, values, true));
@@ -13567,6 +13713,7 @@ unsafe extern "win64" fn ctx_clear_uav_float(
     let Some(view) = Ref::from_raw(view) else {
         return;
     };
+    note_back_buffer(&*this, &view.resource);
     let values = if values.is_null() { [0.0; 4] } else { *values };
     let uints = values.map(|v| v as u32);
     (*this).exec_predicated(move |ex, _| ex.clear_uav(&view, values, uints, false));
@@ -13582,6 +13729,7 @@ unsafe extern "win64" fn ctx_clear_depth_stencil_view(
     let Some(view) = Ref::from_raw(view) else {
         return;
     };
+    note_back_buffer(&*this, &view.resource);
     let depth = (flags & CLEAR_DEPTH != 0).then_some(depth);
     let stencil = (flags & CLEAR_STENCIL != 0 && has_stencil_pixel(view.pixel)).then_some(stencil);
     if depth.is_none() && stencil.is_none() {
@@ -13594,6 +13742,7 @@ unsafe extern "win64" fn ctx_generate_mips(this: *mut Context, view: *mut View) 
     let Some(view) = Ref::from_raw(view) else {
         return;
     };
+    note_back_buffer(&*this, &view.resource);
     (*this).exec_predicated(move |ex, _| ex.generate_mips(&view));
 }
 
@@ -13636,6 +13785,8 @@ unsafe extern "win64" fn ctx_resolve_subresource(
     let (Some(dst), Some(src)) = (Ref::from_raw(dst), Ref::from_raw(src)) else {
         return;
     };
+    note_back_buffer(&*this, &dst);
+    note_back_buffer(&*this, &src);
     (*this).exec_predicated(move |ex, _| ex.resolve(&dst, dst_sub, &src, src_sub, format));
 }
 
@@ -13684,6 +13835,7 @@ unsafe extern "win64" fn ctx_cs_set_uavs(
     initial_counts: *const u32,
 ) {
     let list = refs(list, count);
+    note_views(&*this, list.iter());
     set_counters(&*this, &list, initial_counts);
     (*this).set(move |st| {
         set_slots(&mut st.stages[CS].uavs, start, &list);
@@ -13903,6 +14055,12 @@ unsafe extern "win64" fn ctx_finish_command_list(
     let staging = std::mem::take(&mut *lock(&context.staging));
     let queries = std::mem::take(&mut *lock(&context.queries));
     let discards = std::mem::take(&mut *lock(&context.discards));
+    // Kept by the context too if it keeps its bindings.
+    let back_buffers = if restore == 0 {
+        std::mem::take(&mut *lock(&context.back_buffers))
+    } else {
+        lock(&context.back_buffers).clone()
+    };
     lock(&context.maps).clear();
     if restore == 0 {
         lock(&context.imm).st = State::default();
@@ -13915,6 +14073,7 @@ unsafe extern "win64" fn ctx_finish_command_list(
         staging,
         queries,
         discards,
+        back_buffers,
     });
     if out.is_null() {
         return S_OK;
@@ -13936,6 +14095,8 @@ pub struct CommandList {
     queries: Vec<Ref<Query>>,
     /// The dynamic buffers it maps with WRITE_DISCARD.
     discards: Vec<Ref<Resource>>,
+    /// The back buffers its calls use.
+    back_buffers: Vec<BackBufferUse>,
 }
 
 static COMMAND_LIST_IIDS: [Guid; 2] = [IID_D3D11_DEVICE_CHILD, IID_D3D11_COMMAND_LIST];
@@ -14068,6 +14229,9 @@ pub struct SwapChain {
     desc: Mutex<SwapChainDesc>,
     buffer: Mutex<Option<Ref<Resource>>>,
     fullscreen: AtomicBool,
+    /// The display mode's size in full screen: the back buffer's when it
+    /// went full screen, or what ResizeTarget picked since.
+    mode: Mutex<(u32, u32)>,
     /// Whether a call is changing the window, which others then leave alone.
     changing: AtomicBool,
     presents: AtomicU32,
@@ -14077,9 +14241,6 @@ pub struct SwapChain {
     /// How long the last Present took on the game's thread, which the
     /// next frame's row adds to its time on the encoding thread.
     present_ns: AtomicU64,
-    /// The encoding thread's queue position of the last Present while the
-    /// window was minimised, or 0.
-    hidden_at: AtomicU64,
     frame_rate: Mutex<FrameRate>,
     /// The layer we set up, and how: (layer, pixel format, width, height).
     layer: Mutex<(usize, u64, u32, u32)>,
@@ -14169,7 +14330,9 @@ unsafe fn new_back_buffer(
         misc: 0,
         stride: 0,
     };
-    new_texture_resource(device, DIM_TEXTURE2D, texture, ptr::null())
+    let buffer = new_texture_resource(device, DIM_TEXTURE2D, texture, ptr::null())?;
+    buffer.back_buffer.store(true, Relaxed);
+    Ok(buffer)
 }
 
 /// Fills in a size of 0 from the window, as Windows does.
@@ -14198,7 +14361,7 @@ unsafe fn new_swap_chain(
         return Err(E_INVALIDARG);
     }
     let buffer = new_back_buffer(&device, &desc)?;
-    lock(&LEFT_FULL_SCREEN).retain(|&hwnd| hwnd != desc.OutputWindow);
+    lock(&LEFT_FULL_SCREEN).retain(|&(hwnd, _)| hwnd != desc.OutputWindow);
     if desc.Windowed == 0 {
         let (width, height) = (desc.BufferDesc.Width, desc.BufferDesc.Height);
         change_target(desc.OutputWindow, full_screen(&desc, width, height));
@@ -14208,13 +14371,13 @@ unsafe fn new_swap_chain(
         factory,
         device,
         fullscreen: AtomicBool::new(desc.Windowed == 0),
+        mode: Mutex::new((desc.BufferDesc.Width, desc.BufferDesc.Height)),
         changing: AtomicBool::new(false),
         desc: Mutex::new(desc),
         buffer: Mutex::new(Some(buffer)),
         presents: AtomicU32::new(0),
         behind_ns: AtomicU64::new(0),
         present_ns: AtomicU64::new(0),
-        hidden_at: AtomicU64::new(0),
         frame_rate: Mutex::new(FrameRate::default()),
         layer: Mutex::new((0, 0, 0, 0)),
         upscaling: Mutex::default(),
@@ -14238,10 +14401,13 @@ unsafe extern "win64" fn swap_chain_get_device(
     device_query_interface((*this).device.ptr(), iid, out)
 }
 
-/// Takes `hwnd` off the windows DXGI left full screen for, if it's there.
-fn take_left(hwnd: usize) -> bool {
+/// Takes `hwnd` off the windows DXGI left full screen for, if it's there,
+/// and if `away`, only once a Present has seen it minimised.
+fn take_left(hwnd: usize, away: bool) -> bool {
     let mut left = lock(&LEFT_FULL_SCREEN);
-    let index = left.iter().position(|&left| left == hwnd);
+    let index = left
+        .iter()
+        .position(|&(left, seen)| left == hwnd && (seen || !away));
     index.map(|index| left.swap_remove(index)).is_some()
 }
 
@@ -14253,7 +14419,7 @@ impl SwapChain {
             return;
         }
         let mut desc = lock(&self.desc);
-        if take_left(desc.OutputWindow) {
+        if take_left(desc.OutputWindow, false) {
             desc.Windowed = 1;
             self.fullscreen.store(false, Relaxed);
         }
@@ -14265,15 +14431,13 @@ impl SwapChain {
     /// in full screen while its window isn't, for good. As it never asked,
     /// it can't tell this from Windows.
     fn come_back(&self, desc: &SwapChainDesc) {
-        if !self.fullscreen.load(Relaxed) || !take_left(desc.OutputWindow) {
+        // Only once the game was away: DXGI may still be leaving.
+        if !self.fullscreen.load(Relaxed) || !take_left(desc.OutputWindow, true) {
             return;
         }
         changing_target(self, || {
-            let mode = desc.BufferDesc;
-            change_target(
-                desc.OutputWindow,
-                full_screen(desc, mode.Width, mode.Height),
-            );
+            let (width, height) = *lock(&self.mode);
+            change_target(desc.OutputWindow, full_screen(desc, width, height));
         });
     }
 }
@@ -14378,6 +14542,9 @@ unsafe fn present(this: *mut SwapChain, sync: u32, flags: u32, called: Instant) 
     // A minimised window shows nothing, and Windows says so.
     let occluded = is_minimized(desc.OutputWindow);
     // DXGI_PRESENT_TEST only asks whether the window is visible.
+    if occluded {
+        mark_away(desc.OutputWindow);
+    }
     if flags & 1 != 0 {
         return if occluded { DXGI_STATUS_OCCLUDED } else { S_OK };
     }
@@ -14387,61 +14554,62 @@ unsafe fn present(this: *mut SwapChain, sync: u32, flags: u32, called: Instant) 
     let Some(buffer) = lock(&chain.buffer).clone() else {
         return DXGI_ERROR_INVALID_CALL;
     };
+    let context = chain.device.context().clone();
+    let latency = chain.device.latency.load(Relaxed);
+    let (limit, encoder_limit) = frames_in_flight(latency);
+    // Windows counts these too, for GetLastPresentCount.
+    chain.presents.fetch_add(1, Relaxed);
     if occluded {
-        // The frame's work still runs, in turn on the encoding thread, but
-        // isn't a frame shown, so it doesn't count toward the latency. The
-        // game only gets one such frame ahead, so the queue can't grow.
-        let context = chain.device.context();
-        let at = context.run_once(|imm| {
-            imm.exec(|ex, _| ex.flush());
-            FRAME_DRAWS.store(0, Relaxed);
+        // The frame's work still runs, and counts toward the latency as a
+        // shown frame does, so a minimised game can't build a backlog.
+        let worker = context.worker.clone();
+        let at = context.run_once(move |imm| {
+            imm.exec(|ex, _| {
+                let frame = ex.hidden_frame(encoder_limit);
+                if let Some(worker) = &worker {
+                    worker.frame_sent(frame);
+                }
+            });
+            skip_frame();
         });
-        let last = chain.hidden_at.swap(at.unwrap_or(0), Relaxed);
-        if let Some(worker) = &context.worker
-            && last != 0
-        {
-            worker.wait_for(last);
+        if let (Some(worker), Some(at)) = (&context.worker, at) {
+            worker.end_frame(at, limit as usize, &chain.device.gpu);
         }
         return DXGI_STATUS_OCCLUDED;
     }
     // Kept until the encoding thread has shown the frame, in case the
     // window goes first.
     let layer = autoreleasepool(|| setup_layer(chain, &desc));
-    chain.presents.fetch_add(1, Relaxed);
     let Some(chain) = Ref::from_raw(this) else {
         return S_OK;
-    };
-    let context = chain.device.context().clone();
-    // A second swap chain's frames don't count as the game's frames.
-    let followed = FRAME_CHAIN.load(Relaxed);
-    let followed = followed == 0 || followed == chain.ptr() as usize;
-    let latency = chain.device.latency.load(Relaxed);
-    let (ahead, on_gpu) = match &context.worker {
-        Some(_) => frames_in_flight(latency),
-        None => (0, latency.max(1)),
     };
     let waited_ns = chain.behind_ns.swap(0, Relaxed);
     let game_ns = chain.present_ns.swap(0, Relaxed);
     let shown = chain.clone();
-    context.run_once(move |imm| {
+    let worker = context.worker.clone();
+    let at = context.run_once(move |imm| {
         let start = Instant::now();
         // Its own pool, so drawables go back every frame.
         autoreleasepool(|| {
             imm.exec(|ex, _| {
-                ex.present(
+                let frame = ex.present(
                     &buffer,
                     layer.as_ref().map(Mtl::id),
                     &shown.upscaling,
                     sync,
-                    on_gpu,
-                )
+                    encoder_limit,
+                );
+                if let Some(worker) = &worker {
+                    worker.frame_sent(frame);
+                }
             })
         });
         let present = start.elapsed() + Duration::from_nanos(game_ns);
         frame_done(&shown, present, waited_ns);
     });
-    if let Some(worker) = context.worker.as_ref().filter(|_| followed) {
-        let behind = worker.end_frame(ahead as usize);
+    // Every swap chain's frames count, so none can queue without limit.
+    if let (Some(worker), Some(at)) = (&context.worker, at) {
+        let behind = worker.end_frame(at, limit as usize, &chain.device.gpu);
         chain.behind_ns.store(behind.as_nanos() as u64, Relaxed);
     }
     chain
@@ -14450,16 +14618,14 @@ unsafe fn present(this: *mut SwapChain, sync: u32, flags: u32, called: Instant) 
     S_OK
 }
 
-/// The most frames the game can record ahead of the encoding thread.
-const FRAMES_AHEAD: u32 = 2;
-
-/// How many frames the game may record ahead of the encoding thread, and
-/// how many the GPU may have after that, so that together they keep to the
-/// game's maximum frame latency, 3 unless it sets another. Each is at
-/// least 1.
+/// How many frames may be unfinished once a Present returns, whether the
+/// encoding thread or the GPU has them: the game's maximum frame latency,
+/// 3 unless it sets another, and at least 1. Then how many the encoding
+/// thread lets the GPU have: one more, which the game's own wait keeps it
+/// from reaching, so the encoding thread doesn't wait for the GPU.
 pub fn frames_in_flight(latency: u32) -> (u32, u32) {
-    let ahead = latency.saturating_sub(1).clamp(1, FRAMES_AHEAD);
-    (ahead, latency.saturating_sub(ahead).max(1))
+    let limit = latency.max(1);
+    (limit, limit + 1)
 }
 
 /// The swap chain whose frames the counts and the frame log follow, so a
@@ -14470,6 +14636,19 @@ impl Drop for SwapChain {
     fn drop(&mut self) {
         let me = self as *const SwapChain as usize;
         let _ = FRAME_CHAIN.compare_exchange(me, 0, Relaxed, Relaxed);
+    }
+}
+
+/// Drops the counts of a frame that wasn't shown, so the frame log only
+/// has frames that were.
+fn skip_frame() {
+    FRAME_DRAWS.store(0, Relaxed);
+    FRAME_WAIT_NS.store(0, Relaxed);
+    FRAME_GPU_NS.store(0, Relaxed);
+    FRAME_IDLE_NS.store(0, Relaxed);
+    FRAME_SYNCS.store(0, Relaxed);
+    for count in FRAME_ENCODERS.iter().chain(&FRAME_AGAIN) {
+        count.store(0, Relaxed);
     }
 }
 
@@ -14583,6 +14762,7 @@ unsafe extern "win64" fn swap_chain_set_fullscreen_state(
         if on != was {
             let target = if on {
                 let mode = desc.BufferDesc;
+                *lock(&chain.mode) = (mode.Width, mode.Height);
                 full_screen(&desc, mode.Width, mode.Height)
             } else {
                 WindowTarget::Windowed
@@ -14654,6 +14834,7 @@ unsafe extern "win64" fn swap_chain_resize_buffers(
     flags: u32,
 ) -> i32 {
     let chain = &*this;
+    chain.catch_up();
     let mut desc = *lock(&chain.desc);
     if count != 0 {
         desc.BufferCount = count;
@@ -14671,25 +14852,39 @@ unsafe extern "win64" fn swap_chain_resize_buffers(
         desc.BufferDesc.Height
     );
     let mut buffer = lock(&chain.buffer);
-    // Let the old back buffer go once the GPU is done with it.
-    chain.device.context().locked().exec(|ex, _| ex.flush());
+    let bound = {
+        let mut imm = chain.device.context().locked();
+        // Let the old back buffer go once the GPU is done with it.
+        imm.exec(|ex, _| ex.flush());
+        buffer.as_ref().is_some_and(|old| imm.st.holds(old))
+    };
     // As in Windows, the game must let go of the old back buffer and its
-    // views first.
-    if let Some(old) = &*buffer
-        && (old.header().game.load(Relaxed) > 0 || old.game_views.load(Relaxed) > 0)
-    {
-        crate::log!(
-            "d3d11: ResizeBuffers fails, as the game still holds {} references to the old \
-             back buffer and {} of its views",
+    // views first, unbind them, and release command lists that use them.
+    if let Some(old) = &*buffer {
+        let (game, views) = (
             old.header().game.load(Relaxed),
-            old.game_views.load(Relaxed)
+            old.game_views.load(Relaxed),
         );
-        return DXGI_ERROR_INVALID_CALL;
+        let lists = old.list_uses.load(Relaxed);
+        if game > 0 || views > 0 || lists > 0 || bound {
+            crate::log!(
+                "d3d11: ResizeBuffers fails, as the game still holds {game} references to the \
+                 old back buffer, {views} of its views and {lists} deferred contexts or \
+                 command lists that use it, and it's{} bound",
+                if bound { "" } else { " not" }
+            );
+            return DXGI_ERROR_INVALID_CALL;
+        }
     }
     match new_back_buffer(&chain.device, &desc) {
         Ok(new) => {
             *buffer = Some(new);
-            *lock(&chain.desc) = desc;
+            // Only what this changes, as another thread may change the rest,
+            // as SetFullscreenState does Windowed.
+            let mut now = lock(&chain.desc);
+            now.BufferCount = desc.BufferCount;
+            now.BufferDesc = desc.BufferDesc;
+            now.Flags = desc.Flags;
             S_OK
         }
         Err(code) => code,
@@ -14711,6 +14906,9 @@ unsafe extern "win64" fn swap_chain_resize_target(
         // In full screen, this picks the display mode, if the swap chain may
         // switch modes. In a window, it sizes the window to fit.
         let target = if chain.fullscreen.load(Relaxed) {
+            if width != 0 && height != 0 {
+                *lock(&chain.mode) = (width, height);
+            }
             full_screen(&desc, width, height)
         } else if width != 0 && height != 0 {
             WindowTarget::Resize(width, height)
