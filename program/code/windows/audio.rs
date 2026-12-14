@@ -1943,7 +1943,12 @@ impl Ring {
 
     /// Lets this thread read, unless another is.
     fn reader(&self) -> Option<Reading<'_>> {
-        (!self.reading.swap(true, Ordering::Acquire)).then_some(Reading(self))
+        // Made only once the flag is ours: dropping one ends the reading.
+        if self.reading.swap(true, Ordering::Acquire) {
+            None
+        } else {
+            Some(Reading(self))
+        }
     }
 
     /// Forgets the bytes waiting, once no other thread is reading.
