@@ -156,25 +156,37 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Locks `mutex` if no other thread has it, or gets it within half a
-/// millisecond. CoreAudio's thread uses this instead of waiting for the
-/// game's threads, and skips its work if it can't. The game's threads only
-/// hold these locks to copy a little, so a short wait nearly always gets the
-/// lock, where skipping would play a click of silence.
+/// Whether CoreAudio's thread found a lock busy since the jobs thread last
+/// looked, and whether that has been logged.
+static FOUND_BUSY: AtomicBool = AtomicBool::new(false);
+static LOGGED_BUSY: AtomicBool = AtomicBool::new(false);
+
+/// Locks `mutex` if no other thread has it. CoreAudio's real-time thread
+/// uses this instead of waiting for the game's threads, and skips that part
+/// of its work if it can't: what's ready still plays, and the rest is a
+/// moment of silence. It never waits, as CoreAudio would then miss its
+/// deadline and play nothing at all.
 fn try_lock<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
-    let mut since = None;
-    loop {
-        match mutex.try_lock() {
-            Ok(guard) => return Some(guard),
-            Err(TryLockError::Poisoned(error)) => return Some(error.into_inner()),
-            Err(TryLockError::WouldBlock) => {
-                let start = *since.get_or_insert_with(now_ns);
-                if now_ns().saturating_sub(start) > 500_000 {
-                    return None;
-                }
-                std::hint::spin_loop();
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(error)) => Some(error.into_inner()),
+        Err(TryLockError::WouldBlock) => {
+            // Logging here could make CoreAudio miss its deadline, so the
+            // jobs thread does it.
+            if !FOUND_BUSY.swap(true, Ordering::Relaxed) && !LOGGED_BUSY.load(Ordering::Relaxed) {
+                wake_jobs();
             }
+            None
         }
+    }
+}
+
+/// Logs, once, that CoreAudio's thread found a lock busy.
+fn log_busy() {
+    if FOUND_BUSY.swap(false, Ordering::Relaxed) && !LOGGED_BUSY.swap(true, Ordering::Relaxed) {
+        crate::log!(
+            "audio: a game thread held a sound lock while CoreAudio played, so part of a slice was silent"
+        );
     }
 }
 
@@ -186,6 +198,7 @@ const S_OK: i32 = 0;
 const S_FALSE: i32 = 1;
 const E_NOINTERFACE: i32 = hr(0x8000_4002);
 const E_POINTER: i32 = hr(0x8000_4003);
+const E_FAIL: i32 = hr(0x8000_4005);
 const E_OUTOFMEMORY: i32 = hr(0x8007_000E);
 const E_INVALIDARG: i32 = hr(0x8007_0057);
 const E_NOTFOUND: i32 = hr(0x8007_0490);
@@ -398,6 +411,7 @@ fn run_jobs(jobs: usize) {
             let Some(job) = job else { break };
             job();
         }
+        log_busy();
         let streams: Vec<Arc<dyn Notify>> = lock(&jobs.streams)
             .iter()
             .filter_map(Weak::upgrade)
@@ -1158,11 +1172,14 @@ impl Output {
         unsafe { core_audio::AudioOutputUnitStart(self.unit) == 0 }
     }
 
-    fn stop(&self) {
+    /// Stops playing, and says whether it did. Once it has, CoreAudio is
+    /// done calling the source.
+    fn stop(&self) -> bool {
         if self.fake != 0 {
-            return self.set_fake_started(false);
+            self.set_fake_started(false);
+            return true;
         }
-        unsafe { core_audio::AudioOutputUnitStop(self.unit) };
+        unsafe { core_audio::AudioOutputUnitStop(self.unit) == 0 }
     }
 
     fn set_fake_started(&self, started: bool) {
@@ -1890,14 +1907,24 @@ struct Scratch {
 /// a game thread held it, which clicks.
 ///
 /// Only one thread at a time may call [`Ring::push`]: `ReleaseBuffer` holds
-/// the stream's scratch lock. Only CoreAudio's render, or a thread that
-/// knows the stream is stopped, may call [`Ring::at`], [`Ring::pop`] and
-/// [`Ring::clear`].
+/// the stream's scratch lock. Reading takes a [`Reading`], which only one
+/// thread can have at a time.
 struct Ring {
     data: Box<[UnsafeCell<u8>]>,
     /// Bytes ever written and ever read. The ring holds the difference.
     written: AtomicUsize,
     read: AtomicUsize,
+    /// Whether a thread is reading.
+    reading: AtomicBool,
+}
+
+/// The right to read a [`Ring`], until dropped.
+struct Reading<'a>(&'a Ring);
+
+impl Drop for Reading<'_> {
+    fn drop(&mut self) {
+        self.0.reading.store(false, Ordering::Release);
+    }
 }
 
 // The writer only touches bytes the reader has finished with, and the
@@ -1910,6 +1937,24 @@ impl Ring {
             data: (0..size).map(|_| UnsafeCell::new(0)).collect(),
             written: AtomicUsize::new(0),
             read: AtomicUsize::new(0),
+            reading: AtomicBool::new(false),
+        }
+    }
+
+    /// Lets this thread read, unless another is.
+    fn reader(&self) -> Option<Reading<'_>> {
+        (!self.reading.swap(true, Ordering::Acquire)).then_some(Reading(self))
+    }
+
+    /// Forgets the bytes waiting, once no other thread is reading.
+    fn clear(&self) {
+        loop {
+            if let Some(reading) = self.reader() {
+                let written = self.written.load(Ordering::Acquire);
+                reading.0.read.store(written, Ordering::Release);
+                return;
+            }
+            std::thread::yield_now();
         }
     }
 
@@ -1941,34 +1986,36 @@ impl Ring {
         self.written
             .store(written.wrapping_add(bytes.len()), Ordering::Release);
     }
+}
 
+impl Reading<'_> {
     /// The byte `offset` after the oldest one.
     fn at(&self, offset: usize) -> *const u8 {
-        let read = self.read.load(Ordering::Relaxed);
+        let ring = self.0;
+        let read = ring.read.load(Ordering::Relaxed);
         unsafe {
-            self.start()
-                .add(read.wrapping_add(offset) % self.data.len())
+            ring.start()
+                .add(read.wrapping_add(offset) % ring.data.len())
         }
     }
 
     fn pop(&self, bytes: usize) {
-        let bytes = bytes.min(self.len());
-        let read = self.read.load(Ordering::Relaxed);
-        self.read.store(read.wrapping_add(bytes), Ordering::Release);
-    }
-
-    fn clear(&self) {
-        let written = self.written.load(Ordering::Acquire);
-        self.read.store(written, Ordering::Release);
+        let ring = self.0;
+        let bytes = bytes.min(ring.len());
+        let read = ring.read.load(Ordering::Relaxed);
+        ring.read.store(read.wrapping_add(bytes), Ordering::Release);
     }
 }
 
 impl Source for Stream {
     fn render(&self, out: &mut [f32]) {
         let block = self.format.block;
+        // Two threads reading at once would play the same frames twice.
+        let Some(ring) = self.ring.reader() else {
+            return;
+        };
         let played = {
-            let ring = &self.ring;
-            let frames = (ring.len() / block).min(out.len() / 2);
+            let frames = (self.ring.len() / block).min(out.len() / 2);
             if frames < out.len() / 2 && self.played.load(Ordering::Relaxed) > 0 {
                 let missing = out.len() / 2 - frames;
                 self.short.fetch_add(missing as u64, Ordering::Relaxed);
@@ -1986,6 +2033,7 @@ impl Source for Stream {
                 pair[1] = right;
             }
             ring.pop(frames * block);
+            drop(ring);
             frames
         };
         self.played.fetch_add(played as u64, Ordering::Relaxed);
@@ -2267,7 +2315,10 @@ unsafe extern "win64" fn client_stop(this: *mut c_void) -> i32 {
     if !state.started {
         return S_FALSE;
     }
-    output.stop();
+    // A stream that didn't stop may still be playing, so it can't be reset.
+    if !output.stop() {
+        return E_FAIL;
+    }
     state.started = false;
     S_OK
 }
@@ -2285,6 +2336,7 @@ unsafe extern "win64" fn client_reset(this: *mut c_void) -> i32 {
     }
     stream.ring.clear();
     stream.played.store(0, Ordering::Relaxed);
+    lock(&stream.logged).1 = 0;
     S_OK
 }
 

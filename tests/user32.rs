@@ -154,6 +154,14 @@ mod tests {
                 "shown_windows_get_a_metal_layer",
                 shown_windows_get_a_metal_layer,
             ),
+            (
+                "windows_can_reach_past_the_screen",
+                windows_can_reach_past_the_screen,
+            ),
+            (
+                "switching_apps_goes_as_on_windows",
+                switching_apps_goes_as_on_windows,
+            ),
         ];
         let mut failed = Vec::new();
         let mut ran = 0;
@@ -1060,6 +1068,10 @@ mod tests {
         std::mem::take(&mut *SEEN.lock().unwrap())
     }
 
+    /// The foreground window, and whether the window was minimised, each
+    /// time a window heard WM_ACTIVATEAPP.
+    static AT_ACTIVATEAPP: Mutex<Vec<(usize, i32)>> = Mutex::new(Vec::new());
+
     fn messages() -> Vec<u32> {
         seen()
             .into_iter()
@@ -1074,6 +1086,12 @@ mod tests {
         lparam: isize,
     ) -> isize {
         SEEN.lock().unwrap().push((hwnd, message, wparam, lparam));
+        if message == WM_ACTIVATEAPP {
+            let foreground = win!("user32.dll", "GetForegroundWindow", fn() -> usize);
+            let iconic = win!("user32.dll", "IsIconic", fn(usize) -> i32);
+            let state = unsafe { (foreground(), iconic(hwnd)) };
+            AT_ACTIVATEAPP.lock().unwrap().push(state);
+        }
         match message {
             m if m == WM_USER + 2 => 42,
             // Longer than SendMessage waits for a thread to take a message.
@@ -2615,6 +2633,84 @@ mod tests {
             assert_ne!(foreground(), 0);
             assert_eq!(foreground(), desktop());
         }
+        // And games that ask whose window is in front hear it isn't theirs.
+        let owner = win!(
+            "user32.dll",
+            "GetWindowThreadProcessId",
+            fn(usize, *mut u32) -> u32
+        );
+        let mut process = 0;
+        unsafe {
+            assert_ne!(owner(foreground(), &mut process), 0);
+            assert_ne!(owner(foreground(), ptr::null_mut()), test_thread_id());
+        }
+        assert_ne!(process, 0);
+        assert_ne!(process, std::process::id());
+    }
+
+    fn switching_apps_goes_as_on_windows() {
+        let show = win!("user32.dll", "ShowWindow", fn(usize, i32) -> i32);
+        let bring_forward = win!("user32.dll", "SetForegroundWindow", fn(usize) -> i32);
+        let iconic = win!("user32.dll", "IsIconic", fn(usize) -> i32);
+        let desktop = win!("user32.dll", "GetDesktopWindow", fn() -> usize);
+        let hwnd = create_window(WS_OVERLAPPEDWINDOW, [40, 60, 400, 300]);
+        unsafe {
+            show(hwnd, 5);
+            assert_eq!(bring_forward(hwnd), 1);
+        }
+        drain();
+        let activation = |seen: Vec<(usize, u32, usize, isize)>| -> Vec<u32> {
+            seen.into_iter()
+                .filter(|&(of, message, _, _)| {
+                    of == hwnd
+                        && [
+                            WM_NCACTIVATE,
+                            WM_ACTIVATE,
+                            WM_ACTIVATEAPP,
+                            WM_SETFOCUS,
+                            WM_KILLFOCUS,
+                        ]
+                        .contains(&message)
+                })
+                .map(|(_, message, _, _)| message)
+                .collect()
+        };
+        AT_ACTIVATEAPP.lock().unwrap().clear();
+
+        // Leaving: the window is told it isn't active, then the program,
+        // then it loses the focus. By then, another window is in front.
+        user32::testing::app_activated(false);
+        assert_eq!(
+            activation(seen()),
+            [WM_NCACTIVATE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_KILLFOCUS]
+        );
+        assert_eq!(
+            AT_ACTIVATEAPP.lock().unwrap().pop(),
+            Some((unsafe { desktop() }, 0))
+        );
+        // The game minimises its window while the player is away.
+        unsafe { show(hwnd, 6) };
+        user32::testing::run_deferred();
+        assert_eq!(unsafe { iconic(hwnd) }, 1, "it stays minimised");
+        seen();
+
+        // Coming back: the program hears first, with its window already in
+        // front and no longer minimised, as after Alt-Tab.
+        user32::testing::app_activated(true);
+        assert_eq!(
+            activation(seen()),
+            [WM_ACTIVATEAPP, WM_NCACTIVATE, WM_ACTIVATE, WM_SETFOCUS]
+        );
+        assert_eq!(AT_ACTIVATEAPP.lock().unwrap().pop(), Some((hwnd, 0)));
+
+        // A window the game minimises while the player is in it comes back:
+        // the game may only now be handling the player leaving.
+        unsafe { show(hwnd, 6) };
+        assert_eq!(unsafe { iconic(hwnd) }, 1);
+        user32::testing::run_deferred();
+        assert_eq!(unsafe { iconic(hwnd) }, 0, "restored");
+        destroy_window(hwnd);
+        drain();
     }
 
     fn dxgi_resizes_windowed_windows() {
@@ -2831,6 +2927,54 @@ mod tests {
         let mut point = [i32::MIN; 2];
         unsafe { assert_eq!(position(&mut point), 1) };
         assert_ne!(point, [i32::MIN; 2]);
+    }
+
+    fn windows_can_reach_past_the_screen() {
+        // Just Cause 3's window puts its title bar above the screen so its
+        // client area fills it. Windows allows that, and AppKit must not
+        // squeeze the window, or clicks land where the picture isn't.
+        let metrics = win!("user32.dll", "GetSystemMetrics", fn(i32) -> i32);
+        let (width, height) = unsafe { (metrics(0), metrics(1)) };
+        let hwnd = create_window(WS_OVERLAPPEDWINDOW, [0, -40, width / 2, height + 60]);
+        let layer = metal_layer(hwnd).expect("a layer");
+        let show = win!("user32.dll", "ShowWindow", fn(usize, i32) -> i32);
+        unsafe { show(hwnd, 4) };
+        drain();
+        #[repr(C)]
+        #[derive(Clone, Copy, Debug)]
+        struct Rect64 {
+            x: f64,
+            y: f64,
+            width: f64,
+            height: f64,
+        }
+        let content = unsafe {
+            let root = send!(layer, "superlayer");
+            let windows = send!(app(), "windows");
+            let count = send!(windows, "count"; usize);
+            let window = (0..count)
+                .map(|index| send!(windows, "objectAtIndex:", index => usize))
+                .find(|&window| send!(send!(window, "contentView"), "layer") == root)
+                .expect("the NSWindow");
+            // Large structs come back through memory on Intel.
+            unsafe extern "C" {
+                fn objc_msgSend_stret();
+            }
+            let frame: unsafe extern "C" fn(Id, Id) -> Rect64 =
+                std::mem::transmute(objc_msgSend_stret as *const ());
+            frame(
+                send!(window, "contentView"),
+                just_on_mac::objc::selector("frame"),
+            )
+        };
+        let (client_width, client_height) = client_size(hwnd).unwrap();
+        let shown = content.height / content.width;
+        let asked = client_height as f64 / client_width as f64;
+        assert!(
+            (shown - asked).abs() < 0.01,
+            "{content:?} shows a {client_width} by {client_height} client"
+        );
+        destroy_window(hwnd);
     }
 
     fn shown_windows_get_a_metal_layer() {

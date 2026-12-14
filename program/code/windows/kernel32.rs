@@ -6351,12 +6351,19 @@ fn memory_status() -> (u64, u64) {
     if failed {
         return (total, total / 2);
     }
-    // Free, inactive, purgeable and speculative pages can all be used.
-    let pages = [0, 2, 22, 23]
-        .iter()
-        .map(|&i| stats[i] as u32 as u64)
-        .sum::<u64>();
-    (total, (pages * page as u64).min(total))
+    let count = |i: usize| stats[i] as u32 as u64;
+    let (free, inactive, wired, purgeable, speculative) =
+        (count(0), count(2), count(3), count(22), count(23));
+    let (compressor, anonymous) = (count(32), count(35));
+    // Like Activity Monitor: all but wired, compressed and programs' own
+    // memory, so files macOS caches count, as Windows counts its standby
+    // list. Just Cause 3 warns that memory is low below 6 GB.
+    let used = (wired + compressor + anonymous.saturating_sub(purgeable)) * page as u64;
+    let reclaimable = (free + inactive + purgeable + speculative) * page as u64;
+    (
+        total,
+        total.saturating_sub(used).max(reclaimable).min(total),
+    )
 }
 
 unsafe extern "C" {

@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -809,6 +810,32 @@ fn heaps_allocate_memory() {
     let total = u64::from_le_bytes(status[8..16].try_into().unwrap());
     let available = u64::from_le_bytes(status[16..24].try_into().unwrap());
     assert!(total >= 1 << 30 && available <= total && available > 0);
+    // Files macOS caches count as available, as Windows' standby list does.
+    let vm_stat = String::from_utf8(Command::new("vm_stat").output().unwrap().stdout).unwrap();
+    let pages = |name: &str| -> u64 {
+        let line = vm_stat.lines().find(|line| line.starts_with(name)).unwrap();
+        line.rsplit(' ')
+            .next()
+            .unwrap()
+            .trim_end_matches('.')
+            .parse()
+            .unwrap()
+    };
+    let page: u64 = vm_stat
+        .split("page size of ")
+        .nth(1)
+        .unwrap()
+        .split(' ')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let cached =
+        (pages("Pages free") + pages("Pages speculative") + pages("File-backed pages")) * page;
+    assert!(
+        available + (512 << 20) >= cached,
+        "{available} available, {cached} free or cached"
+    );
 }
 
 #[test]
