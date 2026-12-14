@@ -14879,6 +14879,13 @@ unsafe fn present(this: *mut SwapChain, sync: u32, flags: u32, called: Instant) 
     let context = chain.device.context().clone();
     let latency = chain.device.latency.load(Relaxed);
     let (limit, encoder_limit) = frames_in_flight(latency);
+    // Without an encoding thread, the game's thread encodes, and its own
+    // wait is the encoder's.
+    let encoder_limit = if context.worker.is_some() {
+        encoder_limit
+    } else {
+        limit
+    };
     // Windows counts these too, for GetLastPresentCount.
     chain.presents.fetch_add(1, Relaxed);
     if occluded {

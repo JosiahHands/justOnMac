@@ -2989,6 +2989,92 @@ fn swap_chains_come_back_to_full_screen_in_the_mode_the_game_picked() {
     }
 }
 
+/// With a frame latency of 1, the frame before is done on the GPU once a
+/// Present returns, with or without the encoding thread. The thread is
+/// chosen as a context is made, so each way runs in its own process.
+#[test]
+fn present_keeps_to_the_frame_latency() {
+    const CHILD: &str = "JUSTONMAC_TEST_PACING";
+    if let Ok(threaded) = std::env::var(CHILD) {
+        unsafe { pace_heavy_frames(&threaded) };
+        return;
+    }
+    for threaded in ["1", "0"] {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "present_keeps_to_the_frame_latency",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD, threaded)
+            .env("JUSTONMAC_D3D11_THREAD", threaded)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "with JUSTONMAC_D3D11_THREAD={threaded}: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+unsafe fn pace_heavy_frames(threaded: &str) {
+    let gfx = Gfx::new();
+    unsafe {
+        let mut dxgi = null_mut();
+        call!(gfx.device, QUERY_INTERFACE, &IID_DXGI_DEVICE1 => *const [u8; 16], &mut dxgi => *mut P; i32);
+        assert_eq!(
+            call!(dxgi, DXGI_DEVICE_SET_MAXIMUM_FRAME_LATENCY, 1u32 => u32; i32),
+            0
+        );
+        let objects = target_swap_chain(&gfx, 0x7012, true, 0);
+        let chain = objects[0];
+        // Frames that keep the GPU busy far longer than they take to make.
+        let size = 4096;
+        let (target, rtv) = gfx.target(size, size, RGBA8);
+        let mut geometry = gfx.geometry(gfx.context, &quad(-1.0, 1.0, 1.0, -1.0, 0.5, [1.0; 4]));
+        let ps = gfx.shader(DEV_CREATE_PIXEL_SHADER, &color_shader());
+        call!(gfx.context, CTX_PS_SET_SHADER, ps => P, null::<P>() => *const P, 0u32 => u32; ());
+        call!(gfx.context, CTX_OM_SET_RENDER_TARGETS, 1u32 => u32, &rtv => *const P, null_mut::<c_void>() => P; ());
+        gfx.viewport(gfx.context, size, size);
+        let event = || {
+            let desc = [0u32, 0];
+            let mut query = null_mut();
+            call!(gfx.device, DEV_CREATE_QUERY, &desc => *const [u32; 2], &mut query => *mut P; i32);
+            query
+        };
+        const DONOTFLUSH: u32 = 1;
+        let done = |query: P| {
+            let mut done = 0u32;
+            call!(gfx.context, CTX_GET_DATA, query => P, (&mut done as *mut u32).cast::<c_void>() => P, 4u32 => u32, DONOTFLUSH => u32; i32)
+                == 0
+        };
+        let mut last: Option<P> = None;
+        for frame in 0..6 {
+            for _ in 0..60 {
+                call!(gfx.context, CTX_DRAW, 6u32 => u32, 0u32 => u32; ());
+            }
+            let ended = event();
+            call!(gfx.context, CTX_END, ended => P; ());
+            assert_eq!(call!(chain, SWAP_PRESENT, 0u32 => u32, 0u32 => u32; i32), 0);
+            if let Some(before) = last.replace(ended) {
+                assert!(
+                    done(before),
+                    "frame {} was still on the GPU when Present {frame} returned, threaded {threaded}",
+                    frame - 1
+                );
+                release(before);
+            }
+        }
+        // Gets the last frame done before letting go.
+        let _ = gfx.read(target, 1, 1, RGBA8, 4);
+        geometry.extend([ps, rtv, target, last.unwrap(), dxgi]);
+        geometry.into_iter().for_each(|object| _ = release(object));
+        objects.into_iter().for_each(|object| _ = release(object));
+    }
+}
+
 #[test]
 fn each_swap_chain_counts_its_own_frame_rate() {
     let start = Instant::now();
