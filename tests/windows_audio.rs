@@ -624,10 +624,16 @@ fn wasapi_plays_without_gaps_while_the_game_writes() {
     // Like FMOD's feeder thread: a ramp that never reaches 0, written in
     // small parts whenever there's room.
     const FRAMES: usize = 200_000;
+    // Gives up instead of hanging if GetBuffer keeps failing.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let writer = std::thread::spawn(move || {
         let render = render as *mut c_void;
         let mut next = 0;
         while next < FRAMES {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "GetBuffer kept failing"
+            );
             let count = 48.min(FRAMES - next) as u32;
             let mut buffer: *mut f32 = null_mut();
             let result = com!(render, 3, (count => u32, &mut buffer as *mut *mut f32 as *mut *mut u8 => *mut *mut u8) -> i32);
@@ -648,8 +654,13 @@ fn wasapi_plays_without_gaps_while_the_game_writes() {
     // silence, and it must be the ramp in order.
     let mut played = 0;
     while played < FRAMES {
+        assert!(std::time::Instant::now() < deadline, "the writer stalled");
         let waiting = padding(client) as usize;
         if waiting < 32.min(FRAMES - played) {
+            // A writer that stopped, or panicked, won't write the rest.
+            if writer.is_finished() {
+                break;
+            }
             std::thread::yield_now();
             continue;
         }
@@ -662,8 +673,62 @@ fn wasapi_plays_without_gaps_while_the_game_writes() {
         played += frames;
     }
     writer.join().unwrap();
+    assert_eq!(played, FRAMES);
 
     release(render as *mut c_void);
+    release(client);
+    release(device);
+}
+
+#[test]
+fn two_threads_playing_a_stream_never_play_a_frame_twice() {
+    let _guard = speakers(true);
+    let device = first_device();
+    let client = audio_client(device);
+    let format = mix_format(client);
+    assert_eq!(
+        com!(client, 3, (0 => u32, 0 => u32, 400_000 => i64, 0 => i64, format.as_ptr() => *const u8, null() => *const Guid) -> i32),
+        0
+    );
+    let render = get_service(client, IID_IAUDIO_RENDER_CLIENT);
+    const FRAMES: usize = 1_600;
+    let mut buffer: *mut f32 = null_mut();
+    assert_eq!(
+        com!(render, 3, (FRAMES as u32 => u32, &mut buffer as *mut *mut f32 as *mut *mut u8 => *mut *mut u8) -> i32),
+        0
+    );
+    let samples = unsafe { std::slice::from_raw_parts_mut(buffer, FRAMES * 2) };
+    for (index, sample) in samples.iter_mut().enumerate() {
+        *sample = 1.0 + (index / 2) as f32;
+    }
+    assert_eq!(com!(render, 4, (FRAMES as u32 => u32, 0 => u32) -> i32), 0);
+    assert_eq!(com!(client, 10, () -> i32), 0);
+
+    // Two threads play at once, as CoreAudio and a test helper might.
+    let players: Vec<_> = (0..2)
+        .map(|_| {
+            std::thread::spawn(|| {
+                let mut heard = Vec::new();
+                for _ in 0..400 {
+                    for out in testing::play(16) {
+                        heard.extend(out.chunks(2).map(|pair| pair[0]).filter(|&s| s != 0.0));
+                    }
+                }
+                heard
+            })
+        })
+        .collect();
+    let mut heard: Vec<f32> = players
+        .into_iter()
+        .flat_map(|player| player.join().unwrap())
+        .collect();
+    let count = heard.len();
+    heard.sort_by(f32::total_cmp);
+    heard.dedup();
+    assert_eq!(heard.len(), count, "a frame played twice");
+
+    assert_eq!(com!(client, 11, () -> i32), 0);
+    release(render);
     release(client);
     release(device);
 }

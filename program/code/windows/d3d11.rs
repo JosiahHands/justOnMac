@@ -110,6 +110,37 @@ fn is_full_screen(hwnd: usize) -> bool {
     check.is_some_and(|check| check(hwnd))
 }
 
+/// Whether a window is minimised, which a swap chain can't show frames in.
+pub type MinimizedCheck = fn(hwnd: usize) -> bool;
+
+static MINIMIZED_CHECK: RwLock<Option<MinimizedCheck>> = RwLock::new(None);
+
+/// Tells swap chains how to know whether their windows are minimised.
+pub fn set_minimized_check(check: MinimizedCheck) {
+    *MINIMIZED_CHECK
+        .write()
+        .unwrap_or_else(PoisonError::into_inner) = Some(check);
+}
+
+fn is_minimized(hwnd: usize) -> bool {
+    let check = *MINIMIZED_CHECK
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
+    check.is_some_and(|check| check(hwnd))
+}
+
+/// Windows that DXGI took out of full screen when the game lost the focus.
+/// Their swap chains say they're windowed from then on, as on Windows.
+static LEFT_FULL_SCREEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// Notes that DXGI took a window out of full screen. user32.rs calls this.
+pub fn left_full_screen(hwnd: usize) {
+    let mut left = lock(&LEFT_FULL_SCREEN);
+    if !left.contains(&hwnd) {
+        left.push(hwnd);
+    }
+}
+
 /// What a swap chain asks of its window, as DXGI does on Windows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowTarget {
@@ -236,6 +267,7 @@ const DXGI_ERROR_WAS_STILL_DRAWING: i32 = 0x887A000Au32 as i32;
 const DXGI_ERROR_FRAME_STATISTICS_DISJOINT: i32 = 0x887A000Bu32 as i32;
 /// A success code: another call is changing the window, so this one didn't.
 pub const DXGI_STATUS_MODE_CHANGE_IN_PROGRESS: i32 = 0x087A0008;
+pub const DXGI_STATUS_OCCLUDED: i32 = 0x087A0001;
 const D3DERR_NOTAVAILABLE: i32 = 0x8876086Au32 as i32;
 
 // ---- Direct3D values ----
@@ -14045,6 +14077,9 @@ pub struct SwapChain {
     /// How long the last Present took on the game's thread, which the
     /// next frame's row adds to its time on the encoding thread.
     present_ns: AtomicU64,
+    /// The encoding thread's queue position of the last Present while the
+    /// window was minimised, or 0.
+    hidden_at: AtomicU64,
     frame_rate: Mutex<FrameRate>,
     /// The layer we set up, and how: (layer, pixel format, width, height).
     layer: Mutex<(usize, u64, u32, u32)>,
@@ -14163,6 +14198,7 @@ unsafe fn new_swap_chain(
         return Err(E_INVALIDARG);
     }
     let buffer = new_back_buffer(&device, &desc)?;
+    lock(&LEFT_FULL_SCREEN).retain(|&hwnd| hwnd != desc.OutputWindow);
     if desc.Windowed == 0 {
         let (width, height) = (desc.BufferDesc.Width, desc.BufferDesc.Height);
         change_target(desc.OutputWindow, full_screen(&desc, width, height));
@@ -14178,6 +14214,7 @@ unsafe fn new_swap_chain(
         presents: AtomicU32::new(0),
         behind_ns: AtomicU64::new(0),
         present_ns: AtomicU64::new(0),
+        hidden_at: AtomicU64::new(0),
         frame_rate: Mutex::new(FrameRate::default()),
         layer: Mutex::new((0, 0, 0, 0)),
         upscaling: Mutex::default(),
@@ -14199,6 +14236,46 @@ unsafe extern "win64" fn swap_chain_get_device(
     out: *mut *mut c_void,
 ) -> i32 {
     device_query_interface((*this).device.ptr(), iid, out)
+}
+
+/// Takes `hwnd` off the windows DXGI left full screen for, if it's there.
+fn take_left(hwnd: usize) -> bool {
+    let mut left = lock(&LEFT_FULL_SCREEN);
+    let index = left.iter().position(|&left| left == hwnd);
+    index.map(|index| left.swap_remove(index)).is_some()
+}
+
+impl SwapChain {
+    /// Catches up with DXGI having left full screen while the game was away,
+    /// once the game asks about it.
+    fn catch_up(&self) {
+        if !self.fullscreen.load(Relaxed) {
+            return;
+        }
+        let mut desc = lock(&self.desc);
+        if take_left(desc.OutputWindow) {
+            desc.Windowed = 1;
+            self.fullscreen.store(false, Relaxed);
+        }
+    }
+
+    /// Goes back to full screen if DXGI left it while the game was away and
+    /// the game is back, showing frames, without ever having asked. Just
+    /// Cause 3 sometimes misses that it left, and it would then think it's
+    /// in full screen while its window isn't, for good. As it never asked,
+    /// it can't tell this from Windows.
+    fn come_back(&self, desc: &SwapChainDesc) {
+        if !self.fullscreen.load(Relaxed) || !take_left(desc.OutputWindow) {
+            return;
+        }
+        changing_target(self, || {
+            let mode = desc.BufferDesc;
+            change_target(
+                desc.OutputWindow,
+                full_screen(desc, mode.Width, mode.Height),
+            );
+        });
+    }
 }
 
 /// Gets the window's layer ready to show this swap chain's frames.
@@ -14297,14 +14374,36 @@ unsafe extern "win64" fn swap_chain_present(this: *mut SwapChain, sync: u32, fla
 
 unsafe fn present(this: *mut SwapChain, sync: u32, flags: u32, called: Instant) -> i32 {
     let chain = &*this;
+    let desc = *lock(&chain.desc);
+    // A minimised window shows nothing, and Windows says so.
+    let occluded = is_minimized(desc.OutputWindow);
     // DXGI_PRESENT_TEST only asks whether the window is visible.
     if flags & 1 != 0 {
-        return S_OK;
+        return if occluded { DXGI_STATUS_OCCLUDED } else { S_OK };
+    }
+    if !occluded {
+        chain.come_back(&desc);
     }
     let Some(buffer) = lock(&chain.buffer).clone() else {
         return DXGI_ERROR_INVALID_CALL;
     };
-    let desc = *lock(&chain.desc);
+    if occluded {
+        // The frame's work still runs, in turn on the encoding thread, but
+        // isn't a frame shown, so it doesn't count toward the latency. The
+        // game only gets one such frame ahead, so the queue can't grow.
+        let context = chain.device.context();
+        let at = context.run_once(|imm| {
+            imm.exec(|ex, _| ex.flush());
+            FRAME_DRAWS.store(0, Relaxed);
+        });
+        let last = chain.hidden_at.swap(at.unwrap_or(0), Relaxed);
+        if let Some(worker) = &context.worker
+            && last != 0
+        {
+            worker.wait_for(last);
+        }
+        return DXGI_STATUS_OCCLUDED;
+    }
     // Kept until the encoding thread has shown the frame, in case the
     // window goes first.
     let layer = autoreleasepool(|| setup_layer(chain, &desc));
@@ -14472,6 +14571,7 @@ unsafe extern "win64" fn swap_chain_set_fullscreen_state(
     _output: *mut c_void,
 ) -> i32 {
     let chain = &*this;
+    chain.catch_up();
     let on = fullscreen != 0;
     changing_target(chain, || {
         let was = chain.fullscreen.swap(on, Relaxed);
@@ -14515,6 +14615,7 @@ unsafe extern "win64" fn swap_chain_get_fullscreen_state(
     fullscreen: *mut i32,
     output: *mut *mut Output,
 ) -> i32 {
+    (*this).catch_up();
     let on = (*this).fullscreen.load(Relaxed);
     if !fullscreen.is_null() {
         *fullscreen = on as i32;
@@ -14539,6 +14640,7 @@ unsafe extern "win64" fn swap_chain_get_desc(
     if desc.is_null() {
         return E_INVALIDARG;
     }
+    (*this).catch_up();
     *desc = *lock(&(*this).desc);
     S_OK
 }
@@ -14602,6 +14704,7 @@ unsafe extern "win64" fn swap_chain_resize_target(
         return E_INVALIDARG;
     }
     let chain = &*this;
+    chain.catch_up();
     let (width, height) = ((*mode).Width, (*mode).Height);
     changing_target(chain, || {
         let desc = *lock(&chain.desc);

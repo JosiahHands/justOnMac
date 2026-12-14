@@ -167,6 +167,8 @@ pub fn connect() {
     // DXGI changes the window, and the display mode for full screen.
     d3d11::set_target_handler(user32::set_swap_chain_target);
     d3d11::set_full_screen_check(user32::is_full_screen);
+    d3d11::set_minimized_check(user32::is_minimized);
+    user32::set_full_screen_left(d3d11::left_full_screen);
     d3d11::set_mode_provider(|| {
         let mode = |mode: user32::Mode| (mode.width, mode.height, mode.refresh);
         let modes = user32::display_modes().into_iter().map(mode).collect();

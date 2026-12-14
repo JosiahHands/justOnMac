@@ -54,7 +54,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
-use std::{mem, ptr, slice};
+use std::{mem, ptr, slice, thread};
 
 use super::d3d11::WindowTarget;
 use super::{ComClass, Export, Guid, set_last_error};
@@ -1116,6 +1116,49 @@ fn lock_before_full_screen() -> MutexGuard<'static, BTreeMap<usize, (usize, Rect
         .unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Tells the window's swap chain that DXGI left full screen for it.
+static FULL_SCREEN_LEFT: OnceLock<fn(usize)> = OnceLock::new();
+
+/// Sets what tells swap chains that DXGI left full screen. mod.rs wires it.
+pub fn set_full_screen_left(handler: fn(usize)) {
+    let _ = FULL_SCREEN_LEFT.set(handler);
+}
+
+/// Whether `hwnd` is a minimised window, which can't show frames.
+pub fn is_minimized(hwnd: usize) -> bool {
+    state()
+        .windows
+        .get(&hwnd)
+        .is_some_and(|window| window.minimized)
+}
+
+/// Does what DXGI does on Windows when a full-screen game loses the focus:
+/// the window goes back to how it was before full screen, with the display
+/// mode it had, and is minimised. The game puts it back in full screen
+/// when it gets the focus again.
+fn leave_full_screen() {
+    let thread = thread_id();
+    let windows: Vec<usize> = lock_before_full_screen().keys().copied().collect();
+    for hwnd in windows {
+        // Windows' messages have to reach the window on its own thread.
+        if window_thread(hwnd) != Some(thread) {
+            continue;
+        }
+        if let Some(handler) = FULL_SCREEN_LEFT.get() {
+            handler(hwnd);
+        }
+        set_swap_chain_target(hwnd, WindowTarget::Windowed);
+        unsafe { ShowWindow(hwnd, 7) };
+        // Switching the display mode back takes Windows a moment, and Just
+        // Cause 3 counts on that time passing: its next frame is the one
+        // that notes it's minimised, and it only does so after long enough.
+        thread::sleep(MODE_SWITCH);
+    }
+}
+
+/// About how long Windows takes to switch the display mode.
+const MODE_SWITCH: Duration = Duration::from_millis(300);
+
 /// How Windows pixels map to the display's points.
 #[derive(Clone, Copy, Debug)]
 struct Mapping {
@@ -2045,6 +2088,9 @@ unsafe extern "win64" fn ShowWindow(hwnd: usize, command: i32) -> i32 {
     if resized {
         send_size_and_move(hwnd);
     }
+    if minimize && state().app_active {
+        defer(move || restore_if_still_active(hwnd));
+    }
     if activate {
         set_active(hwnd, false);
     } else if !show && state().active == hwnd {
@@ -2644,13 +2690,18 @@ unsafe extern "win64" fn GetWindowTextLengthW(hwnd: usize) -> i32 {
     window_text(hwnd).encode_utf16().count() as i32
 }
 
+/// The desktop window's thread and process, which aren't the game's, as on
+/// Windows. Games check whether the window in front is their own this way.
+/// macOS gives pids this low only to its own daemons.
+const DESKTOP_THREAD: u32 = 0x10;
+const DESKTOP_PROCESS: u32 = 4;
+
 unsafe extern "win64" fn GetWindowThreadProcessId(hwnd: usize, process: *mut u32) -> u32 {
-    let thread = if hwnd == DESKTOP {
-        Some(0)
-    } else {
-        window_thread(hwnd)
-    };
-    match thread {
+    if hwnd == DESKTOP {
+        unsafe { put(process, DESKTOP_PROCESS) };
+        return DESKTOP_THREAD;
+    }
+    match window_thread(hwnd) {
         Some(thread) => {
             unsafe { put(process, std::process::id()) };
             thread
@@ -2906,6 +2957,11 @@ fn set_active(hwnd: usize, from_appkit: bool) {
         send(old, WM_NCACTIVATE, 0, 0);
         send(old, WM_ACTIVATE, WA_INACTIVE, hwnd as isize);
     }
+    activated(old, hwnd, from_appkit);
+}
+
+/// Tells `hwnd`, the active window now, that it is, and gives it the focus.
+fn activated(old: usize, hwnd: usize, from_appkit: bool) {
     if hwnd != 0 {
         send(hwnd, WM_NCACTIVATE, 1, 0);
         send(hwnd, WM_ACTIVATE, WA_ACTIVE, old as isize);
@@ -3742,15 +3798,36 @@ fn lock_first_activation() -> MutexGuard<'static, FirstActivation> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Tells the game that the app became active or inactive.
+/// Tells the game that the app became active or inactive, in Windows'
+/// order. As on Windows, which window is in front and whether it's minimised
+/// are already right when the game hears.
 fn app_activated(active: bool) {
-    let windows = {
+    let (windows, old, returning) = {
         let mut state = state();
         state.app_active = active;
-        state.z.clone()
+        let old = state.active;
+        let returning = if active { returning_window(&state) } else { 0 };
+        let mut restored = false;
+        if let Some(window) = state.windows.get_mut(&returning) {
+            // Alt-Tab brings a minimised game back on Windows; Cmd-Tab
+            // leaves it in the Dock.
+            restored = mem::take(&mut window.minimized);
+            window.style &= !WS_MINIMIZE;
+        }
+        if returning != 0 {
+            state.z.retain(|&other| other != returning);
+            state.z.insert(0, returning);
+        }
+        state.active = returning;
+        (state.z.clone(), old, (returning, restored))
     };
+    let (returning, restored) = returning;
     if !active {
         release_all_keys();
+        if old != 0 {
+            send(old, WM_NCACTIVATE, 0, 0);
+            send(old, WM_ACTIVATE, WA_INACTIVE, 0);
+        }
     }
     // AppKit waits for this, so windows on other threads hear it when they
     // next check their messages, instead of AppKit waiting for them.
@@ -3763,35 +3840,81 @@ fn app_activated(active: bool) {
         }
     }
     if active {
-        restore_minimized();
+        if restored {
+            send_size_and_move(returning);
+        }
+        if returning != 0 {
+            sync(returning);
+        }
+        activated(old, returning, true);
+    } else {
+        unsafe { SetFocus(0) };
+        leave_full_screen();
     }
     gamma_activated(active);
     update_presentation();
 }
 
-/// Brings the game's window back when the player comes back to the app with
-/// it minimised, as Alt-Tab does on Windows. Cmd-Tab leaves it in the Dock,
-/// and Just Cause 3 minimises its window when the player leaves full screen.
-fn restore_minimized() {
-    let ns_window = {
-        let state = state();
-        let top = state
-            .z
-            .iter()
-            .filter_map(|hwnd| state.windows.get(hwnd))
-            .find(|window| window.visible() && !window.child() && window.ns_window != 0);
-        match top {
-            Some(window) if window.minimized => window.ns_window,
+/// For tests: what macOS does when the player switches apps.
+pub mod testing {
+    /// Tells the game that the app became active or inactive, as when the
+    /// player Cmd-Tabs.
+    pub fn app_activated(active: bool) {
+        super::app_activated(active);
+    }
+
+    /// Runs what AppKit's callbacks left for the game's thread.
+    pub fn run_deferred() {
+        super::run_deferred();
+    }
+}
+
+/// The window the player comes back to: the one AppKit made key, such as a
+/// window they clicked, or else the top one.
+fn returning_window(state: &State) -> usize {
+    let key = unsafe { send!(app(), "keyWindow") } as usize;
+    if let Some(&hwnd) = state.by_ns_window.get(&key) {
+        return hwnd;
+    }
+    state
+        .z
+        .iter()
+        .copied()
+        .find(|hwnd| {
+            state
+                .windows
+                .get(hwnd)
+                .is_some_and(|window| window.visible() && !window.child() && window.ns_window != 0)
+        })
+        .unwrap_or(0)
+}
+
+/// Puts a window the game minimised while the player was in it back. The
+/// game may handle the player leaving after they've come back, as Windows
+/// tells it straight away and macOS doesn't, and nothing would bring the
+/// window back. Windows the player minimises stay minimised.
+fn restore_if_still_active(hwnd: usize) {
+    let activate = {
+        let mut state = state();
+        let active = state.active;
+        if !state.app_active {
+            return;
+        }
+        match state.windows.get_mut(&hwnd) {
+            Some(window) if window.minimized && !window.child() => {
+                window.minimized = false;
+                window.style &= !WS_MINIMIZE;
+            }
             _ => return,
         }
+        // Another window the player is in keeps the focus.
+        active == 0 || active == hwnd
     };
-    on_main(move || unsafe {
-        let window = ns_window as Id;
-        if send!(window, "isMiniaturized"; bool) {
-            send!(window, "deminiaturize:", ptr::null_mut::<c_void>() => Id; ());
-        }
-        send!(window, "makeKeyAndOrderFront:", ptr::null_mut::<c_void>() => Id; ());
-    });
+    sync(hwnd);
+    send_size_and_move(hwnd);
+    if activate {
+        set_active(hwnd, false);
+    }
 }
 
 /// Releases every key and button, so none stays down while the game can't
@@ -4038,6 +4161,14 @@ extern "C" fn yes_with(_: Id, _: Id, _: Id) -> bool {
 
 extern "C" fn ignore_event(_: Id, _: Id, _: Id) {}
 
+/// Leaves a window where the game put it. Windows lets a window reach past
+/// the screen, and Just Cause 3 puts its title bar above the screen so its
+/// client area fills it. AppKit would squeeze the window instead, and the
+/// game's picture and clicks would no longer line up.
+extern "C" fn keep_frame(_: Id, _: Id, frame: CGRect, _: Id) -> CGRect {
+    frame
+}
+
 fn game_window_class() -> Id {
     static CLASS: OnceLock<usize> = OnceLock::new();
     *CLASS.get_or_init(|| unsafe {
@@ -4047,6 +4178,11 @@ fn game_window_class() -> Id {
             &[
                 ("canBecomeKeyWindow", yes as *const c_void, c"c@:"),
                 ("canBecomeMainWindow", yes as *const c_void, c"c@:"),
+                (
+                    "constrainFrameRect:toScreen:",
+                    keep_frame as *const c_void,
+                    c"{CGRect={CGPoint=dd}{CGSize=dd}}@:{CGRect={CGPoint=dd}{CGSize=dd}}@",
+                ),
             ],
         ) as usize
     }) as Id
@@ -4205,22 +4341,26 @@ extern "C" fn window_resigned_key(_: Id, _: Id, notification: Id) {
 extern "C" fn window_miniaturized(_: Id, _: Id, notification: Id) {
     let hwnd = unsafe { notification_hwnd(notification) };
     defer(move || {
-        if let Some(window) = state().windows.get_mut(&hwnd) {
-            window.minimized = true;
+        let changed = state().windows.get_mut(&hwnd).is_some_and(|window| {
             window.style |= WS_MINIMIZE;
+            !mem::replace(&mut window.minimized, true)
+        });
+        if changed {
+            send_size_and_move(hwnd);
         }
-        send_size_and_move(hwnd);
     });
 }
 
 extern "C" fn window_deminiaturized(_: Id, _: Id, notification: Id) {
     let hwnd = unsafe { notification_hwnd(notification) };
     defer(move || {
-        if let Some(window) = state().windows.get_mut(&hwnd) {
-            window.minimized = false;
+        let changed = state().windows.get_mut(&hwnd).is_some_and(|window| {
             window.style &= !WS_MINIMIZE;
+            mem::replace(&mut window.minimized, false)
+        });
+        if changed {
+            send_size_and_move(hwnd);
         }
-        send_size_and_move(hwnd);
     });
 }
 

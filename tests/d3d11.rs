@@ -2801,6 +2801,63 @@ fn windowed_resize_target_resizes_the_window() {
     }
 }
 
+/// Whether the test window 0x7006 is minimised.
+static MINIMIZED: AtomicUsize = AtomicUsize::new(0);
+
+fn test_window_minimized(hwnd: usize) -> bool {
+    hwnd == 0x7006 && MINIMIZED.load(Ordering::SeqCst) != 0
+}
+
+#[test]
+fn swap_chains_go_windowed_and_occluded_when_the_game_loses_the_focus() {
+    let gfx = Gfx::new();
+    let window = 0x7006;
+    set_minimized_check(test_window_minimized);
+    unsafe {
+        let objects = target_swap_chain(&gfx, window, true, 0);
+        let chain = objects[0];
+        assert_eq!(set_full_screen(chain, true), 0);
+        assert!(is_full_screen(chain));
+        // On Windows, DXGI leaves full screen by itself and minimises the
+        // window, and the game finds out from GetFullscreenState.
+        left_full_screen(window);
+        MINIMIZED.store(1, Ordering::SeqCst);
+        assert!(!is_full_screen(chain));
+        let mut desc = SwapChainDesc::default();
+        call!(chain, SWAP_GET_DESC, &mut desc => *mut SwapChainDesc; i32);
+        assert_eq!(desc.Windowed, 1);
+        // Frames for a minimised window aren't shown, and Present says so.
+        for flags in [0u32, 1] {
+            assert_eq!(
+                call!(chain, SWAP_PRESENT, 0u32 => u32, flags => u32; i32),
+                DXGI_STATUS_OCCLUDED
+            );
+        }
+        MINIMIZED.store(0, Ordering::SeqCst);
+        assert_eq!(call!(chain, SWAP_PRESENT, 0u32 => u32, 1u32 => u32; i32), 0);
+        // The game goes back to full screen when it's back.
+        assert_eq!(set_full_screen(chain, true), 0);
+        assert!(is_full_screen(chain));
+
+        // A game that never asks, and comes back, is put back in full
+        // screen by its next frame: it never knew it had left.
+        left_full_screen(window);
+        MINIMIZED.store(1, Ordering::SeqCst);
+        assert_eq!(
+            call!(chain, SWAP_PRESENT, 0u32 => u32, 0u32 => u32; i32),
+            DXGI_STATUS_OCCLUDED
+        );
+        MINIMIZED.store(0, Ordering::SeqCst);
+        let before = targets_of(window).len();
+        call!(chain, SWAP_PRESENT, 0u32 => u32, 0u32 => u32; i32);
+        let targets = targets_of(window);
+        assert_eq!(targets.len(), before + 1);
+        assert!(matches!(targets.last(), Some(WindowTarget::FullScreen(_))));
+        assert!(is_full_screen(chain));
+        objects.into_iter().for_each(|object| _ = release(object));
+    }
+}
+
 #[test]
 fn each_swap_chain_counts_its_own_frame_rate() {
     let start = Instant::now();
