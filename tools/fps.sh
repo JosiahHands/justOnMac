@@ -85,16 +85,63 @@ until mkdir "$lock" 2> /dev/null; do
   sleep 15
 done
 pid=""
+# Stops the game, which isn't this script's child, and waits for it.
+stop_game() {
+  [[ -n "$pid" ]] || return 0
+  kill "$pid" 2> /dev/null || true
+  for _ in {1..40}; do
+    kill -0 "$pid" 2> /dev/null || break
+    sleep 0.25
+  done
+  pid=""
+}
 finish() {
-  [[ -n "$pid" ]] && kill "$pid" 2> /dev/null && wait "$pid" 2> /dev/null || true
+  stop_game
   rmdir "$lock" 2> /dev/null || true
 }
 trap finish EXIT
 
-cd "$game"
-JUSTONMAC_LOG=1 SteamAppId=225540 JUSTONMAC_DRIVE_C="$drive_c" JUSTONMAC_FRAMES="$frames" \
-  "$bin" --windows "$game/JustCause3.exe" > "$out/game.log" 2>&1 &
-pid=$!
+# The game starts through LaunchServices, from a small app made for the
+# run, which brings it to the front: macOS may not let a program started
+# from a shell come forward while another app, such as Finder, is.
+app="$out/launch.app"
+rm -rf "$app" "$out/pid"
+mkdir -p "$app/Contents/MacOS"
+cat > "$app/Contents/Info.plist" << 'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key><string>launch</string>
+  <key>CFBundleIdentifier</key><string>dev.justonmac.fps</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+</dict>
+</plist>
+PLIST
+# LaunchServices passes on neither this shell's environment nor its limits.
+files="$(ulimit -n)"
+most="$(sysctl -n kern.maxfilesperproc)"
+[[ "$files" == unlimited || "$files" -gt "$most" ]] && files="$most"
+{
+  echo '#!/bin/bash'
+  printf 'ulimit -n %q\n' "$files"
+  printf 'cd %q\n' "$game"
+  printf 'echo $$ > %q\n' "$out/pid"
+  while IFS= read -r name; do
+    printf 'export %s=%q\n' "$name" "${!name}"
+  done < <(compgen -e | grep '^JUSTONMAC_' || true)
+  printf 'export JUSTONMAC_LOG=1 SteamAppId=225540 JUSTONMAC_DRIVE_C=%q JUSTONMAC_FRAMES=%q\n' \
+    "$drive_c" "$frames"
+  printf 'exec %q --windows %q > %q 2>&1\n' "$bin" "$game/JustCause3.exe" "$out/game.log"
+} > "$app/Contents/MacOS/launch"
+chmod +x "$app/Contents/MacOS/launch"
+open -n "$app"
+for _ in {1..40}; do
+  [[ -s "$out/pid" ]] && break
+  sleep 0.25
+done
+pid="$(cat "$out/pid" 2> /dev/null || true)"
+[[ -n "$pid" ]] || { echo "the game didn't start" >&2; exit 1; }
 
 echo "waiting for the first frame"
 until [[ -n "$(log_time)" && "$(log_time)" != seconds* ]]; do
@@ -127,9 +174,7 @@ fi
 screencapture -x "$out/end.png"
 # Gives the game time to write the last frames before it's stopped.
 sleep 2
-kill "$pid" 2> /dev/null || true
-wait "$pid" 2> /dev/null || true
-pid=""
+stop_game
 
 "$bin" --frames "$frames" --skip "$start" --length "$seconds" | tee "$out/stats.txt"
 echo "saved in $out"
