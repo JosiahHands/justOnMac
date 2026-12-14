@@ -967,7 +967,8 @@ fn a_semaphore_goes_to_its_waiters_in_the_order_they_started() {
                 assert_eq!(WaitForSingleObject(semaphore, 5000), 0);
                 done.send(i).unwrap();
             });
-            thread::sleep(Duration::from_millis(100));
+            // Each starts once the one before waits.
+            once_waiting(&[(semaphore, i + 1)]);
             waiter
         })
         .collect();
