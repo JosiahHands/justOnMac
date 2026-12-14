@@ -85,19 +85,33 @@ until mkdir "$lock" 2> /dev/null; do
   sleep 15
 done
 pid=""
-# Stops the game, which isn't this script's child, and waits for it.
+# Whether the game ends within $1 quarter seconds.
+ends_within() {
+  for _ in $(seq "$1"); do
+    kill -0 "$pid" 2> /dev/null || return 0
+    sleep 0.25
+  done
+  ! kill -0 "$pid" 2> /dev/null
+}
+# Stops the game, which isn't this script's child, and waits for it: TERM,
+# then KILL if it hasn't ended 10 seconds later. It forgets the game only
+# once it has ended.
 stop_game() {
   [[ -n "$pid" ]] || return 0
   kill "$pid" 2> /dev/null || true
-  for _ in {1..40}; do
-    kill -0 "$pid" 2> /dev/null || break
-    sleep 0.25
-  done
+  if ! ends_within 40; then
+    kill -KILL "$pid" 2> /dev/null || true
+    ends_within 20 || return 1
+  fi
   pid=""
 }
+# The lock stays held while a game it can't stop may still run.
 finish() {
-  stop_game
-  rmdir "$lock" 2> /dev/null || true
+  if stop_game; then
+    rmdir "$lock" 2> /dev/null || true
+  else
+    echo "the game ($pid) didn't stop, so $lock stays" >&2
+  fi
 }
 trap finish EXIT
 
@@ -105,7 +119,7 @@ trap finish EXIT
 # run, which brings it to the front: macOS may not let a program started
 # from a shell come forward while another app, such as Finder, is.
 app="$out/launch.app"
-rm -rf "$app" "$out/pid"
+rm -rf "$app" "$out/pid" "$out/go" "$out/started" "$out/cancelled"
 mkdir -p "$app/Contents/MacOS"
 cat > "$app/Contents/Info.plist" << 'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -122,26 +136,41 @@ PLIST
 files="$(ulimit -n)"
 most="$(sysctl -n kern.maxfilesperproc)"
 [[ "$files" == unlimited || "$files" -gt "$most" ]] && files="$most"
+# The app starts the game only if it takes `go` before this script takes
+# it back, so a start that comes too late never runs without the lock.
 {
   echo '#!/bin/bash'
-  printf 'ulimit -n %q\n' "$files"
-  printf 'cd %q\n' "$game"
+  printf 'mv %q %q 2> /dev/null || exit 0\n' "$out/go" "$out/started"
+  printf 'exec > %q 2>&1\n' "$out/game.log"
   printf 'echo $$ > %q\n' "$out/pid"
-  while IFS= read -r name; do
-    printf 'export %s=%q\n' "$name" "${!name}"
-  done < <(compgen -e | grep '^JUSTONMAC_' || true)
+  printf 'ulimit -n %q\n' "$files"
+  printf 'cd %q || exit 1\n' "$game"
+  while IFS= read -r variable; do
+    printf 'export %s=%q\n' "$variable" "${!variable}"
+  done < <(compgen -e | grep -E '^(JUSTONMAC|MTL|RUST)_' || true)
   printf 'export JUSTONMAC_LOG=1 SteamAppId=225540 JUSTONMAC_DRIVE_C=%q JUSTONMAC_FRAMES=%q\n' \
     "$drive_c" "$frames"
-  printf 'exec %q --windows %q > %q 2>&1\n' "$bin" "$game/JustCause3.exe" "$out/game.log"
+  printf 'exec %q --windows %q\n' "$bin" "$game/JustCause3.exe"
 } > "$app/Contents/MacOS/launch"
 chmod +x "$app/Contents/MacOS/launch"
+touch "$out/go"
 open -n "$app"
+# Waits for the app for up to a minute, then takes `go` back. If the app
+# took it first, it's writing the game's number.
+for _ in {1..240}; do
+  [[ -s "$out/pid" ]] && break
+  sleep 0.25
+done
+if [[ ! -s "$out/pid" ]] && mv "$out/go" "$out/cancelled" 2> /dev/null; then
+  echo "the game didn't start" >&2
+  exit 1
+fi
 for _ in {1..40}; do
   [[ -s "$out/pid" ]] && break
   sleep 0.25
 done
 pid="$(cat "$out/pid" 2> /dev/null || true)"
-[[ -n "$pid" ]] || { echo "the game didn't start" >&2; exit 1; }
+[[ -n "$pid" ]] || { echo "the game didn't say its number; see $out/game.log" >&2; exit 1; }
 
 echo "waiting for the first frame"
 until [[ -n "$(log_time)" && "$(log_time)" != seconds* ]]; do
