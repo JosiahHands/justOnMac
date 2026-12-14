@@ -62,7 +62,7 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull, null_mut};
 use std::sync::atomic::{
-    AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize,
+    AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
     Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
 };
 use std::sync::mpsc::{self, SyncSender};
@@ -224,6 +224,24 @@ static TRANSLATOR: RwLock<Translator> = RwLock::new(shaders::translate);
 /// changed. Tests use this to give Metal source directly.
 pub fn set_translator(translator: Translator) {
     *TRANSLATOR.write().unwrap_or_else(PoisonError::into_inner) = translator;
+}
+
+/// Whether the main command buffer's passes are encoded on a second
+/// thread: 0 to look at JUSTONMAC_D3D11_REPLAY, 1 off, 2 on. It's off
+/// unless that's 1, as it made Just Cause 3 slower.
+static REPLAY: AtomicU8 = AtomicU8::new(0);
+
+/// Turns the second encoding thread on or off for devices made after.
+/// Tests use this so they run with it.
+pub fn set_replay(on: bool) {
+    REPLAY.store(if on { 2 } else { 1 }, Relaxed);
+}
+
+fn replay_on() -> bool {
+    match REPLAY.load(Relaxed) {
+        0 => std::env::var("JUSTONMAC_D3D11_REPLAY").is_ok_and(|v| v == "1"),
+        on => on == 2,
+    }
 }
 
 pub fn exports() -> Vec<Export> {
@@ -572,6 +590,9 @@ impl Drop for Mtl {
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
+
+#[path = "d3d11_replay.rs"]
+mod replay;
 
 /// Logs a problem once, so it doesn't fill the log every frame.
 fn log_once(what: &str) {
@@ -1809,6 +1830,11 @@ struct Gpu {
     completed: AtomicU64,
     /// The newest command buffer sent to the GPU.
     sent: AtomicU64,
+    /// The newest the encoding thread has finished, which the replay thread
+    /// may not have sent yet.
+    flushed: AtomicU64,
+    /// Wakes those waiting for `sent` to move.
+    sending: (Mutex<()>, Condvar),
     /// Command buffers sent and not seen finished, oldest first. Any thread
     /// can look, so the game can see the GPU finish while the encoding
     /// thread is busy.
@@ -1881,6 +1907,8 @@ impl Gpu {
             queue,
             completed: AtomicU64::new(0),
             sent: AtomicU64::new(0),
+            flushed: AtomicU64::new(0),
+            sending: (Mutex::new(()), Condvar::new()),
             inflight: Mutex::new(Inflight {
                 times: super::loader::logging().then(GpuTimes::default),
                 ..Inflight::default()
@@ -1954,6 +1982,18 @@ impl Gpu {
 
     /// Waits for the GPU to finish command buffer `serial`, which was sent.
     unsafe fn wait_sent(&self, serial: u64) {
+        // Only for what the encoding thread has finished.
+        let serial = serial.min(self.flushed.load(Acquire));
+        if self.sent.load(Acquire) < serial {
+            let (lock_, moved) = &self.sending;
+            let mut guard = lock(lock_);
+            while self.sent.load(Acquire) < serial {
+                guard = moved
+                    .wait_timeout(guard, Duration::from_millis(1))
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+        }
         let last = {
             let inflight = lock(&self.inflight);
             let list = &inflight.list;
@@ -6963,7 +7003,7 @@ impl Drop for Query {
         // Passes in the command buffer after the last one sent may still
         // count into them.
         let gpu = &self.device.gpu;
-        let serial = gpu.sent.load(Acquire) + 1;
+        let serial = gpu.flushed.load(Acquire) + 1;
         lock(&gpu.visibility_slots).retire(serial, slots);
     }
 }
@@ -7401,6 +7441,9 @@ struct Exec {
     /// Whether a side command buffer is in place, between two
     /// [`Exec::swap_side`]s.
     in_side: bool,
+    /// Records the main command buffer's render passes for another thread
+    /// to encode.
+    replay: Option<replay::Replay>,
     /// Occlusion queries that ended, with their command buffers, whose
     /// counts to keep once the GPU finishes.
     counting: VecDeque<(u64, Ref<Query>)>,
@@ -7764,6 +7807,7 @@ impl Exec {
             dump: None,
             burst: None,
             in_side: false,
+            replay: replay::Replay::new(),
             counting: VecDeque::new(),
             pass_views: None,
         }
@@ -7893,7 +7937,19 @@ impl Exec {
         Some(upload)
     }
 
+    /// The command buffer, to encode into on this thread. So it waits for
+    /// the passes it sent to be encoded first.
     unsafe fn commands(&mut self) -> Id {
+        if !self.in_side
+            && let Some(replay) = &self.replay
+        {
+            replay.sync();
+        }
+        self.unsynced_commands()
+    }
+
+    /// The command buffer, for a pass to record or to note a query in.
+    unsafe fn unsynced_commands(&mut self) -> Id {
         if self.commands.is_none() {
             self.commands = Mtl::retain(msg!(self.gpu.queue.id(), "commandBuffer"));
         }
@@ -7929,6 +7985,9 @@ impl Exec {
                 msg!(encoder.id(), "setVisibilityResultMode:offset:", 0u64 => u64, 0usize => usize; ());
             }
             msg!(encoder.id(), "endEncoding"; ());
+            if let Some(replay) = &mut self.replay {
+                replay.end(encoder.id());
+            }
         }
         // A side's passes have nothing to show, as they draw into no target.
         if self.kind == ENC_RENDER
@@ -7951,10 +8010,9 @@ impl Exec {
         let mut sent = Vec::new();
         if let Some((commands, blit)) = self.early.take() {
             msg!(blit.id(), "endEncoding"; ());
-            msg!(commands.id(), "commit"; ());
             // It counts as part of the next, which waits for it.
             sent.push(commands);
-            self.commands();
+            self.unsynced_commands();
         }
         for i in 0..self.sides.len() {
             self.swap_side(i);
@@ -7962,23 +8020,36 @@ impl Exec {
             let commands = self.commands.take();
             self.swap_side(i);
             if let Some(commands) = commands {
-                msg!(commands.id(), "commit"; ());
                 sent.push(commands);
-                self.commands();
+                self.unsynced_commands();
             }
         }
         if let Some(commands) = self.commands.take() {
-            msg!(commands.id(), "commit"; ());
             sent.push(commands);
         }
         if !sent.is_empty() {
-            // All at once, so nobody sees a serial's early command buffer
-            // finish before its main one is in the list.
             let serial = self.serial;
-            lock(&self.gpu.inflight)
-                .list
-                .extend(sent.into_iter().map(|commands| (serial, commands)));
-            self.gpu.sent.store(serial, Release);
+            let gpu = self.gpu.clone();
+            let commit = move || unsafe {
+                for commands in &sent {
+                    msg!(commands.id(), "commit"; ());
+                }
+                // All at once, so nobody sees a serial's early command buffer
+                // finish before its main one is in the list.
+                lock(&gpu.inflight)
+                    .list
+                    .extend(sent.into_iter().map(|commands| (serial, commands)));
+                gpu.sent.store(serial, Release);
+                let _sending = lock(&gpu.sending.0);
+                gpu.sending.1.notify_all();
+            };
+            // After the passes in them are encoded, and in order with the
+            // command buffers before.
+            match &mut self.replay {
+                Some(replay) => replay.run(Box::new(commit)),
+                None => commit(),
+            }
+            self.gpu.flushed.store(serial, Release);
             self.serial += 1;
         }
         self.unsent_draws = 0;
@@ -8019,6 +8090,12 @@ impl Exec {
         if serial >= self.serial {
             self.flush();
         }
+        // Until the replay thread has sent it.
+        if self.gpu.sent.load(Acquire) < serial
+            && let Some(replay) = &self.replay
+        {
+            replay.sync();
+        }
         let last = {
             let inflight = lock(&self.gpu.inflight);
             let list = &inflight.list;
@@ -8051,12 +8128,35 @@ impl Exec {
         true
     }
 
+    /// Whether the main command buffer's passes go to the replay thread.
+    /// A side's stay here, and a frame dump looks at each pass's targets as
+    /// it ends.
+    fn records(&self) -> bool {
+        !self.in_side && self.dump.is_none() && self.replay.is_some()
+    }
+
+    /// A new encoder of `kind` for the current command buffer, or the
+    /// recorder standing in for it.
+    unsafe fn new_encoder(&mut self, kind: replay::Kind, desc: Id) -> Option<Mtl> {
+        if self.records() {
+            let commands = self.unsynced_commands();
+            return self.replay.as_mut()?.begin(commands, kind, desc);
+        }
+        let commands = self.commands();
+        Mtl::retain(match kind {
+            replay::Kind::Render => {
+                msg!(commands, "renderCommandEncoderWithDescriptor:", desc => Id)
+            }
+            replay::Kind::Blit => msg!(commands, "blitCommandEncoder"),
+            replay::Kind::Compute => msg!(commands, "computeCommandEncoder"),
+        })
+    }
+
     unsafe fn blit(&mut self) -> Id {
         self.flush_clears();
         if self.kind != ENC_BLIT {
             self.end_encoder();
-            let commands = self.commands();
-            self.encoder = Mtl::retain(msg!(commands, "blitCommandEncoder"));
+            self.encoder = self.new_encoder(replay::Kind::Blit, null_mut());
             count(COUNT_BLIT);
             self.broke(Broke::Blit);
             self.kind = ENC_BLIT;
@@ -8068,8 +8168,7 @@ impl Exec {
         self.flush_clears();
         if self.kind != ENC_COMPUTE {
             self.end_encoder();
-            let commands = self.commands();
-            self.encoder = Mtl::retain(msg!(commands, "computeCommandEncoder"));
+            self.encoder = self.new_encoder(replay::Kind::Compute, null_mut());
             count(COUNT_COMPUTE);
             self.broke(Broke::Compute);
             self.kind = ENC_COMPUTE;
@@ -8197,7 +8296,6 @@ impl Exec {
     }
 
     unsafe fn begin_pass(&mut self, key: PassKey, clears: &[PendingClear]) {
-        let commands = self.commands();
         let desc = msg!(class!("MTLRenderPassDescriptor"), "renderPassDescriptor");
         let colors = msg!(desc, "colorAttachments");
         let setup = |attachment: Id, target: &Target| {
@@ -8266,8 +8364,7 @@ impl Exec {
             msg!(desc, "setDefaultRasterSampleCount:", 1usize => usize; ());
         }
         msg!(desc, "setVisibilityResultBuffer:", self.gpu.visibility.id() => Id; ());
-        self.encoder =
-            Mtl::retain(msg!(commands, "renderCommandEncoderWithDescriptor:", desc => Id));
+        self.encoder = self.new_encoder(replay::Kind::Render, desc);
         count(COUNT_RENDER);
         self.kind = ENC_RENDER;
         self.pass = Some(key);
@@ -10497,7 +10594,6 @@ impl Exec {
         let (dst_mip, dst_slice, ..) = dst.sub(dst_sub);
         self.flush_clears();
         self.end_encoder();
-        let commands = self.commands();
         let desc = msg!(class!("MTLRenderPassDescriptor"), "renderPassDescriptor");
         let attachment =
             msg!(msg!(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0usize => usize);
@@ -10508,8 +10604,12 @@ impl Exec {
         msg!(attachment, "setResolveTexture:", to_view.id() => Id; ());
         msg!(attachment, "setResolveLevel:", dst_mip as usize => usize; ());
         msg!(attachment, "setResolveSlice:", dst_slice as usize => usize; ());
-        let encoder = msg!(commands, "renderCommandEncoderWithDescriptor:", desc => Id);
-        msg!(encoder, "endEncoding"; ());
+        if let Some(encoder) = self.new_encoder(replay::Kind::Render, desc) {
+            msg!(encoder.id(), "endEncoding"; ());
+            if let Some(replay) = &mut self.replay {
+                replay.end(encoder.id());
+            }
+        }
         count(COUNT_RENDER);
         self.broke(Broke::Other);
         self.mark(src);
@@ -10542,7 +10642,7 @@ impl Exec {
             }
             self.occlusion = None;
         }
-        self.commands();
+        self.unsynced_commands();
         let mut state = lock(&query.state);
         state.serial = self.serial;
         state.ended = true;
@@ -10605,6 +10705,21 @@ impl Exec {
         result == S_OK && (answer != 0) == (state.predicate_value != 0)
     }
 
+    /// Shows a drawable once what's encoded so far has drawn into it.
+    unsafe fn show(&mut self, drawable: Mtl) {
+        if self.records() {
+            let commands = Mtl::retain(self.unsynced_commands());
+            if let (Some(commands), Some(replay)) = (commands, &mut self.replay) {
+                replay.run(Box::new(move || unsafe {
+                    msg!(commands.id(), "presentDrawable:", drawable.id() => Id; ());
+                }));
+                return;
+            }
+        }
+        let commands = self.commands();
+        msg!(commands, "presentDrawable:", drawable.id() => Id; ());
+    }
+
     /// Draws a back buffer into a window's next drawable and shows it.
     unsafe fn present(
         &mut self,
@@ -10621,7 +10736,6 @@ impl Exec {
             let drawable = Mtl::retain(msg!(layer, "nextDrawable"));
             let pixel = msg!(layer, "pixelFormat"; u64);
             if let Some(drawable) = drawable {
-                let commands = self.commands();
                 let target = msg!(drawable.id(), "texture");
                 let size = (
                     msg!(target, "width"; usize) as u32,
@@ -10638,22 +10752,27 @@ impl Exec {
                     msg!(attachment, "setTexture:", target => Id; ());
                     msg!(attachment, "setLoadAction:", MTL_DONT_CARE => u64; ());
                     msg!(attachment, "setStoreAction:", MTL_STORE => u64; ());
-                    let encoder = msg!(commands, "renderCommandEncoderWithDescriptor:", desc => Id);
-                    msg!(encoder, "setRenderPipelineState:", pipeline => Id; ());
-                    msg!(encoder, "setFragmentTexture:atIndex:", image => Id, 0usize => usize; ());
-                    msg!(encoder, "setFragmentSamplerState:atIndex:", self.gpu.present_sampler.id() => Id, 0usize => usize; ());
-                    if let Some(sharpness) = sharpness {
-                        msg!(encoder, "setFragmentBytes:length:atIndex:", (&raw const sharpness).cast::<c_void>() => *const c_void, 4usize => usize, 0usize => usize; ());
+                    if let Some(encoder) = self.new_encoder(replay::Kind::Render, desc) {
+                        let encoder = encoder.id();
+                        msg!(encoder, "setRenderPipelineState:", pipeline => Id; ());
+                        msg!(encoder, "setFragmentTexture:atIndex:", image => Id, 0usize => usize; ());
+                        msg!(encoder, "setFragmentSamplerState:atIndex:", self.gpu.present_sampler.id() => Id, 0usize => usize; ());
+                        if let Some(sharpness) = sharpness {
+                            msg!(encoder, "setFragmentBytes:length:atIndex:", (&raw const sharpness).cast::<c_void>() => *const c_void, 4usize => usize, 0usize => usize; ());
+                        }
+                        msg!(encoder, "drawPrimitives:vertexStart:vertexCount:", 3u64 => u64, 0usize => usize, 3usize => usize; ());
+                        msg!(encoder, "endEncoding"; ());
+                        if let Some(replay) = &mut self.replay {
+                            replay.end(encoder);
+                        }
                     }
-                    msg!(encoder, "drawPrimitives:vertexStart:vertexCount:", 3u64 => u64, 0usize => usize, 3usize => usize; ());
-                    msg!(encoder, "endEncoding"; ());
                     count(COUNT_RENDER);
-                    msg!(commands, "presentDrawable:", drawable.id() => Id; ());
+                    self.show(drawable);
                     self.mark(back);
                 }
             }
         }
-        self.commands();
+        self.unsynced_commands();
         let frame = self.serial;
         if let Some(times) = &mut lock(&self.gpu.inflight).times {
             times.frame_ends(frame);
@@ -10670,7 +10789,7 @@ impl Exec {
     unsafe fn hidden_frame(&mut self, latency: u32) -> u64 {
         self.flush_clears();
         self.end_encoder();
-        self.commands();
+        self.unsynced_commands();
         let frame = self.serial;
         self.flush();
         self.limit_frames(frame, latency);
@@ -13081,14 +13200,14 @@ unsafe fn map_staging_now(
     let used = r.used.load(Acquire);
     if !gpu.done(used) {
         // Not sent yet: the encoding thread has to send it.
-        if used > gpu.sent.load(Acquire) {
+        if used > gpu.flushed.load(Acquire) {
             if !wait {
                 context.ask_flush();
                 return Some(Err(DXGI_ERROR_WAS_STILL_DRAWING));
             }
             context.ask_flush();
             worker.wait_for(context.flush_queued.load(Relaxed));
-            if used > gpu.sent.load(Acquire) {
+            if used > gpu.flushed.load(Acquire) {
                 return None;
             }
         }
@@ -13397,7 +13516,7 @@ unsafe extern "win64" fn ctx_get_data(
         return DXGI_ERROR_INVALID_CALL;
     }
     if ended && !gpu.done(serial) {
-        if flags & DONOTFLUSH == 0 && serial > gpu.sent.load(Acquire) {
+        if flags & DONOTFLUSH == 0 && serial > gpu.flushed.load(Acquire) {
             context.ask_flush();
         }
         return S_FALSE;
