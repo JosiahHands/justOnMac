@@ -2360,6 +2360,13 @@ struct Compiled {
     /// `buffer_entry` for vertex shaders, `draw_entry` for geometry shaders.
     extra: Option<Mtl>,
     uses: Uses,
+    /// The Metal buffers it binds, in order, with what each is, worked out
+    /// once rather than for each draw.
+    binds: Vec<(u32, Option<Buffer>)>,
+    /// How many bytes it reads of each constant buffer.
+    cb_sizes: [u32; CB_SLOTS],
+    /// Whether `uses` came from its MSL. If not, every slot is bound.
+    scanned: bool,
     /// Whether it writes SV_RenderTargetArrayIndex, which pipelines need
     /// to know. Looking through the MSL for each draw costs too much.
     picks_layer: bool,
@@ -2614,11 +2621,32 @@ unsafe fn build(device: Id, key: u64, shader: Translated) -> Option<Arc<Compiled
         None => None,
     };
     let uses = Uses::scan(&shader.msl);
+    let scanned = uses.buffers != 0 || !uses.textures.is_empty() || uses.samplers != 0;
+    let mask = if scanned {
+        uses.buffers
+    } else {
+        (1 << CB_SLOTS) - 1
+    };
+    let binds = bits(mask)
+        .map(|index| {
+            let kind = shader.buffers.iter().find(|(_, at)| *at == index);
+            (index, kind.map(|(kind, _)| *kind))
+        })
+        .collect();
+    let mut cb_sizes = [0; CB_SLOTS];
+    for &(slot, size) in &shader.constant_buffers {
+        if let Some(entry) = cb_sizes.get_mut(slot as usize) {
+            *entry = size;
+        }
+    }
     Some(Arc::new(Compiled {
         key,
         function,
         extra,
         uses,
+        binds,
+        cb_sizes,
+        scanned,
         picks_layer: shader.msl.contains("[[render_target_array_index]]"),
         shader,
     }))
@@ -5461,6 +5489,8 @@ pub struct View {
     buffer_view: Mutex<Vec<(usize, Mtl)>>,
     /// For UAVs: the hidden counter of append, consume and counter buffers.
     counter: OnceLock<Option<Mtl>>,
+    /// For GenerateMips: a Metal view of its mips and slices.
+    mips_view: OnceLock<Option<Mtl>>,
 }
 
 static SRV_IIDS: [Guid; 3] = [
@@ -5808,6 +5838,7 @@ unsafe fn new_view(
         skip: 0,
         buffer_view: Mutex::new(Vec::new()),
         counter: OnceLock::new(),
+        mips_view: OnceLock::new(),
     };
     if resource.is_buffer() {
         // Buffers: typed views use their format, and structured or raw
@@ -6932,12 +6963,19 @@ impl State {
     /// Unbinds the shader resource views of every stage, compute too, that
     /// `outputs`, just bound for writing, overlap, as Direct3D does.
     fn unbind_inputs(&mut self, outputs: &[Option<Ref<View>>]) {
-        for output in outputs.iter().flatten() {
-            for stage in &mut self.stages {
-                for slot in &mut stage.srvs {
-                    if slot.as_ref().is_some_and(|input| output.writes_into(input)) {
-                        *slot = None;
-                    }
+        if outputs.iter().all(Option::is_none) {
+            return;
+        }
+        // Once over the slots, as most are empty.
+        for stage in &mut self.stages {
+            for slot in &mut stage.srvs {
+                if let Some(input) = slot
+                    && outputs
+                        .iter()
+                        .flatten()
+                        .any(|output| output.writes_into(input))
+                {
+                    *slot = None;
                 }
             }
         }
@@ -7145,7 +7183,12 @@ struct Exec {
     /// Occlusion queries that ended, with their command buffers, whose
     /// counts to keep once the GPU finishes.
     counting: VecDeque<(u64, Ref<Query>)>,
+    /// The render targets and depth view the open pass is for, if it's
+    /// known, so a draw into the same views needn't work out its targets.
+    pass_views: Option<PassViews>,
 }
+
+type PassViews = [Option<Ref<View>>; RT_SLOTS + 1];
 
 /// The side command buffer that runs vertex shaders into buffers.
 const SIDE_VERTICES: usize = 0;
@@ -7355,6 +7398,15 @@ impl GpuTimes {
 /// Raises a resource's serial to `to`. Only the encoding side writes them,
 /// so looking first saves writing memory the game's threads read, for each
 /// draw.
+/// The views a draw goes into, which say its pass unless there are none.
+fn pass_views(state: &State) -> PassViews {
+    let mut views: PassViews = nones();
+    for (slot, view) in views.iter_mut().zip(state.rtvs.iter().chain([&state.dsv])) {
+        *slot = view.clone();
+    }
+    views
+}
+
 /// The targets and size of the pass a draw goes into.
 fn pass_key(state: &State) -> PassKey {
     let mut key = PassKey {
@@ -7394,8 +7446,12 @@ fn raise(serial: &AtomicU64, to: u64) {
     }
 }
 
-fn bits(mask: u32) -> impl Iterator<Item = u32> {
-    (0..32).filter(move |i| mask & (1 << i) != 0)
+fn bits(mut mask: u32) -> impl Iterator<Item = u32> {
+    std::iter::from_fn(move || {
+        let bit = (mask != 0).then(|| mask.trailing_zeros())?;
+        mask &= mask - 1;
+        Some(bit)
+    })
 }
 
 /// Metal's topology class (1 points, 2 lines, 3 triangles) of what `vs`
@@ -7488,6 +7544,7 @@ impl Exec {
             burst: None,
             in_side: false,
             counting: VecDeque::new(),
+            pass_views: None,
         }
     }
 
@@ -7505,6 +7562,7 @@ impl Exec {
         std::mem::swap(&mut self.encoder, &mut side.encoder);
         std::mem::swap(&mut self.kind, &mut side.kind);
         std::mem::swap(&mut self.pass, &mut side.pass);
+        self.pass_views = None;
         std::mem::swap(&mut self.bound, &mut side.bound);
         std::mem::swap(&mut self.clears, &mut side.clears);
         std::mem::swap(&mut self.occlusion, &mut side.occlusion);
@@ -7661,6 +7719,7 @@ impl Exec {
         }
         self.kind = ENC_NONE;
         self.pass = None;
+        self.pass_views = None;
     }
 
     /// Sends the commands so far to the GPU.
@@ -7830,10 +7889,7 @@ impl Exec {
     /// pass, and before it sets anything aside: sending drops the scratch
     /// memory and buffers that a staged draw's steps share.
     unsafe fn flush_if_due(&mut self, state: &State) {
-        if self.unsent_draws < flush_draws()
-            || self.in_side
-            || self.kind == ENC_RENDER && self.pass.as_ref() == Some(&pass_key(state))
-        {
+        if self.unsent_draws < flush_draws() || self.in_side || self.in_pass(state) {
             return;
         }
         // Clears waiting for a pass that draws into them can go on waiting.
@@ -7845,13 +7901,12 @@ impl Exec {
     /// The render encoder for what `state` draws into, starting a pass if
     /// it changed.
     unsafe fn render(&mut self, state: &State) -> Id {
-        let key = pass_key(state);
         // Clears of other textures wait for a pass that draws into them,
         // so a draw that reads one runs them first, in a pass of their own.
-        if self.kind == ENC_RENDER && self.pass.as_ref() == Some(&key) && !self.reads_cleared(state)
-        {
+        if self.in_pass(state) && !self.reads_cleared(state) {
             return self.encoder.as_ref().map_or(null_mut(), Mtl::id);
         }
+        let key = pass_key(state);
         self.end_encoder();
         let targets: Vec<Target> = key
             .colors
@@ -7888,9 +7943,29 @@ impl Exec {
             }
         }
         self.begin_pass(key.clone(), &mine);
+        self.pass_views = Some(pass_views(state));
         self.last_targets = Some(key);
         self.broke = 0;
         self.encoder.as_ref().map_or(null_mut(), Mtl::id)
+    }
+
+    /// Whether the open pass is the one `state` draws into.
+    fn in_pass(&mut self, state: &State) -> bool {
+        if self.kind != ENC_RENDER || self.pass.is_none() {
+            return false;
+        }
+        let views = state.rtvs.iter().chain([&state.dsv]);
+        if let Some(known) = &self.pass_views
+            && views.clone().zip(known).all(|(a, b)| a == b)
+            && views.clone().any(Option::is_some)
+        {
+            return true;
+        }
+        let same = self.pass.as_ref() == Some(&pass_key(state));
+        if same {
+            self.pass_views = Some(pass_views(state));
+        }
+        same
     }
 
     /// Whether a draw reads a texture whose clear hasn't run yet.
@@ -8074,11 +8149,9 @@ impl Exec {
         self.mark(cb);
         let buffer = cb.buffer()?;
         let needed = code
-            .shader
-            .constant_buffers
-            .iter()
-            .find(|(b, _)| *b == slot)
-            .map_or(0, |(_, size)| *size as usize);
+            .cb_sizes
+            .get(slot as usize)
+            .map_or(0, |&size| size as usize);
         // Its Metal buffer is as long as it, or 16 bytes if that's more.
         let length = (cb.desc.width as usize).max(16);
         if needed <= length {
@@ -8109,19 +8182,8 @@ impl Exec {
     ) {
         let uses = &code.uses;
         let zeros = self.gpu.zeros.id();
-        let scanned = uses.buffers != 0 || !uses.textures.is_empty() || uses.samplers != 0;
-        let buffers = if scanned {
-            uses.buffers
-        } else {
-            (1 << CB_SLOTS) - 1
-        };
-        for index in bits(buffers) {
-            let kind = code
-                .shader
-                .buffers
-                .iter()
-                .find(|(_, at)| *at == index)
-                .map(|(kind, _)| *kind);
+        let scanned = code.scanned;
+        for &(index, kind) in &code.binds {
             let mut _padded = None;
             let (buffer, offset) = match kind {
                 Some(Buffer::Resource(slot)) => {
@@ -8355,15 +8417,19 @@ impl Exec {
     /// Sets the depth, stencil, rasterizer, viewport and scissor state.
     /// Returns false if nothing can be drawn.
     unsafe fn fixed_function(&mut self, encoder: Id, state: &State) -> bool {
-        let Some(pass) = self.pass.clone() else {
+        let Some((has_depth, pass_width, pass_height)) = self
+            .pass
+            .as_ref()
+            .map(|p| (p.depth.is_some(), p.width, p.height))
+        else {
             return false;
         };
         let read_only = state.dsv.as_ref().map_or(0, |d| d.read_only);
         // Without a depth buffer, Direct3D tests neither depth nor stencil.
         // Metal doesn't promise that, and Apple's GPUs may still test depth.
-        let depth_state = match (&pass.depth, &state.depth) {
-            (None, _) => self.gpu.depth_state(&NO_DEPTH, read_only),
-            (Some(_), Some(depth)) => {
+        let depth_state = match (has_depth, &state.depth) {
+            (false, _) => self.gpu.depth_state(&NO_DEPTH, read_only),
+            (true, Some(depth)) => {
                 let cached = &depth.metal_depth[read_only as usize & 3];
                 match cached.load(Relaxed) {
                     0 => {
@@ -8374,7 +8440,7 @@ impl Exec {
                     made => made as Id,
                 }
             }
-            (Some(_), None) => self.gpu.depth_state(&DEFAULT_DEPTH, read_only),
+            (true, None) => self.gpu.depth_state(&DEFAULT_DEPTH, read_only),
         };
         if self.bound.depth != depth_state as usize {
             self.bound.depth = depth_state as usize;
@@ -8423,8 +8489,8 @@ impl Exec {
             None => MTLViewport {
                 x: 0.0,
                 y: 0.0,
-                width: pass.width as f64,
-                height: pass.height as f64,
+                width: pass_width as f64,
+                height: pass_height as f64,
                 znear: 0.0,
                 zfar: 1.0,
             },
@@ -8436,7 +8502,7 @@ impl Exec {
             self.bound.viewport = Some(viewport);
             msg!(encoder, "setViewport:", viewport => MTLViewport; ());
         }
-        let (width, height) = (pass.width as i64, pass.height as i64);
+        let (width, height) = (pass_width as i64, pass_height as i64);
         let rect = if raster.ScissorEnable != 0 {
             let r = state.scissors.first().copied().unwrap_or_default();
             let left = (r.left as i64).clamp(0, width);
@@ -10155,8 +10221,11 @@ impl Exec {
         let mips = (view.first_mip, view.mips);
         let slices = (view.first_slice, view.slices);
         let resource = &view.resource;
-        let Some(part) = texture_view(texture, resource, view.pixel, ty, mips, slices, false)
-        else {
+        // Made once, as games make mips of the same view each frame.
+        let part = view
+            .mips_view
+            .get_or_init(|| texture_view(texture, resource, view.pixel, ty, mips, slices, false));
+        let Some(part) = part else {
             return;
         };
         let blit = self.blit();
@@ -11588,24 +11657,33 @@ impl Worker {
             FRAME_IDLE_NS.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
             {
                 let mut imm = lock(imm);
+                // Only this thread changes it.
+                let mut ran = self.ran.load(Relaxed);
                 autoreleasepool(|| {
                     calls.drain(|thunk, at| {
-                        let ran =
+                        let result =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
                                 thunk(at, Some(&mut imm))
                             }));
-                        if ran.is_err() {
+                        if result.is_err() {
                             log_once("d3d11: a call panicked on the encoding thread");
                         }
                         // Counted as each runs, so a Present waiting for the
                         // frame before goes on without waiting for the rest.
-                        let ran = self.ran.fetch_add(1, SeqCst) + 1;
-                        if ran >= self.wanted.load(SeqCst) {
-                            self.wake_waiters();
+                        ran += 1;
+                        self.ran.store(ran, Release);
+                        // A waiter that this misses wakes at the end of the
+                        // batch, so it looks only now and then.
+                        if ran.is_multiple_of(64) {
+                            std::sync::atomic::fence(SeqCst);
+                            if ran >= self.wanted.load(SeqCst) {
+                                self.wake_waiters();
+                            }
                         }
                     });
                 });
             }
+            std::sync::atomic::fence(SeqCst);
             self.wake_waiters();
         }
     }
@@ -11680,7 +11758,11 @@ struct Imm {
 impl Imm {
     fn exec(&mut self, work: impl FnOnce(&mut Exec, &State)) {
         let Imm { st, ex } = self;
-        if let Some(ex) = ex {
+        let Some(ex) = ex else { return };
+        // The encoding thread has a pool around each batch of calls.
+        if ENCODER_THREAD.get() {
+            work(ex, st)
+        } else {
             autoreleasepool(|| work(ex, st))
         }
     }
@@ -11978,14 +12060,14 @@ unsafe fn refs<T>(list: *const *mut T, count: u32) -> Few<Option<Ref<T>>> {
 
 /// A short list kept in place, so a recorded call that holds one doesn't
 /// allocate, and the encoding thread doesn't free.
-enum Few<T> {
-    Inline(usize, [T; 16]),
+enum Few<T, const N: usize = 16> {
+    Inline(usize, [T; N]),
     Heap(Vec<T>),
 }
 
-impl<T: Default> Few<T> {
-    fn new(count: usize, mut item: impl FnMut(usize) -> T) -> Few<T> {
-        if count <= 16 {
+impl<T: Default, const N: usize> Few<T, N> {
+    fn new(count: usize, mut item: impl FnMut(usize) -> T) -> Few<T, N> {
+        if count <= N {
             Few::Inline(
                 count,
                 std::array::from_fn(|i| if i < count { item(i) } else { T::default() }),
@@ -11996,7 +12078,7 @@ impl<T: Default> Few<T> {
     }
 }
 
-impl<T> Few<T> {
+impl<T, const N: usize> Few<T, N> {
     /// Hands each item to `f`, with its index.
     fn each(self, mut f: impl FnMut(usize, T)) {
         match self {
@@ -12056,7 +12138,7 @@ fn any<T>(_: &State, _: &Ref<T>) -> bool {
     true
 }
 
-impl<T> Deref for Few<T> {
+impl<T, const N: usize> Deref for Few<T, N> {
     type Target = [T];
     fn deref(&self) -> &[T] {
         match self {
@@ -12718,28 +12800,29 @@ unsafe extern "win64" fn ctx_ia_set_vertex_buffers(
             })
         })
     };
-    let buffers = refs(list, count);
-    let strides = Few::new(count as usize, |i| number(strides, i));
-    let offsets = Few::new(count as usize, |i| number(offsets, i));
-    let put = move |st: &mut State, i: usize, buffer: Option<Ref<Resource>>, at: (u32, u32)| {
+    // Few at a time, so the recorded call is small.
+    let buffers: Few<VertexBuffer, 4> = Few::new(count as usize, |i| VertexBuffer {
+        buffer: if list.is_null() {
+            None
+        } else {
+            Ref::from_raw(*list.add(i))
+        },
+        stride: number(strides, i),
+        offset: number(offsets, i),
+    });
+    let put = move |st: &mut State, i: usize, vb: VertexBuffer| {
         if let Some(slot) = st.vbs.get_mut(start as usize + i) {
-            *slot = VertexBuffer {
-                buffer,
-                stride: at.0,
-                offset: at.1,
-            };
+            *slot = vb;
         }
     };
-    type Buffers = (Few<Option<Ref<Resource>>>, Few<u32>, Few<u32>);
-    let copy = move |st: &mut State, (buffers, strides, offsets): &Buffers| {
-        for (i, buffer) in buffers.iter().enumerate() {
-            put(st, i, buffer.clone(), (strides[i], offsets[i]));
+    let copy = move |st: &mut State, buffers: &Few<VertexBuffer, 4>| {
+        for (i, vb) in buffers.iter().enumerate() {
+            put(st, i, vb.clone());
         }
     };
-    let take = move |st: &mut State, (buffers, strides, offsets): Buffers| {
-        buffers.each(|i, buffer| put(st, i, buffer, (strides[i], offsets[i])));
-    };
-    (*this).set_moving(same, (buffers, strides, offsets), copy, take);
+    let take =
+        move |st: &mut State, buffers: Few<VertexBuffer, 4>| buffers.each(|i, vb| put(st, i, vb));
+    (*this).set_moving(same, buffers, copy, take);
 }
 
 unsafe extern "win64" fn ctx_ia_set_index_buffer(
