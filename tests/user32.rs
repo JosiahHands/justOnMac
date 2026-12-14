@@ -1080,6 +1080,21 @@ mod tests {
     /// time a window heard WM_ACTIVATEAPP.
     static AT_ACTIVATEAPP: Mutex<Vec<(usize, i32)>> = Mutex::new(Vec::new());
 
+    /// Each time a window heard WM_SIZE: whether it was minimised, and
+    /// whether its swap chain had heard that DXGI left full screen for it.
+    static AT_SIZE: Mutex<Vec<(usize, i32, bool)>> = Mutex::new(Vec::new());
+
+    /// The WM_SIZEs `hwnd` heard, as [`AT_SIZE`] has them.
+    fn sizes_of(hwnd: usize) -> Vec<(i32, bool)> {
+        AT_SIZE
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|&&(of, ..)| of == hwnd)
+            .map(|&(_, iconic, left)| (iconic, left))
+            .collect()
+    }
+
     fn messages() -> Vec<u32> {
         seen()
             .into_iter()
@@ -1094,6 +1109,14 @@ mod tests {
         lparam: isize,
     ) -> isize {
         SEEN.lock().unwrap().push((hwnd, message, wparam, lparam));
+        if message == WM_SIZE {
+            let iconic = win!("user32.dll", "IsIconic", fn(usize) -> i32);
+            let left = LEFT.lock().unwrap().iter().any(|&(left, _)| left == hwnd);
+            AT_SIZE
+                .lock()
+                .unwrap()
+                .push((hwnd, unsafe { iconic(hwnd) }, left));
+        }
         if message == WM_ACTIVATEAPP {
             let foreground = win!("user32.dll", "GetForegroundWindow", fn() -> usize);
             let iconic = win!("user32.dll", "IsIconic", fn(usize) -> i32);
@@ -2782,6 +2805,7 @@ mod tests {
         // The other thread's window is the active one.
         unsafe { assert_eq!(bring_forward(there), 1) };
         LEFT.lock().unwrap().clear();
+        AT_SIZE.lock().unwrap().clear();
 
         // Leaving doesn't wait for that thread.
         let start = Instant::now();
@@ -2796,6 +2820,11 @@ mod tests {
         assert_eq!(unsafe { iconic(here) }, 1);
         assert!(!user32::is_full_screen(here));
         assert_eq!(window_rect(here), before);
+        // The game hears it put back and minimised only once it's minimised
+        // and its swap chain knows it left.
+        let sizes = sizes_of(here);
+        assert!(sizes.len() >= 2, "{sizes:?}");
+        assert!(sizes.iter().all(|&size| size == (1, true)), "{sizes:?}");
 
         // The other leaves once its thread checks its messages, after
         // hearing that it's no longer active.
@@ -2805,6 +2834,9 @@ mod tests {
         assert!(LEFT.lock().unwrap().contains(&(there, true)));
         assert_eq!(minimised, 1);
         assert!(kept, "back where it was");
+        let sizes = sizes_of(there);
+        assert!(sizes.len() >= 2, "{sizes:?}");
+        assert!(sizes.iter().all(|&size| size == (1, true)), "{sizes:?}");
         assert!(
             heard.ends_with(&[WM_NCACTIVATE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_KILLFOCUS]),
             "{heard:x?}"

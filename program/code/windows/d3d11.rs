@@ -14919,12 +14919,15 @@ impl SwapChain {
     /// in full screen while its window isn't, for good. As it never asked,
     /// it can't tell this from Windows.
     fn come_back(&self, desc: &SwapChainDesc) {
-        if !self.fullscreen.load(Relaxed) || !take_left(desc.OutputWindow, true) {
+        // While another call changes the window, it stays left for later.
+        if !self.fullscreen.load(Relaxed) || self.changing.load(Acquire) {
             return;
         }
         changing_target(self, || {
-            let (width, height) = *lock(&self.mode);
-            change_target(desc.OutputWindow, full_screen(desc, width, height));
+            if take_left(desc.OutputWindow, true) {
+                let (width, height) = *lock(&self.mode);
+                change_target(desc.OutputWindow, full_screen(desc, width, height));
+            }
         });
     }
 }

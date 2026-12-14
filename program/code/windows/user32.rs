@@ -1110,12 +1110,14 @@ pub fn set_full_screen_left(handler: fn(usize)) {
     let _ = FULL_SCREEN_LEFT.set(handler);
 }
 
-/// Whether `hwnd` is a minimised window, which can't show frames.
+/// Whether `hwnd` is a minimised window, which can't show frames. One
+/// DXGI is taking out of full screen counts already.
 pub fn is_minimized(hwnd: usize) -> bool {
-    state()
-        .windows
-        .get(&hwnd)
-        .is_some_and(|window| window.minimized)
+    leaving(hwnd)
+        || state()
+            .windows
+            .get(&hwnd)
+            .is_some_and(|window| window.minimized)
 }
 
 /// Does what DXGI does on Windows when a full-screen game loses the focus:
@@ -1143,27 +1145,32 @@ fn leave_full_screen_for(hwnd: usize) {
     if state().app_active || !lock_before_full_screen().contains_key(&hwnd) {
         return;
     }
+    // The swap chain hears it left, and the window counts as minimised,
+    // before any WM_SIZE for putting it back, which the game may handle by
+    // presenting. A frame before then would put it back in full screen.
+    lock_leaving().push(hwnd);
+    tell_left(hwnd);
     set_swap_chain_target(hwnd, WindowTarget::Windowed);
-    LEAVING.set(hwnd);
     unsafe { ShowWindow(hwnd, 7) };
-    // ShowWindow tells the swap chain once the window is minimised, unless
-    // it already was.
-    if LEAVING.replace(0) == hwnd {
-        tell_left(hwnd);
-    }
+    lock_leaving().retain(|&leaving| leaving != hwnd);
     // Switching the display mode back takes Windows a moment, and Just
     // Cause 3 counts on that time passing: its next frame is the one that
     // notes it's minimised, and it only does so after long enough.
     thread::sleep(MODE_SWITCH);
 }
 
-thread_local! {
-    /// The window this thread is taking out of full screen.
-    static LEAVING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+/// The windows DXGI is taking out of full screen.
+static LEAVING: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+fn lock_leaving() -> MutexGuard<'static, Vec<usize>> {
+    LEAVING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Tells the window's swap chain that it left full screen. Only once it's
-/// minimised: a frame from another thread before then would put it back.
+fn leaving(hwnd: usize) -> bool {
+    lock_leaving().contains(&hwnd)
+}
+
+/// Tells the window's swap chain that it left full screen.
 fn tell_left(hwnd: usize) {
     if let Some(handler) = FULL_SCREEN_LEFT.get() {
         handler(hwnd);
@@ -2111,11 +2118,6 @@ unsafe extern "win64" fn ShowWindow(hwnd: usize, command: i32) -> i32 {
         resized
     };
     sync(hwnd);
-    // The swap chain hears before the game's WM_SIZE, which may present.
-    if minimize && resized && LEAVING.get() == hwnd {
-        LEAVING.set(0);
-        tell_left(hwnd);
-    }
     if resized {
         send_size_and_move(hwnd);
     }
@@ -2156,10 +2158,7 @@ unsafe extern "win64" fn IsWindowVisible(hwnd: usize) -> i32 {
 }
 
 unsafe extern "win64" fn IsIconic(hwnd: usize) -> i32 {
-    state()
-        .windows
-        .get(&hwnd)
-        .is_some_and(|window| window.minimized) as i32
+    is_minimized(hwnd) as i32
 }
 
 unsafe extern "win64" fn IsZoomed(hwnd: usize) -> i32 {

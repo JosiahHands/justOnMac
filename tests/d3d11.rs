@@ -2658,8 +2658,15 @@ static TARGETS: Mutex<Vec<(usize, WindowTarget)>> = Mutex::new(Vec::new());
 static INTERRUPT: AtomicUsize = AtomicUsize::new(0);
 static INTERRUPTED: AtomicI32 = AtomicI32::new(0);
 
+/// What the next window change runs, as a game's window procedure would.
+static DURING_CHANGE: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+
 fn record_target(window: usize, target: WindowTarget) {
     TARGETS.lock().unwrap().push((window, target));
+    let during = DURING_CHANGE.lock().unwrap().take();
+    if let Some(during) = during {
+        during();
+    }
     let chain = INTERRUPT.swap(0, Ordering::SeqCst) as P;
     if !chain.is_null() {
         let code = unsafe {
@@ -3012,9 +3019,40 @@ fn swap_chains_come_back_to_full_screen_in_the_mode_the_game_picked() {
     }
 }
 
+/// A frame shown while another call changes the window can't bring it back
+/// to full screen, so the next frame does.
+#[test]
+fn swap_chains_come_back_after_a_window_change() {
+    let gfx = Gfx::new();
+    let window = 0x7014;
+    set_minimized_check(test_window_minimized);
+    unsafe {
+        let objects = target_swap_chain(&gfx, window, true, 0);
+        let chain = objects[0];
+        assert_eq!(set_full_screen(chain, true), 0);
+        // DXGI leaves full screen while the game resizes it, and the game's
+        // window procedure shows a frame.
+        let at = chain as usize;
+        *DURING_CHANGE.lock().unwrap() = Some(Box::new(move || {
+            left_full_screen(window);
+            let code = call!(at as P, SWAP_PRESENT, 0u32 => u32, 0u32 => u32; i32);
+            assert_eq!(code, 0);
+        }));
+        assert_eq!(resize_target(chain, 640, 480), 0);
+        let before = targets_of(window).len();
+        assert_eq!(call!(chain, SWAP_PRESENT, 0u32 => u32, 0u32 => u32; i32), 0);
+        let targets = targets_of(window);
+        assert_eq!(targets.len(), before + 1, "{targets:?}");
+        assert!(matches!(targets.last(), Some(WindowTarget::FullScreen(_))));
+        assert!(is_full_screen(chain));
+        objects.into_iter().for_each(|object| _ = release(object));
+    }
+}
+
 /// With a frame latency of 1, a Present returns once the frame before is
-/// done on the GPU, and not before, with or without the encoding thread. The thread is
-/// chosen as a context is made, so each way runs in its own process.
+/// done on the GPU, and not before, with or without the encoding thread.
+/// The thread is chosen as a context is made, so each way runs in its own
+/// process.
 #[test]
 fn present_keeps_to_the_frame_latency() {
     const CHILD: &str = "JUSTONMAC_TEST_PACING";
