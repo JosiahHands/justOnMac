@@ -2680,6 +2680,17 @@ fn targets_of(window: usize) -> Vec<WindowTarget> {
 /// A swap chain for a window that isn't there, which the test handler
 /// stands in for, with the factory, adapter and DXGI device it came from.
 unsafe fn target_swap_chain(gfx: &Gfx, window: usize, windowed: bool, flags: u32) -> [P; 4] {
+    unsafe { swap_chain_with_effect(gfx, window, windowed, flags, 0) }
+}
+
+/// The same with a swap effect: 3 and 4 are the flip model.
+unsafe fn swap_chain_with_effect(
+    gfx: &Gfx,
+    window: usize,
+    windowed: bool,
+    flags: u32,
+    effect: u32,
+) -> [P; 4] {
     set_target_handler(record_target);
     unsafe {
         let mut dxgi = null_mut();
@@ -2700,6 +2711,7 @@ unsafe fn target_swap_chain(gfx: &Gfx, window: usize, windowed: bool, flags: u32
             BufferCount: 2,
             OutputWindow: window,
             Windowed: windowed as i32,
+            SwapEffect: effect,
             Flags: flags,
             ..SwapChainDesc::default()
         };
@@ -2709,6 +2721,65 @@ unsafe fn target_swap_chain(gfx: &Gfx, window: usize, windowed: bool, flags: u32
             0
         );
         [chain, factory, adapter, dxgi]
+    }
+}
+
+#[test]
+fn resize_buffers_waits_only_for_what_still_uses_the_back_buffer() {
+    const INVALID_CALL: i32 = 0x887A0001_u32 as i32;
+    let gfx = Gfx::new();
+    unsafe {
+        let back_rtv = |chain: P| {
+            let mut back = null_mut();
+            call!(chain, SWAP_GET_BUFFER, 0u32 => u32, &IID_D3D11_TEXTURE2D => *const [u8; 16], &mut back => *mut P; i32);
+            let mut rtv = null_mut();
+            call!(gfx.device, DEV_CREATE_RTV, back => P, null::<c_void>() => *const c_void, &mut rtv => *mut P; i32);
+            release(back);
+            rtv
+        };
+        let resize = |chain: P| call!(chain, SWAP_RESIZE_BUFFERS, 0u32 => u32, 128u32 => u32, 96u32 => u32, 0u32 => u32, 0u32 => u32; i32);
+        let set_target = |context: P, rtv: P| {
+            let count = (!rtv.is_null()) as u32;
+            call!(context, CTX_OM_SET_RENDER_TARGETS, count => u32, &rtv => *const P, null_mut::<c_void>() => P; ());
+        };
+        let black = [0.0f32, 0.0, 0.0, 1.0];
+
+        // A deferred context that keeps its bindings after
+        // FinishCommandList only uses the back buffer while it binds it.
+        let objects = target_swap_chain(&gfx, 0x7010, true, 0);
+        let chain = objects[0];
+        let rtv = back_rtv(chain);
+        let mut deferred = null_mut();
+        call!(gfx.device, DEV_CREATE_DEFERRED_CONTEXT, 0u32 => u32, &mut deferred => *mut P; i32);
+        set_target(deferred, rtv);
+        call!(deferred, CTX_CLEAR_RENDER_TARGET_VIEW, rtv => P, &black => *const [f32; 4]; ());
+        let mut list = null_mut();
+        call!(deferred, CTX_FINISH_COMMAND_LIST, 1i32 => i32, &mut list => *mut P; i32);
+        release(list);
+        release(rtv);
+        assert_eq!(resize(chain), INVALID_CALL, "the deferred context binds it");
+        set_target(deferred, null_mut());
+        call!(deferred, CTX_FINISH_COMMAND_LIST, 1i32 => i32, &mut list => *mut P; i32);
+        release(list);
+        assert_eq!(resize(chain), 0, "nothing uses it");
+        release(deferred);
+        objects.into_iter().for_each(|object| _ = release(object));
+
+        // A flip model swap chain's Present unbinds it, as on Windows.
+        let objects = swap_chain_with_effect(&gfx, 0x7011, true, 0, 4);
+        let chain = objects[0];
+        let rtv = back_rtv(chain);
+        set_target(gfx.context, rtv);
+        call!(gfx.context, CTX_CLEAR_RENDER_TARGET_VIEW, rtv => P, &black => *const [f32; 4]; ());
+        assert_eq!(call!(chain, SWAP_PRESENT, 0u32 => u32, 0u32 => u32; i32), 0);
+        release(rtv);
+        assert_eq!(
+            resize(chain),
+            0,
+            "the flip model doesn't wait for it to be unbound"
+        );
+        set_target(gfx.context, null_mut());
+        objects.into_iter().for_each(|object| _ = release(object));
     }
 }
 

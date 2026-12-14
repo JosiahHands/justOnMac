@@ -14353,15 +14353,19 @@ unsafe extern "win64" fn ctx_finish_command_list(
     let staging = std::mem::take(&mut *lock(&context.staging));
     let queries = std::mem::take(&mut *lock(&context.queries));
     let discards = std::mem::take(&mut *lock(&context.discards));
-    // Kept by the context too if it keeps its bindings.
-    let back_buffers = if restore == 0 {
-        std::mem::take(&mut *lock(&context.back_buffers))
-    } else {
-        lock(&context.back_buffers).clone()
-    };
+    let back_buffers = std::mem::take(&mut *lock(&context.back_buffers));
     lock(&context.maps).clear();
     if restore == 0 {
         lock(&context.imm).st = State::default();
+    } else {
+        // A context that keeps its bindings still uses the back buffers
+        // they hold.
+        let bound: Vec<BackBufferUse> = {
+            let imm = lock(&context.imm);
+            let held = back_buffers.iter().filter(|u| imm.st.holds(&u.0));
+            held.cloned().collect()
+        };
+        *lock(&context.back_buffers) = bound;
     }
     let list = Ref::new(CommandList {
         head: Header::new::<CommandList>(COMMAND_LIST_VTBL.ptr(), &COMMAND_LIST_IIDS),
@@ -15146,11 +15150,14 @@ unsafe extern "win64" fn swap_chain_resize_buffers(
         desc.BufferDesc.Height
     );
     let mut buffer = lock(&chain.buffer);
+    // A flip model swap chain's Present unbinds the back buffer on Windows,
+    // so games don't.
+    let flip = desc.SwapEffect >= 3;
     let bound = {
         let mut imm = chain.device.context().locked();
         // Let the old back buffer go once the GPU is done with it.
         imm.exec(|ex, _| ex.flush());
-        buffer.as_ref().is_some_and(|old| imm.st.holds(old))
+        !flip && buffer.as_ref().is_some_and(|old| imm.st.holds(old))
     };
     // As in Windows, the game must let go of the old back buffer and its
     // views first, unbind them, and release command lists that use them.
