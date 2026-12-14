@@ -122,8 +122,7 @@ pub mod testing {
     pub fn reset() {
         lock(&FAKE_OUTPUTS).clear();
         FAKE_STARTS_FAIL.store(false, Ordering::SeqCst);
-        *lock(&BETWEEN_COUNTS) = None;
-        HAS_BETWEEN_COUNTS.store(false, Ordering::SeqCst);
+        take_between_counts();
     }
 
     /// With `true`, fake streams fail to start, as CoreAudio's can.
@@ -133,10 +132,10 @@ pub mod testing {
 
     /// Runs `work` once, inside this thread's next `GetCurrentPadding`,
     /// between its reads of the two counts.
-    pub fn between_counts(work: impl FnOnce() + Send + 'static) {
-        let me = std::thread::current().id();
-        *lock(&BETWEEN_COUNTS) = Some((me, Box::new(work)));
-        HAS_BETWEEN_COUNTS.store(true, Ordering::SeqCst);
+    pub fn between_counts(work: impl FnOnce() + 'static) {
+        take_between_counts();
+        BETWEEN_COUNTS.set(Some(Box::new(work)));
+        THREADS_BETWEEN_COUNTS.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Plays `frames` frames of every started fake stream, oldest first.
@@ -1932,23 +1931,28 @@ struct Ring {
     reading: AtomicBool,
 }
 
-/// What [`testing::between_counts`] runs, and on which thread.
-type BetweenCounts = (std::thread::ThreadId, Box<dyn FnOnce() + Send>);
-static BETWEEN_COUNTS: Mutex<Option<BetweenCounts>> = Mutex::new(None);
-static HAS_BETWEEN_COUNTS: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    /// What [`testing::between_counts`] runs on this thread.
+    static BETWEEN_COUNTS: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// How many threads have something for [`testing::between_counts`] to run,
+/// so the others needn't look.
+static THREADS_BETWEEN_COUNTS: AtomicUsize = AtomicUsize::new(0);
+
+/// Takes what this thread has to run between the counts.
+fn take_between_counts() -> Option<Box<dyn FnOnce()>> {
+    let work = BETWEEN_COUNTS.take();
+    if work.is_some() {
+        THREADS_BETWEEN_COUNTS.fetch_sub(1, Ordering::SeqCst);
+    }
+    work
+}
 
 #[cold]
 fn between_counts() {
-    let me = std::thread::current().id();
-    let work = {
-        let mut waiting = lock(&BETWEEN_COUNTS);
-        match &*waiting {
-            Some((thread, _)) if *thread == me => waiting.take(),
-            _ => None,
-        }
-    };
-    if let Some((_, work)) = work {
-        HAS_BETWEEN_COUNTS.store(false, Ordering::SeqCst);
+    if let Some(work) = take_between_counts() {
         work();
     }
 }
@@ -2284,9 +2288,9 @@ unsafe extern "win64" fn client_get_current_padding(this: *mut c_void, padding: 
     }
     match client_stream(this) {
         Ok(stream) => {
-            let bytes = match HAS_BETWEEN_COUNTS.load(Ordering::Relaxed) {
-                true => stream.ring.len_with(between_counts),
-                false => stream.ring.len(),
+            let bytes = match THREADS_BETWEEN_COUNTS.load(Ordering::Relaxed) {
+                0 => stream.ring.len(),
+                _ => stream.ring.len_with(between_counts),
             };
             let frames = bytes / stream.format.block;
             *padding = frames.min(stream.frames) as u32;
