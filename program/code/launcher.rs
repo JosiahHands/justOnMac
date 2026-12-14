@@ -8,7 +8,7 @@
 //! `run <verb> <program> ...`. Setup removes that, but it works too.
 //!
 //! Before the game starts, this copies the player's saves from the C: drive
-//! that Bridgeplay used before v0.6.0, if ours doesn't have them.
+//! that Bridgeplay used before v0.5.0, if ours doesn't have them.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString, c_int};
@@ -101,7 +101,7 @@ pub enum Request {
         args: Vec<OsString>,
         /// The folder for the game's C: drive.
         drive_c: PathBuf,
-        /// The C: drive that Bridgeplay used, before v0.6.0, which can have
+        /// The C: drive that Bridgeplay used, before v0.5.0, which can have
         /// the player's saves.
         old_drive_c: PathBuf,
         /// The file that gets what the game prints, which is its log.
@@ -609,7 +609,7 @@ pub fn first_settings(drive_c: &Path, (width, height): (u32, u32)) -> io::Result
 }
 
 /// Copies the game's saves from Bridgeplay's C: drive, which versions before
-/// v0.6.0 used, so players keep their progress. A profile is copied if it
+/// v0.5.0 used, so players keep their progress. A profile is copied if it
 /// has progress there but not on our drive. A profile without progress, such
 /// as "0", which has the game's settings, is copied if our drive doesn't
 /// have it, or with the progress if our drive has never had any. Folders

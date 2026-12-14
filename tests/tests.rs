@@ -433,7 +433,7 @@ fn adds_the_windows_setting_and_keeps_the_rest() {
 
 #[test]
 fn backs_up_the_windows_setting_only_when_it_adds_it() {
-    // Versions before v0.6.0 removed the setting, and backed up the file
+    // Versions before v0.5.0 removed the setting, and backed up the file
     // with it. That backup isn't the file from before this setup.
     let mac = FakeMac::new();
     let older = mac.paths.backups().join("steam_dev.cfg");

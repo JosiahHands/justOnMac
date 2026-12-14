@@ -3,7 +3,7 @@
 Sets up the Steam version of Just Cause 3 to run on Apple Silicon Macs with
 macOS 26 or later. Then just press **Play** in Steam.
 
-**New in v0.6.0:** justOnMac runs the game itself, with its own Windows code
+**New in v0.5.0:** justOnMac runs the game itself, with its own Windows code
 written in Rust. It no longer downloads or uses Bridgeplay, Wine or Apple's Game
 Porting Toolkit, and it doesn't change the Steam app. It's one program that uses
 only what macOS has built in, plus Apple's Rosetta, which runs the game's Intel
@@ -45,7 +45,7 @@ The app's **Play Now** button does the same.
 
 For the best speed, plug in your Mac and turn off Low Power Mode.
 
-### Updating from v0.5.0 or earlier
+### Updating from v0.4.0 or earlier
 
 Those versions used Bridgeplay. Run the new version first, so Steam keeps the
 Windows version of the game. Setup stops Steam from starting games with
@@ -101,7 +101,7 @@ justOnMac doesn't set these up, and we haven't tested them:
 Backups are in `~/justOnMac/program/backups` (or `program/backups` if you built
 it yourself). Before setup adds the Windows setting, it saves Steam's
 `steam_dev.cfg` file as `steam_dev-before-windows.cfg`, which is empty if there
-was no file. A `steam_dev.cfg` there is from v0.5.0 or earlier, which removed
+was no file. A `steam_dev.cfg` there is from v0.4.0 or earlier, which removed
 the setting instead, so it isn't the file from before this setup.
 
 The game's C: drive, where it keeps its settings, is

@@ -1038,7 +1038,7 @@ fn has_windows_setting(paths: &Paths) -> Result<bool> {
 
 /// The file from just before setup last added the Windows setting. It's
 /// empty if there was no file. It only exists if setup added the setting.
-/// Versions before v0.6.0 removed the setting instead, and their backup,
+/// Versions before v0.5.0 removed the setting instead, and their backup,
 /// backups/steam_dev.cfg, is the file from before they removed it.
 pub fn windows_backup(paths: &Paths) -> PathBuf {
     paths.backups().join("steam_dev-before-windows.cfg")
