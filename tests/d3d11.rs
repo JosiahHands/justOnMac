@@ -4914,7 +4914,7 @@ fn the_encoding_thread_lets_go_of_what_it_unbound_when_idle() {
     }
     let gfx = Gfx::new();
     assert!(
-        d3d11::has_encoding_thread(gfx.context),
+        unsafe { d3d11::has_encoding_thread(gfx.context) },
         "the encoding thread runs"
     );
     unsafe {
@@ -4985,7 +4985,7 @@ fn the_idle_encoding_threads_releases_outlive_it() {
     }
     let gfx = Gfx::new();
     assert!(
-        d3d11::has_encoding_thread(gfx.context),
+        unsafe { d3d11::has_encoding_thread(gfx.context) },
         "the encoding thread runs"
     );
     unsafe {

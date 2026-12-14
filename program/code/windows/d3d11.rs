@@ -1113,9 +1113,12 @@ fn take_game_releases(worker: &Worker) -> Released {
     released
 }
 
-/// Whether the immediate context `context`, an ID3D11DeviceContext, has an
-/// encoding thread. For tests.
-pub fn has_encoding_thread(context: *mut c_void) -> bool {
+/// Whether the immediate context `context` has an encoding thread. For
+/// tests.
+///
+/// # Safety
+/// `context` is an immediate ID3D11DeviceContext.
+pub unsafe fn has_encoding_thread(context: *mut c_void) -> bool {
     unsafe { (*context.cast::<Context>()).worker.is_some() }
 }
 
@@ -7329,8 +7332,6 @@ impl State {
         outputs.any(|output| output.writes_into(input))
     }
 
-    /// Unbinds the shader resource views of every stage, compute too, that
-    /// `outputs`, just bound for writing, overlap, as Direct3D does.
     /// Unbinds the views that write into the resource at `r`, as a flip
     /// model Present does with the back buffer.
     fn unbind_writes(&mut self, r: usize) {
@@ -7355,6 +7356,8 @@ impl State {
         }
     }
 
+    /// Unbinds the shader resource views of every stage, compute too, that
+    /// `outputs`, just bound for writing, overlap, as Direct3D does.
     fn unbind_inputs(&mut self, outputs: &[Option<Ref<View>>]) {
         if outputs.iter().all(Option::is_none) {
             return;
