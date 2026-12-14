@@ -1584,8 +1584,18 @@ pub mod handles {
             let expired = deadline.is_some_and(|deadline| now >= deadline);
             // Once registered, a signal before the deadline ends the wait
             // for it, and one after leaves it alone, so a thread that wakes
-            // late doesn't take what came after it gave up.
+            // late doesn't take what came after it gave up. Timers go off by
+            // themselves, so one due by the deadline still counts.
             if expired && registered {
+                let deadline = deadline.expect("expired");
+                let timer_in_time = waitables().any(|waitable| {
+                    waitable.with(&locked, |signal| {
+                        signal.due().is_some_and(|due| due <= deadline)
+                    })
+                });
+                if timer_in_time && let Some(done) = complete(&locked, objects, all, me, deadline) {
+                    break done;
+                }
                 break (WAIT_TIMEOUT, Vec::new());
             }
             if let Some(done) = complete(&locked, objects, all, me, now) {
@@ -2179,25 +2189,26 @@ fn bucket(address: usize) -> &'static Bucket {
 /// address or until `deadline`. Returns false if it timed out.
 fn park(address: usize, still: impl Fn() -> bool, deadline: Option<Instant>) -> bool {
     let bucket = bucket(address);
-    let locked = lock(&bucket.lock);
-    if !still() {
-        return true;
-    }
-    match deadline {
-        None => drop(bucket.wake.wait(locked)),
-        Some(deadline) => {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return false;
-            }
-            let (_locked, waited) = bucket
+    let mut locked = lock(&bucket.lock);
+    // Other addresses share the bucket, so a wake may be someone else's.
+    while still() {
+        locked = match deadline {
+            None => bucket
                 .wake
-                .wait_timeout(locked, left)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if waited.timed_out() && still() {
-                return false;
+                .wait(locked)
+                .unwrap_or_else(PoisonError::into_inner),
+            Some(deadline) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return false;
+                }
+                bucket
+                    .wake
+                    .wait_timeout(locked, left)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0
             }
-        }
+        };
     }
     true
 }
@@ -2773,10 +2784,8 @@ unsafe extern "win64" fn thread_start(start: usize) -> u32 {
     control.started = true;
     drop(control);
     drop(thread);
-    type ThreadFunction = unsafe extern "win64" fn(usize) -> u32;
     // SAFETY: the game gave a LPTHREAD_START_ROUTINE.
-    let start: ThreadFunction = unsafe { std::mem::transmute(start) };
-    unsafe { start(parameter) }
+    unsafe { super::loader::call_thread_start(start, parameter) }
 }
 
 const CREATE_SUSPENDED: u32 = 4;

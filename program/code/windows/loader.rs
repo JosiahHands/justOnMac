@@ -2433,6 +2433,12 @@ global_asm!(
     "mov rcx, rdx",
     "sub rsp, 0x20",
     "call rax",
+    // Part of the function, not one of its own that the linker could
+    // move away.
+    ".alt_entry _jom_call_entry_return",
+    ".globl _jom_call_entry_return",
+    ".private_extern _jom_call_entry_return",
+    "_jom_call_entry_return:",
     "add rsp, 0x20",
     "_jom_entry_done:",
     "ldmxcsr dword ptr [rsp + 0xa0]",
@@ -3866,11 +3872,11 @@ unsafe fn raise(record: *mut ExceptionRecord, context: *mut Context) -> ! {
     unsafe {
         if logging() {
             let address = (*record).address;
-            let caller = if address < NULL_PAGES {
-                format!(
-                    ", called from {}",
-                    describe_address(read::<usize>((*context).rsp()))
-                )
+            let (low, high) = stack_bounds();
+            let rsp = (*context).rsp();
+            // Only from this thread's stack, so a bad rsp can't fault here.
+            let caller = if address < NULL_PAGES && (low..high.saturating_sub(8)).contains(&rsp) {
+                format!(", called from {}", describe_address(read::<usize>(rsp)))
             } else {
                 String::new()
             };
@@ -4165,7 +4171,12 @@ unsafe fn called_null(signal: c_int, teb: usize, rip: usize, rsp: usize) -> bool
     unsafe {
         let low = read::<usize>(teb + TEB_STACK_LIMIT);
         let high = read::<usize>(teb + TEB_STACK_BASE);
-        (low..high.saturating_sub(8)).contains(&rsp) && in_windows_code(read::<usize>(rsp))
+        if !(low..high.saturating_sub(8)).contains(&rsp) {
+            return false;
+        }
+        // A thread's start function that jumps to null returns to ours.
+        let caller = read::<usize>(rsp);
+        in_windows_code(caller) || start_returns_to(caller)
     }
 }
 
@@ -4181,11 +4192,12 @@ unsafe fn pass_on(signal: c_int, info: *mut sys::SigInfo, ucontext: *mut c_void,
         .unwrap_or(0);
     let handler = OLD_HANDLERS[index].0.load(Relaxed);
     let flags = OLD_HANDLERS[index].1.load(Relaxed) as c_int;
-    // The old handler usually just crashes, without a word.
-    signal_safe_print(
-        &[b"justOnMac: crashed outside the game's code at "],
-        Some(rip),
-    );
+    let crashed = || {
+        signal_safe_print(
+            &[b"justOnMac: crashed outside the game's code at "],
+            Some(rip),
+        )
+    };
     // SAFETY: the old handler expects these arguments.
     unsafe {
         if handler > 1 {
@@ -4197,8 +4209,20 @@ unsafe fn pass_on(signal: c_int, info: *mut sys::SigInfo, ucontext: *mut c_void,
                 let handler: extern "C" fn(c_int) = mem::transmute(handler);
                 handler(signal);
             }
+            // It may have dealt with it. If it put back the default, the
+            // fault happens again and ends the process, usually without a
+            // word.
+            let mut now = sys::SigAction {
+                handler: 0,
+                mask: 0,
+                flags: 0,
+            };
+            if sys::sigaction(signal, ptr::null(), &mut now) == 0 && now.handler == 0 {
+                crashed();
+            }
             return;
         }
+        crashed();
         let default = sys::SigAction {
             handler: 0,
             mask: 0,
@@ -4206,6 +4230,56 @@ unsafe fn pass_on(signal: c_int, info: *mut sys::SigInfo, ucontext: *mut c_void,
         };
         sys::sigaction(signal, &default, ptr::null_mut());
     }
+}
+
+unsafe extern "win64" {
+    /// Calls a Windows thread's start function with its argument.
+    fn jom_call_start(function: usize, argument: usize) -> u32;
+}
+
+unsafe extern "C" {
+    /// Where `jom_call_start`'s call returns.
+    static jom_call_start_return: u8;
+    /// Where `jom_call_entry`'s call returns.
+    static jom_call_entry_return: u8;
+}
+
+global_asm!(
+    ".text",
+    ".p2align 4",
+    ".globl _jom_call_start",
+    ".private_extern _jom_call_start",
+    "_jom_call_start:",
+    // Room for the four register arguments, and rsp a multiple of 16.
+    "sub rsp, 0x28",
+    "mov rax, rcx",
+    "mov rcx, rdx",
+    "call rax",
+    // Part of the function, not one of its own that the linker could
+    // move away.
+    ".alt_entry _jom_call_start_return",
+    ".globl _jom_call_start_return",
+    ".private_extern _jom_call_start_return",
+    "_jom_call_start_return:",
+    "add rsp, 0x28",
+    "ret",
+);
+
+/// Runs a Windows thread's start function. A crash where it jumps to null
+/// is then the game's, as its return address is known.
+///
+/// # Safety
+/// `function` must be a Windows thread start function.
+pub unsafe fn call_thread_start(function: usize, argument: usize) -> u32 {
+    // SAFETY: as the caller says.
+    unsafe { jom_call_start(function, argument) }
+}
+
+/// Whether `address` is where our calls of a thread's or the program's
+/// start function return to.
+fn start_returns_to(address: usize) -> bool {
+    address == &raw const jom_call_start_return as usize
+        || address == &raw const jom_call_entry_return as usize
 }
 
 // ---------------------------------------------------------------------------

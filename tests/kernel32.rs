@@ -696,9 +696,18 @@ fn views_only_go_where_nothing_is() {
         MapViewOfFileEx(mapping, FILE_MAP_ALL_ACCESS, 0, 0, 0, used + 0x1000),
         0
     );
-    // A free place works.
-    let view = MapViewOfFileEx(mapping, FILE_MAP_ALL_ACCESS, 0, 0, 0, used);
-    assert_eq!(view, used);
+    // A free place works, unless another test's thread took it first.
+    let mut place = used;
+    let mut view = MapViewOfFileEx(mapping, FILE_MAP_ALL_ACCESS, 0, 0, 0, place);
+    for _ in 0..10 {
+        if view != 0 {
+            break;
+        }
+        place = VirtualAlloc(0, 65536, MEM_COMMIT_RESERVE, PAGE_READWRITE);
+        assert_eq!(VirtualFree(place, 0, MEM_RELEASE), 1);
+        view = MapViewOfFileEx(mapping, FILE_MAP_ALL_ACCESS, 0, 0, 0, place);
+    }
+    assert_eq!(view, place);
     assert_eq!(UnmapViewOfFile(view), 1);
     CloseHandle(mapping);
 }
@@ -1031,6 +1040,20 @@ fn waitable_timers_go_off() {
     assert!(start.elapsed() >= Duration::from_millis(29));
     assert_eq!(WaitForSingleObject(timer, 5000), 0);
     assert!(start.elapsed() >= Duration::from_millis(39));
+    CloseHandle(timer);
+}
+
+/// A timer due by the time a wait gives up ends the wait, even when the
+/// waiting thread wakes a little late.
+#[test]
+fn timers_due_at_the_timeout_end_the_wait() {
+    let timer = CreateWaitableTimerA(0, 0, ptr::null());
+    for _ in 0..5 {
+        // 20 ms from now, and a wait of 20 ms, which ends a moment later.
+        let due = -200_000i64;
+        assert_eq!(SetWaitableTimer(timer, &due, 0, 0, 0, 0), 1);
+        assert_eq!(WaitForSingleObject(timer, 20), 0);
+    }
     CloseHandle(timer);
 }
 

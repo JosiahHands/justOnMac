@@ -241,6 +241,13 @@ call_null:
     call *%rax
     ret
 
+    # A thread's start function that jumps to a null function pointer, as
+    # a tail call does.
+    .globl jump_null
+jump_null:
+    xor %eax, %eax
+    jmp *%rax
+
     # Returns what's at address 0x10; a vectored handler makes that 99.
     .globl av_fixed
 av_fixed:
@@ -287,6 +294,20 @@ c_try_except:
     options(att_syntax)
 );
 
+#[link(name = "kernel32", kind = "raw-dylib")]
+unsafe extern "system" {
+    // These are kernel32.rs's, not the loader's.
+    fn CreateThread(
+        attributes: usize,
+        stack: usize,
+        start: unsafe extern "system" fn(usize) -> u32,
+        parameter: usize,
+        flags: u32,
+        id: *mut u32,
+    ) -> usize;
+    fn WaitForSingleObject(handle: usize, timeout: u32) -> u32;
+}
+
 #[link(name = "msvcrt", kind = "raw-dylib")]
 unsafe extern "C" {
     /// The C runtime's handler for `__try`, which c_try uses.
@@ -310,6 +331,7 @@ unsafe extern "system" {
     fn illegal(argument: usize) -> u64;
     fn av_fixed(argument: usize) -> u64;
     fn call_null(argument: usize) -> u64;
+    fn jump_null(argument: usize) -> u32;
     static seh_try_done: u8;
     static av_read_at: u8;
     static av_write_at: u8;
@@ -559,6 +581,16 @@ unsafe extern "system" fn filter_exits(pointers: *mut ExceptionPointers) -> i32 
     1
 }
 
+unsafe extern "system" fn filter_sees_null(pointers: *mut ExceptionPointers) -> i32 {
+    unsafe {
+        let record = &*(*pointers).record;
+        if record.code == STATUS_ACCESS_VIOLATION && record.address == 0 {
+            ExitProcess(79);
+        }
+        ExitProcess(2)
+    }
+}
+
 unsafe extern "system" fn filter_continues(_: *mut ExceptionPointers) -> i32 {
     -1
 }
@@ -570,6 +602,14 @@ pub unsafe extern "system" fn start(_peb: usize) -> u32 {
             SetUnhandledExceptionFilter(Some(filter_exits));
             RaiseException(0xe000_9999, 1, 0, core::ptr::null());
             return 1;
+        }
+        if last_argument_is("thread-null") {
+            // A crash in a thread with no handlers reaches the filter.
+            SetUnhandledExceptionFilter(Some(filter_sees_null));
+            let thread = CreateThread(0, 0, jump_null, 0, 0, core::ptr::null_mut());
+            check(thread != 0, 3);
+            WaitForSingleObject(thread, 10_000);
+            return 4;
         }
         if last_argument_is("unhandled-continue") {
             SetUnhandledExceptionFilter(Some(filter_continues));

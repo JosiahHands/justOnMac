@@ -723,6 +723,8 @@ mod loader {
         assert_exits(&run("exceptions.exe", "unhandled"), 77);
         // Or it continues after RaiseException, and the program exits with 78.
         assert_exits(&run("exceptions.exe", "unhandled-continue"), 78);
+        // A thread that jumps to null crashes in the game, not in us.
+        assert_exits(&run("exceptions.exe", "thread-null"), 79);
     }
 
     #[test]
