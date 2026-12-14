@@ -2667,12 +2667,16 @@ unsafe extern "win64" fn GetActiveWindow() -> usize {
     state().active
 }
 
+/// The game's active window, or the desktop's while another app is in
+/// front: on Windows another program's window is in front then, not none.
+/// Just Cause 3 checks this every frame. It leaves full screen while another
+/// window is in front and comes back when its own is, but with none in front
+/// it loses track, and every second time it comes back it leaves full screen
+/// for good.
 unsafe extern "win64" fn GetForegroundWindow() -> usize {
-    let state = state();
-    if state.app_active || state.active != 0 {
-        state.active
-    } else {
-        0
+    match state().active {
+        0 => DESKTOP,
+        active => active,
     }
 }
 
@@ -3744,8 +3748,36 @@ fn app_activated(active: bool) {
             notify(hwnd, WM_ACTIVATEAPP, active as usize, 0);
         }
     }
+    if active {
+        restore_minimized();
+    }
     gamma_activated(active);
     update_presentation();
+}
+
+/// Brings the game's window back when the player comes back to the app with
+/// it minimised, as Alt-Tab does on Windows. Cmd-Tab leaves it in the Dock,
+/// and Just Cause 3 minimises its window when the player leaves full screen.
+fn restore_minimized() {
+    let ns_window = {
+        let state = state();
+        let top = state
+            .z
+            .iter()
+            .filter_map(|hwnd| state.windows.get(hwnd))
+            .find(|window| window.visible() && !window.child() && window.ns_window != 0);
+        match top {
+            Some(window) if window.minimized => window.ns_window,
+            _ => return,
+        }
+    };
+    on_main(move || unsafe {
+        let window = ns_window as Id;
+        if send!(window, "isMiniaturized"; bool) {
+            send!(window, "deminiaturize:", ptr::null_mut::<c_void>() => Id; ());
+        }
+        send!(window, "makeKeyAndOrderFront:", ptr::null_mut::<c_void>() => Id; ());
+    });
 }
 
 /// Releases every key and button, so none stays down while the game can't

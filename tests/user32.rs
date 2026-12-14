@@ -143,6 +143,10 @@ mod tests {
                 "the_first_window_asks_to_come_forward",
                 the_first_window_asks_to_come_forward,
             ),
+            (
+                "another_window_is_in_front_when_the_games_isnt",
+                another_window_is_in_front_when_the_games_isnt,
+            ),
             ("system_settings", system_settings),
             ("time_counts_milliseconds", time_counts_milliseconds),
             ("cursor_counts", cursor_counts),
@@ -2594,6 +2598,23 @@ mod tests {
         assert!(refused.should_ask(at(9_900), false));
         assert!(!refused.should_ask(at(10_500), false));
         assert!(!refused.should_ask(at(20_000), false));
+    }
+
+    fn another_window_is_in_front_when_the_games_isnt() {
+        let foreground = win!("user32.dll", "GetForegroundWindow", fn() -> usize);
+        let desktop = win!("user32.dll", "GetDesktopWindow", fn() -> usize);
+        let bring_forward = win!("user32.dll", "SetForegroundWindow", fn(usize) -> i32);
+        let hwnd = create_window(WS_OVERLAPPEDWINDOW, [40, 60, 400, 300]);
+        unsafe {
+            assert_eq!(bring_forward(hwnd), 1);
+            assert_eq!(foreground(), hwnd);
+        }
+        destroy_window(hwnd);
+        // Just Cause 3 leaves full screen for good if there's none.
+        unsafe {
+            assert_ne!(foreground(), 0);
+            assert_eq!(foreground(), desktop());
+        }
     }
 
     fn dxgi_resizes_windowed_windows() {
