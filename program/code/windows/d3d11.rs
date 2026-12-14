@@ -11934,19 +11934,8 @@ impl Worker {
                         ran += 1;
                         // Counted as each runs, so a Present waiting for the
                         // frame before goes on without waiting for the rest.
-                        // Stored before `flush_at` is read, as `flush_after`
-                        // does the opposite: one of the two sees the other.
-                        self.ran.store(ran, SeqCst);
-                        let flush_at = self.flush_at.load(SeqCst);
-                        if flush_at != 0
-                            && ran >= flush_at
-                            && self
-                                .flush_at
-                                .compare_exchange(flush_at, 0, SeqCst, Relaxed)
-                                .is_ok()
-                        {
-                            imm.exec(|ex, _| unsafe { ex.flush() });
-                        }
+                        self.ran.store(ran, Release);
+                        self.flush_if_asked(&mut imm, ran);
                         // A waiter this misses looks again soon by itself.
                         if ran >= self.wanted.load(Relaxed) {
                             self.wake_waiters();
@@ -11954,8 +11943,28 @@ impl Worker {
                     });
                 });
             }
+            // `flush_after` stores `flush_at` and then reads `ran`, so one of
+            // the two sees the other. A flush asked for while the calls ran
+            // may have been missed until here.
             std::sync::atomic::fence(SeqCst);
+            if self.flush_at.load(Relaxed) != 0 {
+                self.flush_if_asked(&mut lock(imm), self.ran.load(Relaxed));
+            }
             self.wake_waiters();
+        }
+    }
+
+    /// Sends the work to the GPU if `flush_after` asked for it by call `ran`.
+    fn flush_if_asked(&self, imm: &mut Imm, ran: u64) {
+        let flush_at = self.flush_at.load(Relaxed);
+        if flush_at != 0
+            && ran >= flush_at
+            && self
+                .flush_at
+                .compare_exchange(flush_at, 0, Relaxed, Relaxed)
+                .is_ok()
+        {
+            imm.exec(|ex, _| unsafe { ex.flush() });
         }
     }
 
