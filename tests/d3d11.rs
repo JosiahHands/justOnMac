@@ -2765,20 +2765,42 @@ fn resize_buffers_waits_only_for_what_still_uses_the_back_buffer() {
         release(deferred);
         objects.into_iter().for_each(|object| _ = release(object));
 
+        // A binding the context keeps doesn't go into its next list, which
+        // starts with nothing bound.
+        let objects = target_swap_chain(&gfx, 0x7013, true, 0);
+        let chain = objects[0];
+        let rtv = back_rtv(chain);
+        call!(gfx.device, DEV_CREATE_DEFERRED_CONTEXT, 0u32 => u32, &mut deferred => *mut P; i32);
+        set_target(deferred, rtv);
+        call!(deferred, CTX_FINISH_COMMAND_LIST, 1i32 => i32, &mut list => *mut P; i32);
+        release(list);
+        let mut next = null_mut();
+        call!(deferred, CTX_FINISH_COMMAND_LIST, 1i32 => i32, &mut next => *mut P; i32);
+        release(deferred);
+        release(rtv);
+        assert_eq!(resize(chain), 0, "the next list doesn't use it");
+        release(next);
+        objects.into_iter().for_each(|object| _ = release(object));
+
         // A flip model swap chain's Present unbinds it, as on Windows.
         let objects = swap_chain_with_effect(&gfx, 0x7011, true, 0, 4);
         let chain = objects[0];
         let rtv = back_rtv(chain);
         set_target(gfx.context, rtv);
         call!(gfx.context, CTX_CLEAR_RENDER_TARGET_VIEW, rtv => P, &black => *const [f32; 4]; ());
-        assert_eq!(call!(chain, SWAP_PRESENT, 0u32 => u32, 0u32 => u32; i32), 0);
         release(rtv);
-        assert_eq!(
-            resize(chain),
-            0,
-            "the flip model doesn't wait for it to be unbound"
-        );
+        assert_eq!(resize(chain), INVALID_CALL, "bound until Present");
+        assert_eq!(call!(chain, SWAP_PRESENT, 0u32 => u32, 0u32 => u32; i32), 0);
+        let mut bound = null_mut();
+        call!(gfx.context, CTX_OM_GET_RENDER_TARGETS, 1u32 => u32, &mut bound => *mut P, null_mut::<P>() => *mut P; ());
+        assert!(bound.is_null(), "Present unbound it");
+        assert_eq!(resize(chain), 0, "unbound by Present");
+        let rtv = back_rtv(chain);
+        set_target(gfx.context, rtv);
+        release(rtv);
+        assert_eq!(resize(chain), INVALID_CALL, "bound again");
         set_target(gfx.context, null_mut());
+        assert_eq!(resize(chain), 0);
         objects.into_iter().for_each(|object| _ = release(object));
     }
 }

@@ -7272,6 +7272,27 @@ impl State {
 
     /// Unbinds the shader resource views of every stage, compute too, that
     /// `outputs`, just bound for writing, overlap, as Direct3D does.
+    /// Unbinds the views that write into the resource at `r`, as a flip
+    /// model Present does with the back buffer.
+    fn unbind_writes(&mut self, r: usize) {
+        let writes = |slot: &Option<Ref<View>>| {
+            slot.as_ref()
+                .is_some_and(|view| Ref::ptr(&view.resource) as usize == r)
+        };
+        let stages = self.stages.iter_mut().flat_map(|stage| stage.uavs.iter_mut());
+        let slots = stages
+            .chain(self.rtvs.iter_mut())
+            .chain([&mut self.dsv])
+            .chain(self.ps_uavs.iter_mut());
+        for slot in slots {
+            if writes(slot)
+                && let Some(view) = slot.take()
+            {
+                bury(view);
+            }
+        }
+    }
+
     fn unbind_inputs(&mut self, outputs: &[Option<Ref<View>>]) {
         if outputs.iter().all(Option::is_none) {
             return;
@@ -12472,6 +12493,10 @@ pub struct Context {
     discards: Mutex<Vec<Ref<Resource>>>,
     /// The same for the back buffers its calls use.
     back_buffers: Mutex<Vec<BackBufferUse>>,
+    /// The back buffers it still binds after a FinishCommandList that kept
+    /// its bindings. A command list starts from no bindings, so these stay
+    /// with the context rather than going with its next list.
+    kept_back_buffers: Mutex<Vec<BackBufferUse>>,
     commands: Mutex<Vec<Command>>,
     maps: Mutex<HashMap<(usize, u32), DeferredMap>>,
 }
@@ -12502,6 +12527,7 @@ fn new_context(device: Ref<Device>, deferred: bool, flags: u32) -> Ref<Context> 
         queries: Mutex::default(),
         discards: Mutex::default(),
         back_buffers: Mutex::default(),
+        kept_back_buffers: Mutex::default(),
         commands: Mutex::default(),
         maps: Mutex::default(),
     })
@@ -14413,6 +14439,7 @@ unsafe extern "win64" fn ctx_finish_command_list(
     let queries = std::mem::take(&mut *lock(&context.queries));
     let discards = std::mem::take(&mut *lock(&context.discards));
     let back_buffers = std::mem::take(&mut *lock(&context.back_buffers));
+    let kept = std::mem::take(&mut *lock(&context.kept_back_buffers));
     lock(&context.maps).clear();
     if restore == 0 {
         lock(&context.imm).st = State::default();
@@ -14421,10 +14448,15 @@ unsafe extern "win64" fn ctx_finish_command_list(
         // they hold.
         let bound: Vec<BackBufferUse> = {
             let imm = lock(&context.imm);
-            let held = back_buffers.iter().filter(|u| imm.st.holds(&u.0));
-            held.cloned().collect()
+            let mut bound: Vec<BackBufferUse> = Vec::new();
+            for u in kept.iter().chain(&back_buffers) {
+                if imm.st.holds(&u.0) && !bound.iter().any(|b| b.0 == u.0) {
+                    bound.push(u.clone());
+                }
+            }
+            bound
         };
-        *lock(&context.back_buffers) = bound;
+        *lock(&context.kept_back_buffers) = bound;
     }
     let list = Ref::new(CommandList {
         head: Header::new::<CommandList>(COMMAND_LIST_VTBL.ptr(), &COMMAND_LIST_IIDS),
@@ -14912,6 +14944,12 @@ unsafe fn present(this: *mut SwapChain, sync: u32, flags: u32, called: Instant) 
         return DXGI_ERROR_INVALID_CALL;
     };
     let context = chain.device.context().clone();
+    // A flip model swap chain's Present unbinds the back buffer, so games
+    // can resize it without unbinding it.
+    if desc.SwapEffect >= 3 {
+        let r = Ref::ptr(&buffer) as usize;
+        context.set(move |st| st.unbind_writes(r));
+    }
     let latency = chain.device.latency.load(Relaxed);
     let (limit, encoder_limit) = frames_in_flight(latency);
     // Without an encoding thread, the game's thread encodes, and its own
@@ -15216,14 +15254,11 @@ unsafe extern "win64" fn swap_chain_resize_buffers(
         desc.BufferDesc.Height
     );
     let mut buffer = lock(&chain.buffer);
-    // A flip model swap chain's Present unbinds the back buffer on Windows,
-    // so games don't.
-    let flip = desc.SwapEffect >= 3;
     let bound = {
         let mut imm = chain.device.context().locked();
         // Let the old back buffer go once the GPU is done with it.
         imm.exec(|ex, _| ex.flush());
-        !flip && buffer.as_ref().is_some_and(|old| imm.st.holds(old))
+        buffer.as_ref().is_some_and(|old| imm.st.holds(old))
     };
     // As in Windows, the game must let go of the old back buffer and its
     // views first, unbind them, and release command lists that use them.
