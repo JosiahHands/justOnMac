@@ -7739,7 +7739,9 @@ fn pass_views(state: &State) -> PassViews {
 pub struct ClearSpot {
     /// The target's width, height, samples and layers.
     pub size: [u32; 4],
-    pub texture: usize,
+    /// The resource it clears, which views of other formats or slices of
+    /// it share.
+    pub resource: usize,
     /// Bytes a pixel for a color target, or None for depth and stencil.
     pub bytes: Option<u32>,
 }
@@ -7751,12 +7753,17 @@ const CLEAR_PASS_BYTES: u32 = 32;
 /// Which clears waiting for a pass can share one, as indices into `spots`,
 /// in order: a pass costs the encoding thread more than its clears. Clears
 /// share one when their targets are alike in size, samples and layers, no
-/// texture is in it twice, it has room in its color slots and tile memory
+/// resource is in it twice, it has room in its color slots and tile memory
 /// for their colors, and at most one is of depth and stencil. Multisampled
-/// targets are cleared alone.
+/// targets are cleared alone. A clear goes after every earlier clear of its
+/// resource, as its views may overlap them.
 pub fn clear_groups(spots: &[ClearSpot]) -> Vec<Vec<usize>> {
     let mut groups: Vec<Vec<usize>> = Vec::new();
     for (i, spot) in spots.iter().enumerate() {
+        let after = groups
+            .iter()
+            .rposition(|group| group.iter().any(|&j| spots[j].resource == spot.resource))
+            .map_or(0, |last| last + 1);
         let fits = |group: &Vec<usize>| {
             let first = &spots[group[0]];
             let colors = group.iter().filter_map(|&j| spots[j].bytes);
@@ -7767,12 +7774,9 @@ pub fn clear_groups(spots: &[ClearSpot]) -> Vec<Vec<usize>> {
                 }
                 None => group.iter().all(|&j| spots[j].bytes.is_some()),
             };
-            spot.size == first.size
-                && spot.size[2] <= 1
-                && room
-                && group.iter().all(|&j| spots[j].texture != spot.texture)
+            spot.size == first.size && spot.size[2] <= 1 && room
         };
-        match groups.iter_mut().find(|group| fits(group)) {
+        match groups.iter_mut().skip(after).find(|group| fits(group)) {
             Some(group) => group.push(i),
             None => groups.push(vec![i]),
         }
@@ -8289,7 +8293,7 @@ impl Exec {
                     c.target.samples,
                     c.target.layers,
                 ],
-                texture: c.target.texture,
+                resource: Ref::ptr(&c.view.resource) as usize,
                 bytes: c.color.map(|_| fmt_bytes_of_pixel(c.target.pixel) as u32),
             })
             .collect();

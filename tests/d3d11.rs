@@ -4019,10 +4019,10 @@ fn draws_read_textures_cleared_while_another_pass_is_open() {
     }
 }
 
-fn spot(width: u32, samples: u32, texture: usize, bytes: Option<u32>) -> ClearSpot {
+fn spot(width: u32, samples: u32, resource: usize, bytes: Option<u32>) -> ClearSpot {
     ClearSpot {
         size: [width, width, samples, 1],
-        texture,
+        resource,
         bytes,
     }
 }
@@ -4044,8 +4044,20 @@ fn clears_of_alike_targets_share_a_pass() {
         clear_groups(&[color(1), spot(4, 1, 2, Some(4)), layered, color(4)]),
         [vec![0, 3], vec![1], vec![2]]
     );
-    // Metal can't attach a texture twice, as two of its mips or slices.
+    // Never one resource twice, as through views of two formats, which
+    // would overlap.
     assert_eq!(clear_groups(&[color(1), color(1)]), [vec![0], vec![1]]);
+    // A clear runs after the earlier clears of its resource, as Direct3D's
+    // do, so a later view's clear wins where they overlap.
+    let small = |resource| spot(4, 1, resource, Some(4));
+    assert_eq!(
+        clear_groups(&[small(2), color(1), small(1)]),
+        [vec![0], vec![1], vec![2]]
+    );
+    assert_eq!(
+        clear_groups(&[color(1), small(2), small(1)]),
+        [vec![0], vec![1, 2]]
+    );
     // Eight color slots, and what fits in tile memory.
     let many: Vec<_> = (0..9).map(|i| spot(8, 1, i, Some(1))).collect();
     assert_eq!(clear_groups(&many), [(0..8).collect::<Vec<_>>(), vec![8]]);
@@ -4106,6 +4118,46 @@ fn clears_that_share_a_pass_each_clear_their_target() {
             .chain([ps, dsv, depth, small_rtv, small])
             .chain(targets.iter().flat_map(|&(t, v)| [v, t]))
         {
+            release(object);
+        }
+    }
+}
+
+#[test]
+fn clears_through_overlapping_views_run_in_order() {
+    let gfx = Gfx::new();
+    unsafe {
+        let mut desc = tex_desc(8, 8, RGBA8, BIND_RENDER_TARGET, USAGE_DEFAULT, 0);
+        desc.ArraySize = 2;
+        let texture = gfx.texture(desc, &[]);
+        // A 2D array view of `count` slices from `first`.
+        let view = |first: u32, count: u32| {
+            let desc: [u32; 6] = [RGBA8, 5, 0, first, count, 0];
+            let mut rtv = null_mut();
+            assert_eq!(
+                call!(gfx.device, DEV_CREATE_RTV, texture => P, &desc => *const [u32; 6], &mut rtv => *mut P; i32),
+                0
+            );
+            rtv
+        };
+        let (both, first) = (view(0, 2), view(0, 1));
+        let (other, other_rtv) = gfx.target(8, 8, RGBA8);
+        let red = [1.0f32, 0.0, 0.0, 1.0];
+        let green = [0.0f32, 1.0, 0.0, 1.0];
+        let blue = [0.0f32, 0.0, 1.0, 1.0];
+        // The first slice's clear is alike the other target's, but it has
+        // to wait for the clear of both slices.
+        call!(gfx.context, CTX_CLEAR_RENDER_TARGET_VIEW, other_rtv => P, &green => *const [f32; 4]; ());
+        call!(gfx.context, CTX_CLEAR_RENDER_TARGET_VIEW, both => P, &red => *const [f32; 4]; ());
+        call!(gfx.context, CTX_CLEAR_RENDER_TARGET_VIEW, first => P, &blue => *const [f32; 4]; ());
+        let slice = |sub: u32| gfx.read_sub(texture, sub, 8, 8, RGBA8, 4, 1);
+        assert_eq!(pixel(&slice(0), 8, 4, 4), [0, 0, 255, 255]);
+        assert_eq!(pixel(&slice(1), 8, 4, 4), [255, 0, 0, 255]);
+        assert_eq!(
+            pixel(&gfx.read(other, 8, 8, RGBA8, 4), 8, 4, 4),
+            [0, 255, 0, 255]
+        );
+        for object in [other_rtv, other, first, both, texture] {
             release(object);
         }
     }
