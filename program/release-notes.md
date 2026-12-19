@@ -1,18 +1,15 @@
-## justOnMac v0.4.0: faster starts and closes, smoother battles
+## justOnMac v0.4.1: about 40% less CPU
 
 To update, run justOnMac again with either install option. It downloads the updates, then closes Steam to install them.
 
-| Measured on one M5 Pro | v0.3.0 | v0.4.0 |
+| High graphics, measured on one M5 Pro with a 120 Hz display | v0.4.0 | v0.4.1 |
 |---|---|---|
-| Start (Play → first frame) | 10.2 s | **3.6 s** |
-| Close after quitting in the game | 33.6 s | **2.5 s** |
-| Close with Stop in Steam | 2.7 s | **2.0 s** |
-| 1% low FPS in the opening battle | 65 FPS | **103–110 FPS** |
+| CPU use in the opening | 4.55 cores | **2.69 cores** |
+| CPU energy | 14.4 W | **7.1 W** |
+| Average FPS | 221 | 120 |
+| 1% low FPS | 100–103 | 80–91 |
 
-- **Faster launcher:** skips Bridgeplay's setup steps when nothing has changed. If anything has changed, Bridgeplay does all of its usual steps.
-- **VSync off:** with VSync on, any frame that misses the display's refresh waits for the next one, so busy scenes drop towards 60 FPS. The launcher turns VSync off in Bridgeplay, and once in the game. The screen may tear a little. You can turn VSync back on in the game's options. If you want more headroom, lowering global illumination, reflections, ambient occlusion and water detail added about 5 FPS in our tests.
-- **Bridgeplay 0.7.74:** fixes a hang when two of the game's render threads start the performance overlay at the same time. In our tests, the older version sometimes got stuck before the game's first frame in the same place.
-- **Clearer setup:** it only lists the changes it will make.
-- **Developer tools:** `tools/load-times.py` measures load times, and `tools/fps.py` measures 1% low FPS.
+- **Frame limit:** with VSync off, the game drew about 220 FPS on a 120 Hz display, and each frame the display couldn't show cost as much CPU as one it showed. The launcher now sets Bridgeplay's frame limit to the display's refresh rate, which about halved the CPU's energy use. The 1% low FPS is lower with the limit, as the table shows. To turn the limit off, add `BRIDGEPLAY_FPS_LIMIT_OFF=1 %command%` to the game's launch options in Steam, or choose another limit in Bridgeplay's in-game sidebar. A limit you've chosen yourself is kept.
+- **Sidebar picks:** a frame limit or other pick in Bridgeplay's in-game sidebar now always applies at the next start, even before Steam has saved it.
 
-The FPS range is from six runs of the game's opening battle, which plays the same way every time, without counting the first 3 seconds of loading. Steam waits about 2 seconds after the game ends before it says the game has closed.
+The numbers are from the in-engine part of the game's opening, the cutscene on the plane and the battle on its wing, from 2 runs of v0.4.0 and 3 of v0.4.1 (1% low from 4 and 5 runs). CPU use counts every process in the game's Wine. Both were measured on Bridgeplay's full start, so the launcher's faster start, which used 2.4–2.5 cores, isn't counted.

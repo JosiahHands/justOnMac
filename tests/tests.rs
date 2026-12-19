@@ -1255,6 +1255,14 @@ fn uses_the_saved_command_only_if_nothing_has_changed() {
     fs::remove_file(data.join("notproton-rebuild")).unwrap();
     assert!(launch.matching(&saved).is_some());
 
+    // A pick from Bridgeplay's in-game sidebar, such as a frame limit, that
+    // only Bridgeplay's own steps read.
+    let picks = mac.paths.bridgeplay_data.join("quick-settings/225540.conf");
+    write(&picks, "BRIDGEPLAY_FPS_LIMIT=60");
+    assert_eq!(launch.matching(&saved), None);
+    fs::remove_file(&picks).unwrap();
+    assert!(launch.matching(&saved).is_some());
+
     let settings = mac.paths.bridgeplay_data.join("gamefixes/225540.conf");
     write(&settings, "BACKEND=dxmt");
     assert_eq!(launch.matching(&saved), None);
@@ -1540,6 +1548,79 @@ fn reads_another_programs_wine_prefix() {
 }
 
 #[test]
+fn limits_frames_to_the_display_unless_the_user_chose_a_limit() {
+    let mac = FakeMac::new();
+    let game = game_dir(mac.steam()).join("JustCause3.exe");
+    let start = || fake_launch(&mac, &[Path::new("waitforexitandrun"), &game]);
+    let limit = |launch: Launch| {
+        launch
+            .with_frame_limit()
+            .env
+            .get(OsStr::new("BRIDGEPLAY_FPS_LIMIT"))
+            .cloned()
+    };
+    assert_eq!(limit(start()), Some("display".into()));
+
+    // A limit the user chose in Steam's launch options, or turning it off.
+    for name in [
+        "BRIDGEPLAY_FPS_LIMIT",
+        "NOTPROTON_FPS_LIMIT",
+        "BRIDGEPLAY_FPS_LIMIT_OFF",
+        "NOTPROTON_FPS_LIMIT_OFF",
+    ] {
+        let mut chosen = start();
+        chosen.env.insert(name.into(), "1".into());
+        // Only the first is the name this would set.
+        let kept = (name == "BRIDGEPLAY_FPS_LIMIT").then(|| OsString::from("1"));
+        assert_eq!(limit(chosen), kept, "{name}");
+    }
+
+    // Or in Bridgeplay's files, by either name.
+    let fixes = mac.paths.bridgeplay_data.join("gamefixes/225540.conf");
+    for line in [
+        "FPS_LIMIT=90",
+        "BRIDGEPLAY_FPS_LIMIT=0",
+        "FPS_LIMIT=display",
+        "FPS_LIMIT=360",
+        "  FPS_LIMIT_OFF=1\r",
+        "BRIDGEPLAY_FPS_LIMIT_OFF=0",
+    ] {
+        write(&fixes, &format!("RETINA=1\n{line}\n"));
+        assert_eq!(limit(start()), None, "{line}");
+    }
+    // Bridgeplay ignores these lines, so the game would have no limit.
+    for line in [
+        "NOTPROTON_FPS_LIMIT=60",
+        "FPS_LIMIT =60",
+        "FPS_LIMIT= 60",
+        "fps_limit=60",
+        "# FPS_LIMIT=60",
+        "FPS_LIMIT=5",
+        "FPS_LIMIT=361",
+        "FPS_LIMIT=060",
+        "FPS_LIMIT=\"60\"",
+        "FPS_LIMIT_OFF=yes",
+    ] {
+        write(&fixes, &format!("RETINA=1\n{line}\n"));
+        assert_eq!(limit(start()), Some("display".into()), "{line}");
+    }
+    let defaults = mac.paths.bridgeplay_data.join("gamefixes/default.conf");
+    fs::remove_file(&fixes).unwrap();
+    write(&defaults, "FPS_LIMIT=60\n");
+    assert_eq!(limit(start()), None);
+    // Other settings in those files don't count.
+    write(&defaults, "FPS_LIMIT_SOMETHING=1\nVSYNC=1\n");
+    assert_eq!(limit(start()), Some("display".into()));
+
+    // Other games that use this launcher keep their own frame rate.
+    let mut other = start();
+    other
+        .env
+        .insert("STEAM_COMPAT_APP_ID".into(), "1234".into());
+    assert_eq!(limit(other), None);
+}
+
+#[test]
 fn turns_vsync_off_once_and_keeps_the_users_choice() {
     let mac = FakeMac::new();
     let game = game_dir(mac.steam()).join("JustCause3.exe");
@@ -1609,4 +1690,10 @@ fn turns_vsync_off_once_and_keeps_the_users_choice() {
     write(&fixes, "BRIDGEPLAY_VSYNC=1\n");
     let fixed = fake_launch(&mac, &[Path::new("waitforexitandrun"), &game]).with_vsync_off();
     assert_eq!(vsync(&fixed), None);
+    // But not lines that Bridgeplay ignores.
+    for line in ["NOTPROTON_VSYNC=1", "VSYNC = 1", "VSYNC=on"] {
+        write(&fixes, &format!("{line}\n"));
+        let fixed = fake_launch(&mac, &[Path::new("waitforexitandrun"), &game]).with_vsync_off();
+        assert_eq!(vsync(&fixed), Some("0".into()), "{line}");
+    }
 }

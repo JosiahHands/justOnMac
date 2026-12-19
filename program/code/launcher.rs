@@ -83,7 +83,7 @@ pub fn main(tool: &Path) -> Result<i32> {
         args: env::args_os().skip(1).collect(),
         env: env::vars_os().collect(),
     };
-    launch.with_vsync_off().run()
+    launch.with_vsync_off().with_frame_limit().run()
 }
 
 pub struct Launch {
@@ -95,6 +95,10 @@ pub struct Launch {
     pub args: Vec<OsString>,
     pub env: BTreeMap<OsString, OsString>,
 }
+
+/// A Bridgeplay setting, and whether a value is one Bridgeplay's per-game
+/// files accept for it.
+type Setting<'a> = (&'a str, fn(&str) -> bool);
 
 /// The final command Bridgeplay used to start the game.
 #[derive(Debug, PartialEq)]
@@ -109,27 +113,52 @@ impl Launch {
     /// tests, turning it off in both Bridgeplay and the game raised the 1% low
     /// FPS in the game's opening battle from about 65 to 102. This keeps any
     /// VSync setting the user chose for Bridgeplay.
-    pub fn with_vsync_off(mut self) -> Self {
-        let names = ["VSYNC", "BRIDGEPLAY_VSYNC", "NOTPROTON_VSYNC"];
-        let chosen = names[1..]
-            .iter()
-            .any(|name| self.env.contains_key(OsStr::new(name)));
+    pub fn with_vsync_off(self) -> Self {
+        self.with_default(&[("VSYNC", is_switch)], "VSYNC", "0")
+    }
+
+    /// With VSync off, the game draws frames faster than the display can show
+    /// them, and each extra frame costs as much CPU as one that's shown. On
+    /// High, the game drew about 220 FPS on a 120 Hz display. Bridgeplay's
+    /// frame limit holds it to the display's refresh rate, which cut the
+    /// game's CPU use in its opening by about 40%. The overlay that does this
+    /// is already loaded for Steam's own overlay. This keeps any frame limit
+    /// the user chose for Bridgeplay, including turning it off.
+    pub fn with_frame_limit(self) -> Self {
+        let settings: [Setting; 2] = [("FPS_LIMIT", is_frame_limit), ("FPS_LIMIT_OFF", is_switch)];
+        self.with_default(&settings, "FPS_LIMIT", "display")
+    }
+
+    /// Sets Bridgeplay's `BRIDGEPLAY_<name>` for this game, unless the user
+    /// set any of `settings` in Steam's launch options, with the BRIDGEPLAY_
+    /// or NOTPROTON_ prefix, or in Bridgeplay's per-game files in a way that
+    /// Bridgeplay accepts. Each setting comes with the values Bridgeplay
+    /// accepts for it there.
+    fn with_default(mut self, settings: &[Setting], name: &str, value: &str) -> Self {
+        let chosen = settings.iter().any(|(setting, _)| {
+            ["BRIDGEPLAY_", "NOTPROTON_"].iter().any(|prefix| {
+                self.env
+                    .contains_key(OsStr::new(&format!("{prefix}{setting}")))
+            })
+        });
         let in_fixes = ["gamefixes-default", "gamefixes"].iter().any(|folder| {
             ["default.conf".into(), format!("{GAME_ID}.conf")]
                 .iter()
                 .any(|file| {
                     let path = self.bridgeplay_data.join(folder).join(file);
                     fs::read_to_string(path).is_ok_and(|text| {
-                        text.lines().any(|line| {
-                            line.split_once('=')
-                                .is_some_and(|(name, _)| names.contains(&name.trim()))
+                        text.lines().filter_map(fix_setting).any(|(key, found)| {
+                            settings
+                                .iter()
+                                .any(|(setting, valid)| key == *setting && valid(found))
                         })
                     })
                 })
         });
         let is_game = self.var("STEAM_COMPAT_APP_ID") == Some(OsStr::new(GAME_ID));
         if is_game && !chosen && !in_fixes {
-            self.env.insert("BRIDGEPLAY_VSYNC".into(), "0".into());
+            self.env
+                .insert(format!("BRIDGEPLAY_{name}").into(), value.into());
         }
         self
     }
@@ -363,6 +392,10 @@ impl Launch {
             self.bridgeplay.join("flavor"),
             support.join("overlay-shim.dylib"),
             support.join("gamecontrollerdb.txt"),
+            // A frame limit or other pick from Bridgeplay's in-game sidebar
+            // that Steam hasn't moved to the launch options yet. Only
+            // Bridgeplay's own steps read it.
+            support.join(format!("quick-settings/{GAME_ID}.conf")),
             app.join("Info.plist"),
             app.join("MacOS/launcher"),
             app.join("MacOS/wine"),
@@ -676,6 +709,44 @@ impl Launch {
             .open(path)
             .and_then(|mut file| writeln!(file, "{} {step}", now.as_millis()));
     }
+}
+
+/// A line of one of Bridgeplay's per-game files, read as Bridgeplay reads it:
+/// the key, without BRIDGEPLAY_, and the value. `None` for blank lines,
+/// comments and keys that Bridgeplay rejects, such as `NOTPROTON_VSYNC` or
+/// `VSYNC =1`. Bridgeplay also rejects values with quotes, `$(`, backticks or
+/// control characters, or over 1024 characters.
+pub fn fix_setting(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\u{b}');
+    let (key, value) = line.split_once('=')?;
+    let key_is_valid = key.starts_with(|c: char| c.is_ascii_uppercase())
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    let value_is_valid = value.len() <= 1024
+        && !value.contains(['`', '"', '\''])
+        && !value.contains("$(")
+        && !value.chars().any(char::is_control);
+    let key = match key.strip_prefix("BRIDGEPLAY_") {
+        Some(short @ ("VSYNC" | "FPS_LIMIT" | "FPS_LIMIT_OFF")) => short,
+        _ => key,
+    };
+    (key_is_valid && value_is_valid).then_some((key, value))
+}
+
+/// 0 or 1, as Bridgeplay's files take for VSYNC and FPS_LIMIT_OFF.
+fn is_switch(value: &str) -> bool {
+    matches!(value, "0" | "1")
+}
+
+/// Bridgeplay's frame limits: 0 (none), display, half, or 10 to 360 FPS.
+fn is_frame_limit(value: &str) -> bool {
+    let number = !value.starts_with('0')
+        && value.bytes().all(|b| b.is_ascii_digit())
+        && value
+            .parse::<u16>()
+            .is_ok_and(|fps| (10..=360).contains(&fps));
+    matches!(value, "0" | "display" | "half") || number
 }
 
 /// Where the 0 or 1 of the game's VSync setting is, if it's there exactly once.
